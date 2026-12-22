@@ -42,7 +42,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
@@ -52,7 +52,7 @@ use virtio_bindings::bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_bindings::bindings::virtio_net as vn;
 use virtio_bindings::bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::QueueT;
-use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryAtomic, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{EventConsumer, EventFlag, EventNotifier, new_event_consumer_and_notifier};
 
@@ -83,7 +83,7 @@ const OUR_MSS: u16 = MTU - (IP4 + TCP) as u16;
 const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
 
 /// Receive window per connection, and its scale.
-const WINDOW: u32 = 2 << 20;
+const DEFAULT_WINDOW: u32 = 2 << 20;
 const WSCALE: u8 = 7;
 /// Guest payload submitted in one socket write.
 const TX_BATCH: usize = 512 << 10;
@@ -150,6 +150,9 @@ pub struct Guest {
 }
 
 /// A size that bench/tune.py varies through the environment.
+/// Receive window offered to the guest.
+static WINDOW: LazyLock<u32> = LazyLock::new(|| knob("NETD_WINDOW", DEFAULT_WINDOW as usize) as u32);
+
 fn knob(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -484,7 +487,7 @@ impl Tcp {
     }
 
     fn max_window(&self) -> u32 {
-        if self.our_scale > 0 { WINDOW } else { 65535 }
+        if self.our_scale > 0 { *WINDOW } else { 65535 }
     }
 
     /// Window to advertise: what the backlog leaves free, never taking back
@@ -492,7 +495,7 @@ impl Tcp {
     fn window(&self) -> u32 {
         let free = self.max_window().saturating_sub(self.txq_bytes as u32);
         let offered = self.right.wrapping_sub(self.rcv_nxt);
-        let offered = if offered > WINDOW { 0 } else { offered };
+        let offered = if offered > *WINDOW { 0 } else { offered };
         free.max(offered)
     }
 
@@ -680,7 +683,7 @@ impl Tcp {
     /// should be told that something is missing.
     fn keep_ahead(&mut self, seq: u32, data: Vec<u8>, fin: bool, now: Instant) -> bool {
         let dist = |s: u32| s.wrapping_sub(self.rcv_nxt);
-        if dist(seq) > WINDOW || self.ahead.iter().map(|a| a.1.len()).sum::<usize>() + data.len() > WINDOW as usize {
+        if dist(seq) > *WINDOW || self.ahead.iter().map(|a| a.1.len()).sum::<usize>() + data.len() > *WINDOW as usize {
             return false;
         }
         if self.ahead.is_empty() {
@@ -860,6 +863,8 @@ struct Dev {
     tx_batch: usize,
     rx_batch: usize,
     max_inflight: usize,
+    ack_bytes: usize,
+    late_irq: bool,
     next_tok: u64,
     next_port: u16,
     /// Queue pair that got the last forwarded connection.
@@ -951,6 +956,8 @@ impl Dev {
             tx_batch: knob("NETD_TX_BATCH", TX_BATCH),
             rx_batch: knob("NETD_RX_BATCH", RX_BATCH),
             max_inflight: knob("NETD_MAX_INFLIGHT", usize::MAX),
+            ack_bytes: knob("NETD_ACK_BYTES", 0),
+            late_irq: knob("NETD_LATE_IRQ", 0) != 0,
             next_tok: 1,
             next_port: 0,
             last_pair: MAX_PAIRS - 1,
@@ -1843,7 +1850,7 @@ impl Dev {
         let old = old.min(len);
         off += old;
         len -= old;
-        if c.txq_bytes + len > 2 * WINDOW as usize {
+        if c.txq_bytes + len > 2 * *WINDOW as usize {
             c.need |= NEED_ACK;
             return false;
         }
@@ -1967,7 +1974,7 @@ impl Dev {
         for tok in std::mem::take(&mut self.work) {
             self.service(tok, rxq, &mut done, idle);
             // Give the guest its packets while the next ones are copied.
-            if rxq.signal() {
+            if !self.late_irq && rxq.signal() {
                 self.stats.rx_irqs += 1;
             }
             if !done.is_empty() {
@@ -2091,7 +2098,7 @@ impl Dev {
         let started = c.rcv_nxt != c.irs.wrapping_add(1);
         let max = c.max_window();
         let reopened = started && left < max / 2 && c.window() >= left + max / 4;
-        if c.need & (NEED_ACK | NEED_PROBE) != 0 || unacked >= 2 * c.mss || (idle && unacked > 0) || reopened {
+        if c.need & (NEED_ACK | NEED_PROBE) != 0 || unacked >= self.ack_bytes.max(2 * c.mss) || (idle && unacked > 0) || reopened {
             let seq = if c.need & NEED_PROBE != 0 { c.snd_una.wrapping_sub(1) } else { c.snd_nxt };
             if !self.send_ctl(tok, rxq, seq, ACK, &[]) {
                 return Ok(false);
@@ -2357,6 +2364,10 @@ impl VhostUserBackend for Backend {
     fn set_event_idx(&self, _enabled: bool) {}
 
     fn update_memory(&self, mem: GuestMemoryAtomic<GuestMemoryMmap>) -> io::Result<()> {
+        for r in mem.memory().iter() {
+            // Only a hint; needs shmem_enabled=advise on the host.
+            unsafe { libc::madvise(r.as_ptr().cast(), r.len() as usize, libc::MADV_HUGEPAGE) };
+        }
         for dev in &self.devs {
             let mut dev = dev.lock().unwrap();
             dev.release_held();

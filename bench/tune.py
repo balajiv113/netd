@@ -21,23 +21,44 @@ NIC = "N=$(ls /sys/class/net | grep '^en' | head -1); Q=/sys/class/net/$N/queues
 GUEST = {
     "plain": ("", "", []),
     "threaded-napi": (NIC + "echo 1 > /sys/class/net/$N/threaded", NIC + "echo 0 > /sys/class/net/$N/threaded", []),
-    "rps": (NIC + "for f in $Q/rx-*/rps_cpus; do echo 3 > $f; done", NIC + "for f in $Q/rx-*/rps_cpus; do echo 0 > $f; done", []),
-    "app-cpu0": ("", "", ["taskset", "-c", "0"]),
-    "app-cpu1": ("", "", ["taskset", "-c", "1"]),
-    "rmem": ("sysctl -w net.ipv4.tcp_rmem='4096 1048576 33554432'", "sysctl -w net.ipv4.tcp_rmem='4096 131072 6291456'", []),
+    "tsq4m": ("sysctl -w net.ipv4.tcp_limit_output_bytes=4194304", "sysctl -w net.ipv4.tcp_limit_output_bytes=1048576", []),
+    "haltpoll": ("modprobe cpuidle-haltpoll force=1", "rmmod cpuidle-haltpoll", []),
 }
-# name: (queue pairs, environment of netd, arguments, guest settings, repeats)
+THP = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
+# Best guess of what works together.
+BEST = {"NETD_TX_BATCH": "262144", "NETD_RX_BATCH": "1047680"}
+# name: (queue pairs, environment of netd, options, guest settings, repeats)
+# Options: huge (guest memory in huge pages), noinit (guest does not zero
+# pages on allocation), profile.
 NETD = {
-    "1q": (1, {}, [], list(GUEST), 2),
-    "2q": (2, {}, [], ["plain", "threaded-napi", "app-cpu0", "app-cpu1"], 2),
-    "1q-tx128k": (1, {"NETD_TX_BATCH": "131072"}, [], ["plain"], 2),
-    "1q-tx256k": (1, {"NETD_TX_BATCH": "262144"}, [], ["plain"], 2),
-    "1q-rx128k": (1, {"NETD_RX_BATCH": "130960"}, [], ["plain"], 2),
-    "1q-rx1m": (1, {"NETD_RX_BATCH": "1047680"}, [], ["plain"], 2),
-    "1q-inflight512k": (1, {"NETD_MAX_INFLIGHT": "524288"}, [], ["plain"], 2),
-    "1q-inflight1m": (1, {"NETD_MAX_INFLIGHT": "1048576"}, [], ["plain"], 2),
-    "1q-nopoll": (1, {}, ["--busy-poll-us", "0"], ["plain"], 2),
+    "1q": (1, {}, "profile", list(GUEST), 2),
+    "1q-huge": (1, {}, "huge profile", list(GUEST), 2),
+    "1q-ack256k": (1, {"NETD_ACK_BYTES": "262144"}, "", ["plain"], 2),
+    "1q-lateirq": (1, {"NETD_LATE_IRQ": "1"}, "", ["plain"], 2),
+    "1q-win1m": (1, {"NETD_WINDOW": "1048576"}, "", ["plain"], 2),
+    "1q-win4m": (1, {"NETD_WINDOW": "4194304"}, "", ["plain"], 2),
+    "1q-noinit": (1, {}, "noinit", ["plain"], 2),
+    "1q-huge-best": (1, BEST, "huge", ["plain"], 2),
+    "1q-huge-best-noinit": (1, BEST, "huge noinit profile", ["plain", "threaded-napi", "haltpoll"], 2),
+    "2q-huge-best": (2, BEST, "huge", ["plain", "haltpoll"], 2),
+    "2q-huge-best-noinit": (2, BEST, "huge noinit", ["plain"], 2),
+    "1q-again": (1, {}, "", ["plain"], 2),
 }
+
+
+def host_huge(on):
+    subprocess.run(["sudo", "sh", "-c", f"echo {'always' if on else 'never'} > {THP}"], check=True)
+
+
+def reboot_noinit(g):
+    g.run("mkdir -p /etc/default/grub.d; echo 'GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX init_on_alloc=0\"' "
+          "> /etc/default/grub.d/99-noinit.cfg; update-grub 2>&1; sync")
+    g.run("(sleep 1; systemctl reboot) >/dev/null 2>&1 &")
+    time.sleep(8)
+    g.wait()
+    run.guest_wait_ipv4(g)
+    if "init_on_alloc=0" not in g.run("cat /proc/cmdline")[1]:
+        raise RuntimeError("the guest did not take the new command line")
 
 
 def iperf(g, prefix, extra):
@@ -61,7 +82,7 @@ def profile(g, tag):
         time.sleep(1)
         with open(W / f"perf-{tag}-{t}.txt", "w") as f:
             f.write(f"{t} {speed} Gbps\n\n== host, by process\n")
-            rep = ["sudo", "perf", "report", "-i", "/tmp/perf.data", "--stdio", "--no-children", "-g", "none", "--percent-limit", "0.7"]
+            rep = ["sudo", "perf", "report", "-i", "/tmp/perf.data", "--stdio", "--no-children", "-g", "none", "--percent-limit", "0.3"]
             for keys in ("comm", "comm,sym"):
                 f.write(subprocess.run(rep + ["--sort", keys], capture_output=True, text=True).stdout)
             f.write("\n== guest\n")
@@ -87,23 +108,30 @@ def main():
             for _ in range(2):
                 out = subprocess.run(["taskset", "-c", "0,1"] + run.iperf_args("127.0.0.1", 5201, extra, SECS), capture_output=True, text=True)
                 note("host loopback", t, run.iperf_gbps(out.stdout))
-        for name, (queues, env, extra_args, settings, repeats) in NETD.items():
+        for name, (queues, env, options, settings, repeats) in NETD.items():
             procs = []
-            c = run.NetdNet(procs, "@" + ",".join(extra_args))
+            c = run.NetdNet(procs)
             c.name = "tune-" + name
             c.queues = queues
             spawn = functools.partial(run.NetdNet.spawn, c)
-            c.spawn = lambda argv, log_name, env=None, spawn=spawn, extra=env: spawn(argv, log_name, dict(env or {}, **extra))
+            c.spawn = lambda argv, log_name, env=None, spawn=spawn, extra=env, name=name: spawn(argv, f"tune-{name}-{log_name}", dict(env or {}, **extra))
             overlay = None
             try:
+                host_huge("huge" in options)
                 c.start_backend()
                 _, g, overlay = run.boot(c, c.name, c.qemu_net(), args)
                 run.guest_wait_ipv4(g)
+                if "noinit" in options:
+                    reboot_noinit(g)
+                log(name, "guest:", g.run("dmesg | grep -i 'auto-init'; uname -r", check=False)[1].strip())
+                log(name, "host:", subprocess.run("grep -i shmem /proc/meminfo; sudo dmesg | grep -i auto-init; uname -r", shell=True,
+                                                  capture_output=True, text=True).stdout.replace("\n", " "))
                 for _ in range(repeats):
                     for s in settings:
                         apply, undo, prefix = GUEST[s]
-                        if apply:
-                            g.run(apply)
+                        if apply and g.run(apply, check=False)[0] != 0:
+                            log(f"{name} {s}: not available")
+                            continue
                         for t, extra in TESTS.items():
                             h = run.host_cpu_sample()
                             try:
@@ -114,9 +142,9 @@ def main():
                             note(f"{name} {s}", t, v)
                             note(f"{name} {s}", t + " cores", run.host_busy(h, run.host_cpu_sample()))
                         if undo:
-                            g.run(undo)
+                            g.run(undo, check=False)
                         log(name, s, {k: v[-1] for k, v in results[f"{name} {s}"].items()})
-                if name in ("1q", "2q"):
+                if "profile" in options:
                     profile(g, name)
             except Exception as e:
                 log(f"{name} FAILED: {e}")
