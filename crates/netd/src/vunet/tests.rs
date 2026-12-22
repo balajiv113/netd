@@ -59,10 +59,10 @@ fn ring(q: usize) -> u64 {
 
 impl Guest {
     fn new(features: u32, forwards: Forwards) -> Self {
-        Self::on(Net::new([GUEST]), 0, features, forwards)
+        Self::on(Net::new([GUEST]), 0, 0, features, forwards)
     }
 
-    fn on(net: Arc<Net>, index: usize, features: u32, forwards: Forwards) -> Self {
+    fn on(net: Arc<Net>, index: usize, pair: usize, features: u32, forwards: Forwards) -> Self {
         let cfg = Config {
             gateway: HOST,
             dns: Ipv4Addr::new(192, 168, 5, 3),
@@ -70,7 +70,7 @@ impl Guest {
             aliases: vec![IpAddr::V4(HOST)],
             busy_poll: Duration::ZERO,
         };
-        let mut dev = Dev::new(&cfg, net, index, Arc::new(forwards)).unwrap();
+        let mut dev = Dev::new(&cfg, net, index, pair, Arc::new(forwards)).unwrap();
         let mem = GuestMemoryAtomic::new(GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 64 << 20)]).unwrap());
         dev.mem = Some(mem.clone());
         dev.features = u64::from(features);
@@ -81,6 +81,7 @@ impl Guest {
                 v.set_queue_info(ring(q), ring(q) + 0x4000, ring(q) + 0x8000).unwrap();
                 v.set_queue_event_idx(true);
                 v.set_queue_ready(true);
+                v.set_enabled(true);
                 v
             })
             .collect();
@@ -260,7 +261,11 @@ fn connected(g: &mut Guest, mss: u16) -> (Peer, TcpStream) {
     let mut p = Peer::new(40000, port);
     p.connect(g, mss);
     g.run();
-    (p, l.accept().unwrap().0)
+    let s = l.accept().unwrap().0;
+    // Fail rather than hang.
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    (p, s)
 }
 
 #[test]
@@ -625,8 +630,8 @@ const PEER_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 16);
 
 fn pair(features: u32) -> (Guest, Guest) {
     let net = Net::new([GUEST, PEER_IP]);
-    let mut a = Guest::on(net.clone(), 0, ALL, vec![]);
-    let mut b = Guest::on(net, 1, features, vec![]);
+    let mut a = Guest::on(net.clone(), 0, 0, ALL, vec![]);
+    let mut b = Guest::on(net, 1, 0, features, vec![]);
     a.run();
     // The peer announces itself.
     b.run();
@@ -713,4 +718,148 @@ fn guests_cannot_take_over_addresses() {
     }
     assert!(b.dev.udp.is_empty());
     assert_eq!(b.dev.net.find(&GUEST_MAC), Some(0));
+}
+
+/// Two queue pairs of one guest.
+fn two_queues(forwards: Forwards) -> (Guest, Guest) {
+    let net = Net::new([GUEST]);
+    let mut a = Guest::on(net.clone(), 0, 0, ALL, forwards);
+    let mut b = Guest::on(net, 0, 1, ALL, vec![]);
+    b.run();
+    a.run();
+    (a, b)
+}
+
+#[test]
+fn connections_follow_the_data() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let data = pattern(40 * 1000);
+    let (first, rest) = data.split_at(2000);
+    p.send(&mut a, ACK, &[], first);
+    a.run();
+    for (i, d) in rest.chunks(1000).enumerate() {
+        p.send(&mut b, ACK, &[], d);
+        // Also with several under way, and with the parties taking turns.
+        if i % 3 == 0 {
+            b.run();
+            a.run();
+        }
+    }
+    for _ in 0..5 {
+        b.run();
+        a.run();
+    }
+    assert_eq!((a.dev.tcp.len(), b.dev.tcp.len()), (0, 1));
+    assert!(b.dev.stats.relayed >= u64::from(MOVE_AFTER));
+    let mut got = vec![0; data.len()];
+    s.read_exact(&mut got).unwrap();
+    assert!(got == data);
+    // What comes back uses the new queue; the peer sees one stream.
+    a.recv().iter().for_each(|q| assert!(q.tcp().1.is_empty()));
+    s.write_all(&data).unwrap();
+    b.until(|b| {
+        p.receive(b, || false);
+        (p.data == data).then_some(())
+    });
+    assert!(a.recv().is_empty());
+    // It ends properly from the wrong side as well.
+    drop(s);
+    b.until(|b| {
+        p.receive(b, || false);
+        p.fin.then_some(())
+    });
+    p.send(&mut a, FIN | ACK, &[], &[]);
+    a.run();
+    b.until(|b| b.dev.tcp.is_empty().then_some(()));
+    assert_eq!(a.dev.port.owner(&(false, (GUEST, p.sport, HOST, p.dst.1)), 0, false), None);
+}
+
+#[test]
+fn acknowledgments_through_the_other_queue() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let data = pattern(3_000_000);
+    let d2 = data.clone();
+    let writer = std::thread::spawn(move || {
+        s.write_all(&d2).unwrap();
+        s
+    });
+    a.until(|a| {
+        for (i, q) in a.recv().iter().enumerate() {
+            let (t, d) = q.tcp();
+            assert_eq!(t.seq, p.ack, "nothing may be sent twice");
+            p.data.extend_from_slice(d);
+            p.ack = p.ack.wrapping_add(d.len() as u32);
+            // Every other one goes the long way and arrives late.
+            p.send(if i % 2 == 0 { &mut b } else { &mut *a }, ACK, &[], &[]);
+        }
+        a.run();
+        b.run();
+        (p.data.len() == data.len()).then_some(())
+    });
+    assert!(p.data == data);
+    assert_eq!((a.dev.tcp.len(), b.dev.tcp.len()), (1, 0));
+    assert!(b.dev.stats.relayed > 0);
+    writer.join().unwrap();
+}
+
+#[test]
+fn moving_gives_descriptors_back() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    // Fill the socket until packets are held in the first queue.
+    let chunk = pattern(60_000);
+    let mut sent = 0;
+    while a.dev.held < 4 {
+        p.send(&mut a, ACK, &[], &chunk);
+        sent += 1;
+        a.run();
+    }
+    let tok = *a.dev.tcp.keys().next().unwrap();
+    a.dev.migrate(tok, 1);
+    a.run();
+    assert_eq!((a.dev.held, a.tx_done), (0, usize::from(a.avail[TXQ])));
+    let reader = std::thread::spawn(move || {
+        let mut got = vec![0; sent * 60_000];
+        s.read_exact(&mut got).unwrap();
+        got
+    });
+    b.until(|b| b.dev.tcp.values().all(|c| c.txq_bytes == 0).then_some(()));
+    assert_eq!(b.dev.tcp.len(), 1);
+    assert!(reader.join().unwrap().chunks(60_000).all(|c| c == chunk));
+}
+
+#[test]
+fn forwards_are_spread_over_the_queues() {
+    let (l, port) = listener();
+    l.set_nonblocking(true).unwrap();
+    let (mut a, mut b) = two_queues(vec![(l, 80)]);
+    let _s: Vec<_> = (0..4).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    a.run();
+    b.run();
+    assert_eq!((a.dev.tcp.len(), b.dev.tcp.len()), (2, 2));
+    assert_eq!((a.recv().len(), b.recv().len()), (2, 2));
+}
+
+#[test]
+fn udp_keeps_its_socket_across_queues() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    let f = wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST, 5000), (HOST, port), b"ping");
+    a.send_raw(&f);
+    a.run();
+    let mut buf = [0; 16];
+    let (_, from) = s.recv_from(&mut buf).unwrap();
+    for _ in 0..2 * MOVE_AFTER {
+        b.send_raw(&f);
+        b.run();
+        a.run();
+        b.run();
+        assert_eq!(s.recv_from(&mut buf).unwrap(), (4, from));
+    }
+    assert_eq!((a.dev.udp.len(), b.dev.udp.len()), (0, 1));
+    s.send_to(b"pong", from).unwrap();
+    b.until(|b| b.recv().pop());
 }

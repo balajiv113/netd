@@ -383,6 +383,7 @@ class NetdNet(Contender):
     bin = BIN
     host_ip = "192.168.5.2"
     mtu_note = "65520 (agentless, vhost-user-net, unprivileged)"
+    queues = None  # one queue pair per vCPU
 
     def start_backend(self):
         socks = [W / "netd-net.sock", W / "netd-net-peer.sock"]
@@ -395,8 +396,10 @@ class NetdNet(Contender):
             wait_path(s)
 
     def net(self, sock, mac):
-        return ["-chardev", f"socket,id=c0,path={W}/{sock}", "-netdev", "vhost-user,id=n0,chardev=c0",
-                "-device", f"virtio-net-pci,netdev=n0,mac={mac},rx_queue_size=1024,tx_queue_size=1024"]
+        n = self.queues or ARGS_VCPUS
+        mq = f",mq=on,vectors={2 * n + 2}" if n > 1 else ""
+        return ["-chardev", f"socket,id=c0,path={W}/{sock}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={n}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={mac},rx_queue_size=1024,tx_queue_size=1024{mq}"]
 
     def qemu_net(self):
         return self.net("netd-net.sock", MAC)
@@ -411,6 +414,18 @@ class NetdNet(Contender):
 
     def setup_forward(self, g):
         return "127.0.0.1", FWD_HOST_PORT
+
+
+class NetdNet1Q(NetdNet):
+    """netd-net with a single queue pair."""
+    name = "netd-net-1q"
+    queues = 1
+
+
+class NetdNetBase(NetdNet1Q):
+    """netd-net built from the workflow's base_ref; one queue pair."""
+    name = "netd-net-base"
+    bin = ROOT / "target" / "base" / "release"
 
 
 class NetdBase(Netd):
@@ -436,7 +451,7 @@ class GuestLo(Contender):
         raise RuntimeError("not applicable")
 
 
-CLASSES = {c.name: c for c in [TapVhost, Slirp, Gvproxy, Passt, PasstVU, Netd, NetdNet, NetdBase, GuestLo]}
+CLASSES = {c.name: c for c in [TapVhost, Slirp, Gvproxy, Passt, PasstVU, Netd, NetdNet, NetdNet1Q, NetdNetBase, NetdBase, GuestLo]}
 
 
 def iperf_gbps(js):

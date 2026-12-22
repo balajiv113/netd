@@ -17,7 +17,13 @@
 //! needs no congestion control or reassembly; the guest can still drop
 //! packets when it is short of memory, which go-back-N recovers from.
 //!
-//! Several guests form one network (see `net`), with a worker thread each.
+//! Each queue pair of a guest has a worker thread, and each connection belongs
+//! to one of them. It moves to another when the guest's data keeps arriving
+//! there, that is, when the application has moved to another CPU. Pure
+//! acknowledgments are only passed on: they come from any CPU, and following
+//! them would put the interrupts of a download on the CPU that consumes it.
+//!
+//! Several guests form one network (see `net`).
 //! Packets between them are copied once, from the sender's buffers into the
 //! receiver's, and keep their offload metadata, so 64 KiB segments cross as
 //! they are. While a receiver has no buffers its packets wait in the sender's
@@ -54,10 +60,13 @@ use crate::vu::{
     MAX_POLL, Mem, SOCK_EVENTS, Seg, VState, connect_nb, epoll_add, errno, pop_chain, segs_iov, segs_len, segs_range, segs_read,
     segs_write, set_nodelay, so_error,
 };
-use net::{Net, Port};
+use net::{Msg, Net, Pair, Port};
 use wire::{ACK, ETH, FIN, IP4, Lease, Mac, PSH, RST, SYN, TCP, UDP};
 
-const NUM_QUEUES: usize = 2;
+/// Queue pairs offered per guest; QEMU's `queues=` picks how many are used.
+const MAX_PAIRS: usize = 8;
+const NUM_QUEUES: usize = 2 * MAX_PAIRS;
+/// Queues of a worker.
 const RXQ: usize = 0;
 const TXQ: usize = 1;
 /// Listener id for netd's own epoll fd (0..=NUM_QUEUES are reserved).
@@ -103,6 +112,8 @@ const MAX_FRAMES: usize = 512;
 const FORWARD_WAIT: Duration = Duration::from_millis(100);
 /// Bytes copied to another guest between updates of its RX ring.
 const FORWARD_BATCH: usize = 128 << 10;
+/// Data packets that arrive for another worker before the flow moves.
+const MOVE_AFTER: u32 = 16;
 
 const YIELD_TOK: u64 = 0;
 const LISTENER_BIT: u64 = 1 << 63;
@@ -373,6 +384,11 @@ struct Tcp {
     sent_at: Instant,
     rto: Duration,
     tries: u32,
+    /// Data packets that came by another worker, less those that did not.
+    foreign: u32,
+    /// The guest's packets come through several queues, so they may overtake
+    /// each other.
+    mixed: bool,
 }
 
 impl Tcp {
@@ -417,6 +433,8 @@ impl Tcp {
             sent_at: now,
             rto: RTO,
             tries: 0,
+            foreign: 0,
+            mixed: false,
         }
     }
 
@@ -471,10 +489,14 @@ impl Tcp {
     fn on_ack(&mut self, s: &wire::Seg, len: usize, now: Instant) -> bool {
         let acked = s.ack.wrapping_sub(self.snd_una);
         if acked > self.snd_max.wrapping_sub(self.snd_una) {
-            self.need |= NEED_ACK;
+            // Overtaken by a later one, or about data that was never sent.
+            if !self.mixed || acked < 1 << 31 {
+                self.need |= NEED_ACK;
+            }
             return false;
         }
-        let wnd = u32::from(s.wnd) << if s.flags & SYN != 0 { 0 } else { self.scale };
+        let mut wnd = u32::from(s.wnd) << if s.flags & SYN != 0 { 0 } else { self.scale };
+        let edge = self.snd_una.wrapping_add(self.snd_wnd.max(acked));
         if acked > 0 {
             let mut data = acked as usize;
             if self.state == State::SynAckSent {
@@ -509,6 +531,10 @@ impl Tcp {
                 self.rewind();
             }
         }
+        if self.mixed && wnd > 0 {
+            // Nor does an overtaken window update take anything back.
+            wnd = wnd.max(edge.wrapping_sub(self.snd_una).min(1 << 30));
+        }
         self.snd_wnd = wnd;
         // Linux drops what exceeds its receive buffer even within the window,
         // and then closes the window without acknowledging the data. Nothing
@@ -522,7 +548,7 @@ impl Tcp {
         if wnd == 0 {
             return !std::mem::replace(&mut self.refused, true);
         }
-        let shrunk = self.recover.is_none() && wnd.saturating_add(1 << self.scale) <= inflight;
+        let shrunk = self.recover.is_none() && !self.mixed && wnd.saturating_add(1 << self.scale) <= inflight;
         let news = shrunk && !self.refused;
         if shrunk || self.refused {
             self.rewind();
@@ -609,6 +635,20 @@ impl Tcp {
         Ok(())
     }
 
+    /// Copies guest packets held by the backlog, collecting their descriptors.
+    fn unhold(&mut self, done: &mut Vec<(u16, u32)>) {
+        if self.txq.iter().all(|p| p.own.is_some()) {
+            return;
+        }
+        let mut data = Vec::with_capacity(self.txq_bytes);
+        for p in self.txq.drain(..) {
+            // SAFETY: the memory is still mapped (Dev::held_mem) or owned by p.
+            data.extend_from_slice(unsafe { std::slice::from_raw_parts(p.ptr, p.len) });
+            done.extend(p.head.map(|h| (h, 0)));
+        }
+        self.txq.push_back(Piece::copied(data));
+    }
+
     /// Resets the host side as well when the socket is closed.
     fn linger_reset(&self) {
         let l = libc::linger { l_onoff: 1, l_linger: 0 };
@@ -653,6 +693,8 @@ struct Udp {
     mac: Mac,
     sock: UdpSocket,
     used: Instant,
+    /// As in Tcp.
+    foreign: u32,
 }
 
 /// Counters printed every second when NETD_STATS is set.
@@ -687,11 +729,14 @@ struct Stats {
     fwd_bytes: u64,
     fwd_dropped: u64,
     fwd_waits: u64,
+    /// Packets passed to other workers, and flows received from them.
+    relayed: u64,
+    moved: u64,
 }
 
 impl Stats {
     fn work(&self) -> u64 {
-        self.epoll_events + self.tx_pkts + self.rx_pkts + self.tx_writes
+        self.epoll_events + self.tx_pkts + self.rx_pkts + self.tx_writes + self.moved
     }
 }
 
@@ -714,8 +759,14 @@ struct Dev {
     busy_poll: Duration,
     net: Arc<Net>,
     port: Arc<Port>,
+    /// The queue pair served by this worker.
+    pair: usize,
+    /// Where the packet at hand came from, if from another worker.
+    from: Option<usize>,
+    /// Connection that is to move there.
+    moving: Option<u64>,
     fwd: VecDeque<Forward>,
-    /// When a packet was last exchanged with another guest.
+    /// When a packet was last passed to another guest or worker.
     fwd_at: Option<Instant>,
 
     mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
@@ -730,7 +781,6 @@ struct Dev {
     features: u64,
     guest_mac: Mac,
     mac_warned: bool,
-    guest_ip: Ipv4Addr,
 
     epoll: OwnedFd,
     yield_fd: Arc<OwnedFd>,
@@ -740,6 +790,8 @@ struct Dev {
     peek_off: bool,
     next_tok: u64,
     next_port: u16,
+    /// Queue pair that got the last forwarded connection.
+    last_pair: usize,
     isn: u32,
 
     tcp: HashMap<u64, Tcp>,
@@ -777,10 +829,11 @@ fn probe_peek_off() -> bool {
 }
 
 impl Dev {
-    fn new(cfg: &Config, net: Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<Self> {
+    fn new(cfg: &Config, net: Arc<Net>, index: usize, pair: usize, forwards: Arc<Forwards>) -> io::Result<Self> {
         let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
         let ep = epoll.as_raw_fd();
-        for (i, (l, _)) in forwards.iter().enumerate() {
+        // The first worker accepts for all.
+        for (i, (l, _)) in forwards.iter().enumerate().take(if pair == 0 { usize::MAX } else { 0 }) {
             epoll_add(ep, l.as_raw_fd(), libc::EPOLLIN as u32, LISTENER_BIT | i as u64)?;
         }
         let yield_fd = owned(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
@@ -790,6 +843,8 @@ impl Dev {
         let mut isn = [0u8; 4];
         unsafe { libc::getrandom(isn.as_mut_ptr().cast(), 4, 0) };
         let port = net.ports[index].clone();
+        let yield_fd = Arc::new(yield_fd);
+        port.pairs[pair].inbox.reset(Some(yield_fd.clone()));
         Ok(Dev {
             stats: Stats::default(),
             stats_at: std::env::var_os("NETD_STATS").map(|_| Instant::now()),
@@ -800,6 +855,9 @@ impl Dev {
             busy_poll: cfg.busy_poll,
             net,
             port: port.clone(),
+            pair,
+            from: None,
+            moving: None,
             fwd: VecDeque::new(),
             fwd_at: None,
             mem: None,
@@ -811,15 +869,15 @@ impl Dev {
             features: 0,
             guest_mac: [0xff; 6],
             mac_warned: false,
-            guest_ip: port.ip,
             epoll,
-            yield_fd: Arc::new(yield_fd),
+            yield_fd,
             timer,
             tick: None,
             now: Instant::now(),
             peek_off: probe_peek_off(),
             next_tok: 1,
             next_port: 0,
+            last_pair: MAX_PAIRS - 1,
             isn: u32::from_ne_bytes(isn),
             tcp: HashMap::new(),
             keys: HashMap::new(),
@@ -836,6 +894,10 @@ impl Dev {
         })
     }
 
+    fn me(&self) -> &Pair {
+        &self.port.pairs[self.pair]
+    }
+
     fn has(&self, feature: u32) -> bool {
         self.features & (1 << feature) != 0
     }
@@ -844,7 +906,7 @@ impl Dev {
         let Some(atomic) = self.mem.clone() else { return };
         if self.vrings.is_empty() {
             self.vrings = vrings.to_vec();
-            let mut side = self.port.rx.lock().unwrap();
+            let mut side = self.me().rx.lock().unwrap();
             side.vring = Some(vrings[RXQ].clone());
             side.mem = self.mem.clone();
             side.features = self.features;
@@ -870,6 +932,7 @@ impl Dev {
 
     fn run_queues(&mut self, rx: &VringRwLock, txq: &mut Queue) {
         self.stats.wakeups += 1;
+        self.me().inbox.awake();
         let start = Instant::now();
         let mut last_work = start;
         loop {
@@ -877,6 +940,7 @@ impl Dev {
             self.stats.passes += 1;
             let before = self.stats.work();
             self.poll_epoll();
+            self.receive();
             if txq.ready() {
                 self.process_tx(txq);
                 self.forward(txq, false);
@@ -908,7 +972,7 @@ impl Dev {
             let mut more = self.service_all(rx, txq, true);
             more |= self.forward(txq, true);
             more |= txq.ready() && txq.arm();
-            if !more && self.work.is_empty() {
+            if !more && self.work.is_empty() && self.me().inbox.sleep() {
                 break;
             }
         }
@@ -921,7 +985,7 @@ impl Dev {
             return;
         }
         if self.stats.wakeups > 1 {
-            eprintln!("netd: stats {:?} tcp={} udp={}", self.stats, self.tcp.len(), self.udp.len());
+            eprintln!("netd: stats {}/{} {:?} tcp={} udp={}", self.port.ip, self.pair, self.stats, self.tcp.len(), self.udp.len());
         }
         self.stats = Stats::default();
         self.stats_at = Some(Instant::now());
@@ -946,16 +1010,7 @@ impl Dev {
     fn release_held(&mut self) {
         let mut done = std::mem::take(&mut self.orphans);
         for c in self.tcp.values_mut() {
-            if c.txq.iter().all(|p| p.own.is_some()) {
-                continue;
-            }
-            let mut data = Vec::with_capacity(c.txq_bytes);
-            for p in c.txq.drain(..) {
-                // SAFETY: the memory is still mapped (held_mem) or owned by p.
-                data.extend_from_slice(unsafe { std::slice::from_raw_parts(p.ptr, p.len) });
-                done.extend(p.head.map(|h| (h, 0)));
-            }
-            c.txq.push_back(Piece::copied(data));
+            c.unhold(&mut done);
         }
         // Lost, as on a real network; the sender's TCP repeats them.
         done.extend(self.fwd.drain(..).map(|f| (f.head, 0)));
@@ -975,7 +1030,7 @@ impl Dev {
         if index == TXQ {
             self.tx_signalled = None;
         } else {
-            self.port.rx.lock().unwrap().signalled = None;
+            self.me().rx.lock().unwrap().signalled = None;
         }
     }
 
@@ -983,6 +1038,7 @@ impl Dev {
         for c in self.tcp.values() {
             c.linger_reset();
         }
+        self.port.release_all(self.pair);
         self.tcp.clear();
         self.keys.clear();
         self.udp.clear();
@@ -1105,7 +1161,11 @@ impl Dev {
     fn add_tcp(&mut self, c: Tcp) -> io::Result<u64> {
         let tok = self.next_tok;
         self.next_tok += 1;
-        epoll_add(self.epoll.as_raw_fd(), c.fd.as_raw_fd(), SOCK_EVENTS, tok)?;
+        if let Err(e) = epoll_add(self.epoll.as_raw_fd(), c.fd.as_raw_fd(), SOCK_EVENTS, tok) {
+            self.port.release(&(false, c.key), self.pair);
+            return Err(e);
+        }
+        self.port.owner(&(false, c.key), self.pair, true);
         self.keys.insert(c.key, tok);
         self.tcp.insert(tok, c);
         Ok(tok)
@@ -1128,16 +1188,24 @@ impl Dev {
             }
             let fd: OwnedFd = s.into();
             set_nodelay(fd.as_raw_fd());
+            // Spread over the queue pairs that the guest uses.
+            let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
+            self.last_pair = to;
+            let (mac, ip) = *self.port.guest.lock().unwrap();
             let key = loop {
                 self.next_port = self.next_port.wrapping_add(1);
-                let key = (self.guest_ip, *gport, self.lease.gateway, 0x8000 | self.next_port);
-                if !self.keys.contains_key(&key) {
+                let key = (ip, *gport, self.lease.gateway, 0x8000 | self.next_port);
+                if self.port.owner(&(false, key), to, true).is_none() {
                     break key;
                 }
             };
             let iss = self.next_isn();
-            let mut c = Tcp::new(key, self.guest_mac, fd, State::SynSent, iss, self.now);
+            let mut c = Tcp::new(key, mac, fd, State::SynSent, iss, self.now);
             c.need = NEED_SYN;
+            if to != self.pair {
+                self.port.hand_over((false, key), to, Msg::Tcp(Box::new(c)));
+                continue;
+            }
             match self.add_tcp(c) {
                 Ok(tok) => self.mark(tok),
                 Err(e) => eprintln!("netd: epoll: {e}"),
@@ -1162,6 +1230,7 @@ impl Dev {
             _ => Err(io::ErrorKind::ConnectionRefused.into()),
         };
         let Ok((fd, in_progress)) = conn else {
+            self.port.release(&(false, key), self.pair);
             self.refuse(key, s, 1);
             return;
         };
@@ -1227,6 +1296,7 @@ impl Dev {
         let Some(mut c) = self.tcp.remove(&tok) else { return };
         if self.keys.get(&c.key) == Some(&tok) {
             self.keys.remove(&c.key);
+            self.port.release(&(false, c.key), self.pair);
         }
         // Descriptors of unsent data go back with the next TX pass.
         for p in c.txq.drain(..) {
@@ -1277,6 +1347,7 @@ impl Dev {
                 return false;
             }
             self.guest_mac = src;
+            self.port.guest.lock().unwrap().0 = src;
         }
         let dst: Mac = f[..6].try_into().unwrap();
         if dst != OUR_MAC && dst[0] & 1 == 0 {
@@ -1344,7 +1415,7 @@ impl Dev {
     fn flood(&mut self, segs: &[Seg]) {
         let (net, own) = (self.net.clone(), self.port.index);
         for p in net.ports.iter().filter(|p| p.index != own) {
-            let _ = self.with_port(p, |s, q, features| {
+            let _ = self.with_port(p, |s, q, features, _| {
                 if s.deliver(q, features, segs) == Some(true) {
                     q.signal();
                 }
@@ -1352,12 +1423,22 @@ impl Dev {
         }
     }
 
-    /// Runs `f` on another port's RX queue; None while it has none.
-    fn with_port<T>(&mut self, p: &Port, f: impl FnOnce(&mut Self, &mut Queue, u64) -> T) -> Option<T> {
-        let side = &mut *p.rx.lock().unwrap();
-        let mem = side.mem.as_ref()?.memory();
-        let mut q = Queue { st: side.vring.as_ref()?.get_mut(), mem: &mem, signalled: &mut side.signalled, dry: None };
-        q.ready().then(|| f(self, &mut q, side.features))
+    /// Runs `f` on an RX queue of another port; None while it has none. Each
+    /// worker keeps to one queue, so packets stay in order.
+    fn with_port<T>(&mut self, p: &Port, f: impl FnOnce(&mut Self, &mut Queue, u64, &Pair) -> T) -> Option<T> {
+        for i in [self.pair, 0] {
+            let pair = &p.pairs[i];
+            let side = &mut *pair.rx.lock().unwrap();
+            let (Some(mem), Some(vring)) = (&side.mem, &side.vring) else { continue };
+            let mem = mem.memory();
+            let st = vring.get_mut();
+            if i > 0 && !(st.is_enabled() && net::in_use(st.get_queue(), &mem)) {
+                continue;
+            }
+            let mut q = Queue { st, mem: &mem, signalled: &mut side.signalled, dry: None };
+            return q.ready().then(|| f(self, &mut q, side.features, pair));
+        }
+        None
     }
 
     /// Copies one packet into another guest's RX buffers. Returns whether it
@@ -1408,13 +1489,13 @@ impl Dev {
             let port = &net.ports[first.port];
             let (mut batch, rest): (VecDeque<_>, VecDeque<_>) = self.fwd.drain(..).partition(|f| f.port == port.index);
             self.fwd = rest;
-            let ready = self.with_port(port, |s, q, features| {
+            let ready = self.with_port(port, |s, q, features, pair| {
                 let mut bytes = 0;
                 while let Some(f) = batch.front() {
                     if s.deliver(q, features, &f.segs).is_none() {
                         if idle {
                             s.stats.fwd_waits += 1;
-                            port.wait(&s.yield_fd);
+                            pair.wait(&s.yield_fd);
                             more |= q.arm_dry();
                         }
                         break;
@@ -1460,11 +1541,94 @@ impl Dev {
         more
     }
 
+    // ---- other workers of this guest ----
+
+    /// Finds the flow of a packet, passing the packet on if another worker is
+    /// in charge (Err). With `claim`, a flow that nobody has is now ours.
+    fn lookup(&mut self, udp: bool, key: Key, segs: &[Seg], claim: bool) -> Result<Option<u64>, ()> {
+        let get = |s: &Self| if udp { &s.udp_keys } else { &s.keys }.get(&key).copied();
+        if let Some(tok) = get(self) {
+            return Ok(Some(tok));
+        }
+        match self.port.owner(&(udp, key), self.pair, claim) {
+            None => Ok(None),
+            Some(p) if p == self.pair => {
+                // On its way here.
+                for m in self.me().inbox.take_flows() {
+                    self.adopt(m);
+                }
+                Ok(get(self))
+            }
+            Some(p) => {
+                let mut data = vec![0u8; segs_len(segs)].into_boxed_slice();
+                segs_read(segs, 0, &mut data);
+                self.stats.relayed += 1;
+                self.fwd_at = Some(self.now);
+                self.port.pairs[p].inbox.send(Msg::Packet { from: self.pair, data });
+                Err(())
+            }
+        }
+    }
+
+    /// Handles what other workers have sent.
+    fn receive(&mut self) {
+        for m in self.me().inbox.take() {
+            let Msg::Packet { from, mut data } = m else {
+                self.adopt(m);
+                continue;
+            };
+            self.stats.tx_pkts += 1;
+            self.from = Some(from);
+            let seg = Seg { ptr: data.as_mut_ptr(), len: data.len() };
+            self.on_packet(&[seg], 0, false);
+            self.from = None;
+            if let Some(tok) = self.moving.take() {
+                self.migrate(tok, from);
+            }
+        }
+    }
+
+    fn adopt(&mut self, m: Msg) {
+        self.stats.moved += 1;
+        match m {
+            Msg::Tcp(c) => match self.add_tcp(*c) {
+                Ok(tok) => self.mark(tok),
+                Err(e) => eprintln!("netd: epoll: {e}"),
+            },
+            Msg::Udp(u) => {
+                self.add_udp(u);
+            }
+            Msg::Packet { .. } => unreachable!("not a flow"),
+        }
+    }
+
+    /// Hands a flow to another worker.
+    fn migrate(&mut self, tok: u64, to: usize) {
+        let ep = self.epoll.as_raw_fd();
+        let forget = |fd: RawFd| unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+        if let Some(u) = self.udp.remove(&tok) {
+            forget(u.sock.as_raw_fd());
+            self.udp_keys.remove(&u.key);
+            self.port.hand_over((true, u.key), to, Msg::Udp(Udp { foreign: 0, ..u }));
+        } else if let Some(mut c) = self.tcp.remove(&tok) {
+            forget(c.fd.as_raw_fd());
+            self.keys.remove(&c.key);
+            // The descriptors belong to this worker's queue.
+            c.unhold(&mut self.orphans);
+            c.queued = false;
+            c.later = false;
+            c.foreign = 0;
+            self.port.hand_over((false, c.key), to, Msg::Tcp(Box::new(c)));
+        }
+    }
+
     fn tcp_in(&mut self, key: Key, s: &wire::Seg, segs: &[Seg], mut off: usize, mut len: usize, head: Option<u16>) -> bool {
         let fin = s.flags & FIN != 0;
-        let Some(&tok) = self.keys.get(&key) else {
-            if s.flags & (SYN | ACK | RST) == SYN {
-                self.guest_ip = key.0;
+        let opening = s.flags & (SYN | ACK | RST) == SYN;
+        let Ok(found) = self.lookup(false, key, segs, opening) else { return false };
+        let Some(tok) = found else {
+            if opening {
+                self.port.guest.lock().unwrap().1 = key.0;
                 self.open(key, s);
             } else {
                 self.refuse(key, s, len as u32 + u32::from(fin));
@@ -1514,6 +1678,15 @@ impl Dev {
                 return false;
             }
             _ => {}
+        }
+        if self.from.is_none() {
+            c.foreign = c.foreign.saturating_sub(u32::from(len > 0));
+        } else {
+            c.mixed = true;
+            c.foreign += u32::from(len > 0);
+            if c.foreign >= MOVE_AFTER {
+                self.moving = Some(tok);
+            }
         }
         if c.on_ack(s, len, now) {
             self.stats.refused += 1;
@@ -1569,27 +1742,29 @@ impl Dev {
 
     // ---- UDP ----
 
-    fn udp_in(&mut self, key: Key, segs: &[Seg], off: usize, len: usize) {
+    fn udp_in(&mut self, key: Key, whole: &[Seg], off: usize, len: usize) {
         if key.3 == 67 {
             let mut q = vec![0u8; len];
-            segs_read(segs, off, &mut q);
+            segs_read(whole, off, &mut q);
             if let Some(r) = wire::dhcp_reply(&q, OUR_MAC, &self.lease) {
-                self.guest_ip = self.lease.guest;
+                self.port.guest.lock().unwrap().1 = self.lease.guest;
                 self.push_frame(r);
             }
             return;
         }
-        let tok = match self.udp_keys.get(&key) {
-            Some(&t) => t,
-            None => match self.open_udp(key) {
-                Some(t) => t,
-                None => return,
-            },
+        let Ok(found) = self.lookup(true, key, whole, true) else { return };
+        let Some(tok) = found.or_else(|| self.open_udp(key)) else {
+            self.port.release(&(true, key), self.pair);
+            return;
         };
         let u = self.udp.get_mut(&tok).unwrap();
+        u.foreign = if self.from.is_some() { u.foreign + 1 } else { u.foreign.saturating_sub(1) };
+        if u.foreign >= MOVE_AFTER {
+            self.moving = Some(tok);
+        }
         u.used = self.now;
         self.iov.clear();
-        segs_iov(segs, off, len, &mut self.iov);
+        segs_iov(whole, off, len, &mut self.iov);
         // Errors (full socket, earlier ICMP error) lose the datagram, as a
         // network would.
         unsafe { libc::writev(u.sock.as_raw_fd(), self.iov.as_ptr(), self.iov.len().min(1024) as i32) };
@@ -1603,17 +1778,25 @@ impl Dev {
         }
         let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
         let sock = UdpSocket::bind(any).and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s)).ok()?;
+        self.add_udp(Udp { key, mac: self.guest_mac, sock, used: self.now, foreign: 0 })
+    }
+
+    fn add_udp(&mut self, u: Udp) -> Option<u64> {
         let tok = UDP_BIT | self.next_tok;
         self.next_tok += 1;
-        epoll_add(self.epoll.as_raw_fd(), sock.as_raw_fd(), libc::EPOLLIN as u32, tok).ok()?;
-        self.udp.insert(tok, Udp { key, mac: self.guest_mac, sock, used: self.now });
-        self.udp_keys.insert(key, tok);
+        if epoll_add(self.epoll.as_raw_fd(), u.sock.as_raw_fd(), libc::EPOLLIN as u32, tok).is_err() {
+            self.port.release(&(true, u.key), self.pair);
+            return None;
+        }
+        self.udp_keys.insert(u.key, tok);
+        self.udp.insert(tok, u);
         Some(tok)
     }
 
     fn close_udp(&mut self, tok: u64) {
         if let Some(u) = self.udp.remove(&tok) {
             self.udp_keys.remove(&u.key);
+            self.port.release(&(true, u.key), self.pair);
         }
     }
 
@@ -1645,7 +1828,7 @@ impl Dev {
             return false;
         }
         let port = self.port.clone();
-        let mut side = port.rx.lock().unwrap();
+        let mut side = port.pairs[self.pair].rx.lock().unwrap();
         let rxq = &mut Queue { st: rx.get_mut(), mem: txq.mem, signalled: &mut side.signalled, dry: None };
         if rxq.ready() {
             self.requeue_starved();
@@ -1738,7 +1921,7 @@ impl Dev {
             let flags = if first { SYN } else { SYN | ACK };
             let seq = c.snd_una;
             if first {
-                c.mac = self.guest_mac; // the guest may have shown up since
+                c.mac = self.port.guest.lock().unwrap().0; // the guest may have shown up since
             }
             if !self.send_ctl(tok, rxq, seq, flags, &opts) {
                 return Ok(false);
@@ -1990,7 +2173,8 @@ impl Dev {
 }
 
 struct Backend {
-    dev: Mutex<Dev>,
+    /// One per queue pair.
+    devs: Vec<Mutex<Dev>>,
     exit: (EventConsumer, EventNotifier),
 }
 
@@ -2013,6 +2197,9 @@ impl VhostUserBackend for Backend {
             vn::VIRTIO_NET_F_GUEST_TSO4,
             vn::VIRTIO_NET_F_HOST_TSO4,
             vn::VIRTIO_NET_F_MRG_RXBUF,
+            // QEMU serves the control queue itself.
+            vn::VIRTIO_NET_F_CTRL_VQ,
+            vn::VIRTIO_NET_F_MQ,
             VIRTIO_RING_F_INDIRECT_DESC,
             VIRTIO_RING_F_EVENT_IDX,
             VIRTIO_F_VERSION_1,
@@ -2021,29 +2208,38 @@ impl VhostUserBackend for Backend {
         net.iter().fold(VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(), |f, b| f | 1 << b)
     }
 
+    fn queues_per_thread(&self) -> Vec<u64> {
+        (0..MAX_PAIRS).map(|p| 0b11 << (2 * p)).collect()
+    }
+
     fn acked_features(&self, features: u64) {
-        let mut dev = self.dev.lock().unwrap();
-        dev.features = features;
-        dev.port.rx.lock().unwrap().features = features;
+        for dev in &self.devs {
+            let mut dev = dev.lock().unwrap();
+            dev.features = features;
+            dev.me().rx.lock().unwrap().features = features;
+        }
     }
 
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
-        VhostUserProtocolFeatures::empty()
+        VhostUserProtocolFeatures::MQ
     }
 
     fn set_event_idx(&self, _enabled: bool) {}
 
     fn update_memory(&self, mem: GuestMemoryAtomic<GuestMemoryMmap>) -> io::Result<()> {
-        let mut dev = self.dev.lock().unwrap();
-        dev.release_held();
-        dev.held_mem = None;
-        dev.port.rx.lock().unwrap().mem = Some(mem.clone());
-        dev.mem = Some(mem);
+        for dev in &self.devs {
+            let mut dev = dev.lock().unwrap();
+            dev.release_held();
+            dev.held_mem = None;
+            dev.me().rx.lock().unwrap().mem = Some(mem.clone());
+            dev.mem = Some(mem.clone());
+        }
         Ok(())
     }
 
     fn stop_vring(&self, index: u32) -> io::Result<()> {
-        self.dev.lock().unwrap().stop_vring(index as usize);
+        let index = index as usize;
+        self.devs[index / 2].lock().unwrap().stop_vring(index % 2);
         Ok(())
     }
 
@@ -2051,10 +2247,11 @@ impl VhostUserBackend for Backend {
         Some((self.exit.0.try_clone().ok()?, self.exit.1.try_clone().ok()?))
     }
 
-    fn handle_event(&self, event: u16, _evset: EventSet, vrings: &[VringRwLock], _thread: usize) -> io::Result<()> {
-        let mut dev = self.dev.lock().unwrap();
+    fn handle_event(&self, event: u16, _evset: EventSet, vrings: &[VringRwLock], thread: usize) -> io::Result<()> {
+        // Events and vrings are numbered per thread.
+        let mut dev = self.devs[thread].lock().unwrap();
         if usize::from(event) == RXQ {
-            dev.port.wake_waiters();
+            dev.me().wake_waiters();
         }
         dev.run(vrings);
         Ok(())
@@ -2096,12 +2293,12 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
 
 fn serve_once(socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<()> {
     let exit = new_event_consumer_and_notifier(EventFlag::NONBLOCK)?;
-    let dev = Dev::new(cfg, net.clone(), index, forwards)?;
-    let epfd = dev.epoll.as_raw_fd();
-    let backend = Arc::new(Backend { dev: Mutex::new(dev), exit });
+    let devs = (0..MAX_PAIRS).map(|p| Dev::new(cfg, net.clone(), index, p, forwards.clone())).collect::<io::Result<Vec<_>>>()?;
+    let epfds: Vec<_> = devs.iter().map(|d| d.epoll.as_raw_fd()).collect();
+    let backend = Arc::new(Backend { devs: devs.into_iter().map(Mutex::new).collect(), exit });
     let mut daemon = VhostUserDaemon::new("netd-net".into(), backend, GuestMemoryAtomic::new(GuestMemoryMmap::new()))
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    for h in daemon.get_epoll_handlers() {
+    for (h, epfd) in daemon.get_epoll_handlers().into_iter().zip(epfds) {
         h.register_listener(epfd, EventSet::IN, u64::from(EPOLL_EVENT))?;
     }
     let _ = std::fs::remove_file(socket);

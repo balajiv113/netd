@@ -33,8 +33,9 @@ const USAGE: &str = "usage: netd [options]
   --vhost-user PATH        be the guest's vhost-user-vsock device on socket PATH (fastest;
                            QEMU: -chardev socket,path=PATH -device vhost-user-vsock-pci)
   --vhost-user-net PATH    be the guest's vhost-user-net device on socket PATH; needs no guest agent
-                           (QEMU: -chardev socket,id=c0,path=PATH -netdev vhost-user,id=n0,chardev=c0
-                           -device virtio-net-pci,netdev=n0,mac=...,rx_queue_size=1024,tx_queue_size=1024).
+                           (QEMU: -chardev socket,id=c0,path=PATH -netdev vhost-user,id=n0,chardev=c0,queues=N
+                           -device virtio-net-pci,netdev=n0,mac=...,rx_queue_size=1024,tx_queue_size=1024,
+                           mq=on,vectors=2N+2), with N = the guest's vCPUs, at most 8.
                            Repeat it for more guests: they get 192.168.5.15, .16, ... over DHCP and
                            reach each other directly; every guest needs its own MAC address
   --dns ADDR:PORT          with --vhost-user-net: where guest DNS queries go (default: first

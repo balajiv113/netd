@@ -12,6 +12,7 @@ C=${VMTEST_CACHE:-$HOME/.cache/netd-vmtest}/x
 KERNEL=${KERNEL:-$C/boot/vmlinuz-${KVER:-6.8.0-147}-generic}
 BUSYBOX=${BUSYBOX:-$C/usr/bin/busybox}
 SECS=${SECS:-3}
+QUEUES=${QUEUES:-2} # queue pairs per guest
 [ -r "$KERNEL" ] && [ -x "$BUSYBOX" ] || { echo "no KERNEL or BUSYBOX; run bench/vmtest/vmtest.sh first" >&2; exit 1; }
 cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=${CARGO_TARGET_DIR:-$ROOT/target}/release
@@ -113,8 +114,8 @@ esac
 guest() { # role mac
   exec timeout "${TIMEOUT:-240}" "qemu-system-$ARCH" "${M[@]}" -accel $ACCEL -smp 2 -m 512 -nodefaults -display none \
     -object memory-backend-memfd,id=mem,size=512M,share=on -numa node,memdev=mem \
-    -chardev "socket,id=c0,path=$W/$1.sock" -netdev vhost-user,id=n0,chardev=c0 \
-    -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,tx_queue_size=1024,romfile=" \
+    -chardev "socket,id=c0,path=$W/$1.sock" -netdev "vhost-user,id=n0,chardev=c0,queues=$QUEUES" \
+    -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,tx_queue_size=1024,mq=on,vectors=$((2 * QUEUES + 2)),romfile=" \
     -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM" \
     -serial "file:$W/$1.log" -no-reboot
 }
@@ -128,7 +129,7 @@ if grep -q fwd-ready "$W/a.log"; then
   echo "NETVM: host netd open fds $(ls "/proc/$NETD/fd" | wc -l)" >> "$W/fwd.txt"
 fi
 wait $Q || true
-{ grep -h -a 'NETVM: b lease' "$W/b.log"; grep -a NETVM "$W/a.log"; cat "$W/fwd.txt" 2>/dev/null; grep -v 'stats Stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt" || true
+{ grep -h -a 'NETVM: b lease' "$W/b.log"; grep -a NETVM "$W/a.log"; cat "$W/fwd.txt" 2>/dev/null; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt" || true
 cat "$W"/qemu-?.log
 echo "logs: $W"
 if grep -q DONE "$W/out.txt" && ! grep -qE 'FAIL|error -|"errors":[1-9].*"conns":[1-9]' "$W/out.txt" &&

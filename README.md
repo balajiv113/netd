@@ -22,9 +22,11 @@ netd --vhost-user-net /tmp/a.sock --vhost-user-net /tmp/b.sock \
      --forward 127.0.0.1:8080=80 --forward 127.0.0.1:8081=192.168.5.16:80
 qemu-system-x86_64 ... \
      -object memory-backend-memfd,id=mem,size=2G,share=on -numa node,memdev=mem \
-     -chardev socket,id=c0,path=/tmp/a.sock -netdev vhost-user,id=n0,chardev=c0 \
-     -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a,rx_queue_size=1024,tx_queue_size=1024
+     -chardev socket,id=c0,path=/tmp/a.sock -netdev vhost-user,id=n0,chardev=c0,queues=2 \
+     -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a,rx_queue_size=1024,tx_queue_size=1024,mq=on,vectors=6
 ```
+
+Use one queue pair per vCPU (`queues=N,mq=on,vectors=2N+2`, up to 8).
 
 Guests get 192.168.5.15, .16, ... over DHCP. 192.168.5.2 is the gateway and
 leads to the host's loopback; 192.168.5.3 answers DNS through the host's
@@ -47,14 +49,16 @@ payload moves between guest packet buffers and host sockets in one copy:
 
 A transfer to the host is copied three times in all (application to guest
 kernel, guest to host socket, socket to application) against two on the host's
-loopback and four with the agent. Each guest has its own worker thread, which
-polls for `--busy-poll-us` after the last work before it sleeps.
+loopback and four with the agent. Each queue pair of a guest has its own worker thread, which
+polls for `--busy-poll-us` after the last work before it sleeps. A connection
+belongs to one worker and moves when its data starts to arrive on another
+queue; other packets on the wrong queue are passed on to the right worker.
 
 `net.core.busy_read=50` in the guest lets blocking reads poll the network card,
 which can shorten round trips at the cost of guest CPU time.
 
 Limitations: IPv4 only between guest and host (guests can use IPv6 among
-themselves); no ICMP beyond the gateway; one queue pair per guest. Guests on
+themselves); no ICMP beyond the gateway; at most 8 queue pairs per guest. Guests on
 the same netd can reach each other. MAC addresses cannot be taken over from a
 running guest, but IP addresses are not policed.
 
