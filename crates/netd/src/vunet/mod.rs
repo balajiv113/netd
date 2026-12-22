@@ -120,6 +120,13 @@ const GAP_WAIT: Duration = Duration::from_millis(2);
 /// How often busy downloads are spread over the workers, and what is busy.
 const BALANCE: Duration = Duration::from_millis(20);
 const BUSY_BYTES: u32 = 96 << 10;
+/// A connection stays this long before it is moved for the guest's sake.
+const SETTLE: Duration = Duration::from_millis(200);
+/// While a stream arrives faster than this, wait for more after a short read
+/// instead of sending the guest many small packets. Reads below the size are
+/// taken for messages, which are never held back.
+const COALESCE: Duration = Duration::from_micros(30);
+const STREAM_READ: usize = 16 << 10;
 
 const YIELD_TOK: u64 = 0;
 const LISTENER_BIT: u64 = 1 << 63;
@@ -400,6 +407,14 @@ struct Tcp {
     ahead_since: Instant,
     /// snd_max and rcv_nxt at the last look at the load.
     seen: (u32, u32),
+    /// Was moving much data then.
+    busy: bool,
+    /// Acknowledgments since then that came by another worker.
+    other_acks: u32,
+    settled_at: Instant,
+    /// When and how much was last read from the socket.
+    read_at: Instant,
+    read_len: usize,
 }
 
 impl Tcp {
@@ -449,6 +464,11 @@ impl Tcp {
             ahead: Vec::new(),
             ahead_since: now,
             seen: (iss, 0),
+            busy: false,
+            other_acks: 0,
+            settled_at: now,
+            read_at: now,
+            read_len: 0,
         }
     }
 
@@ -860,6 +880,8 @@ struct Dev {
     work: Vec<u64>,
     starved: Vec<u64>,
     later: Vec<u64>,
+    /// Streams that wait for more to read.
+    delayed: Vec<u64>,
     /// Descriptors of dropped connections, to be given back.
     orphans: Vec<(u16, u32)>,
 
@@ -945,6 +967,7 @@ impl Dev {
             work: Vec::new(),
             starved: Vec::new(),
             later: Vec::new(),
+            delayed: Vec::new(),
             orphans: Vec::new(),
             segs: Vec::with_capacity(1024),
             iov: Vec::with_capacity(1100),
@@ -999,6 +1022,7 @@ impl Dev {
             let before = self.stats.work();
             self.poll_epoll();
             self.receive();
+            self.resume_delayed();
             if txq.ready() {
                 self.process_tx(txq);
                 self.forward(txq, false);
@@ -1008,14 +1032,14 @@ impl Dev {
             if worked {
                 last_work = self.now;
             }
-            if self.now - start >= MAX_POLL && (worked || !self.work.is_empty()) {
+            if self.now - start >= MAX_POLL && (worked || !self.work.is_empty() || !self.delayed.is_empty()) {
                 // Let others have the locks and come back through the event loop.
                 unsafe { libc::eventfd_write(self.yield_fd.as_raw_fd(), 1) };
                 break;
             }
             // While polling, the guest has no reason to kick.
             let active = !self.tcp.is_empty() || self.fwd_at.is_some_and(|t| self.now - t < self.busy_poll);
-            if !self.work.is_empty() || worked || (active && self.now - last_work < self.busy_poll) {
+            if !self.work.is_empty() || !self.delayed.is_empty() || worked || (active && self.now - last_work < self.busy_poll) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1053,6 +1077,18 @@ impl Dev {
         if let Some(c) = self.tcp.get_mut(&tok) {
             mark(&mut self.work, tok, c);
         }
+    }
+
+    fn resume_delayed(&mut self) {
+        let (tcp, work, now) = (&mut self.tcp, &mut self.work, self.now);
+        self.delayed.retain(|&tok| {
+            let Some(c) = tcp.get_mut(&tok) else { return false };
+            let wait = !c.hup && now.saturating_duration_since(c.read_at) < COALESCE;
+            if !wait {
+                mark(work, tok, c);
+            }
+            wait
+        });
     }
 
     fn requeue_starved(&mut self) {
@@ -1105,6 +1141,7 @@ impl Dev {
         self.work.clear();
         self.starved.clear();
         self.later.clear();
+        self.delayed.clear();
     }
 
     // ---- timers ----
@@ -1137,9 +1174,13 @@ impl Dev {
         unsafe { libc::timerfd_settime(self.timer.as_raw_fd(), 0, &t, std::ptr::null_mut()) };
     }
 
-    /// Moves a busy download to a worker that has at least two fewer busy
-    /// connections. Connections start on the queue of the CPU that opened
-    /// them, and only uploads leave it by themselves.
+    /// Moves a busy connection to a worker that has at least two fewer of
+    /// them. Connections start on the queue of the CPU that opened them, and
+    /// their interrupts attract the application, so they tend to crowd.
+    ///
+    /// A lone download moves when all acknowledgments come from the CPU that
+    /// gets its packets. That CPU then does all the work, protocol and
+    /// application, and the guest's scheduler sees no reason to change it.
     fn balance(&mut self) {
         if self.now.saturating_duration_since(self.balanced_at) < BALANCE {
             return;
@@ -1149,18 +1190,20 @@ impl Dev {
         for (&tok, c) in &mut self.tcp {
             let (down, up) = (c.snd_max.wrapping_sub(c.seen.0), c.rcv_nxt.wrapping_sub(c.seen.1));
             c.seen = (c.snd_max, c.rcv_nxt);
-            if c.state == State::Open && down.max(up) > BUSY_BYTES {
+            c.busy = c.state == State::Open && down.max(up) > BUSY_BYTES;
+            let others = std::mem::take(&mut c.other_acks);
+            if c.busy {
                 load += 1;
-                if down > BUSY_BYTES && up < BUSY_BYTES && c.recover.is_none() {
-                    candidate = Some(tok);
+                if c.recover.is_none() && self.now.saturating_duration_since(c.settled_at) >= SETTLE {
+                    candidate = Some((tok, down > up && others == 0));
                 }
             }
         }
         self.me().load.store(load, Ordering::Relaxed);
-        let (Some(tok), 2..) = (candidate, load) else { return };
+        let Some((tok, crowded)) = candidate else { return };
         let others = self.port.pairs.iter().enumerate().filter(|(i, p)| *i != self.pair && p.active());
         let Some((to, l)) = others.map(|(i, p)| (i, p.load.load(Ordering::Relaxed))).min_by_key(|x| x.1) else { return };
-        if l + 2 <= load {
+        if l + 2 <= load || (crowded && l == 0 && load == 1) {
             self.port.pairs[to].load.fetch_add(1, Ordering::Relaxed);
             self.me().load.fetch_sub(1, Ordering::Relaxed);
             self.migrate(tok, to);
@@ -1711,6 +1754,8 @@ impl Dev {
             c.queued = false;
             c.later = false;
             c.foreign = 0;
+            c.other_acks = 0;
+            c.settled_at = self.now;
             self.port.hand_over((false, c.key), to, Msg::Tcp(Box::new(c)));
         }
     }
@@ -1777,8 +1822,15 @@ impl Dev {
         } else {
             c.mixed = true;
             c.foreign += u32::from(len > 0);
+            c.other_acks += u32::from(len == 0);
             if c.foreign >= MOVE_AFTER {
-                self.moving = Some(tok);
+                // The guest tends to run all senders on the CPU that gets the
+                // interrupts; following all of them would leave it that way.
+                let load = |p: usize| self.port.pairs[p].load.load(Ordering::Relaxed);
+                if !c.busy || self.from.is_some_and(|p| load(p) < load(self.pair)) {
+                    self.moving = Some(tok);
+                }
+                c.foreign = 0;
             }
         }
         if c.on_ack(s, len, now) {
@@ -2150,6 +2202,12 @@ impl Dev {
             self.stats.window_full += 1;
             return Ok(true); // the next acknowledgment brings it back
         }
+        if (STREAM_READ..RX_BATCH).contains(&c.read_len) && !c.hup && self.now.saturating_duration_since(c.read_at) < COALESCE {
+            if !self.delayed.contains(&tok) {
+                self.delayed.push(tok);
+            }
+            return Ok(true);
+        }
         let mss = c.mss;
         let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
         let mut want = room.min(RX_BATCH);
@@ -2235,6 +2293,9 @@ impl Dev {
                 c.readable = false;
             }
             self.stats.rx_bytes += left as u64;
+            c.read_at = self.now;
+            // Limited by the window or by buffers, there may be more.
+            c.read_len = if left == total { 0 } else { left };
             if left > 0 && c.snd_una == c.snd_max {
                 c.sent_at = self.now;
             }

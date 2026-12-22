@@ -923,9 +923,54 @@ fn busy_downloads_are_spread() {
     a.run();
     a.dev.balanced_at -= BALANCE;
     a.dev.on_tick();
+    assert_eq!(a.dev.tcp.len(), 2, "not right after they were opened");
+    let tick = |a: &mut Guest| {
+        a.dev.balanced_at -= BALANCE;
+        a.dev.tcp.values_mut().for_each(|c| {
+            c.settled_at -= SETTLE;
+            c.seen.0 = c.snd_una;
+        });
+        a.dev.on_tick();
+    };
+    tick(&mut a);
     assert_eq!((a.dev.tcp.len(), a.dev.port.pairs[1].load.load(Ordering::Relaxed)), (1, 1));
     // One each: they stay.
-    a.dev.balanced_at -= BALANCE;
-    a.dev.on_tick();
+    tick(&mut a);
     assert_eq!(a.dev.tcp.len(), 1);
+    // The other queue is free: one that keeps a single CPU busy goes there,
+    // but not one whose acknowledgments come from elsewhere.
+    a.dev.port.pairs[1].load.store(0, Ordering::Relaxed);
+    a.dev.tcp.values_mut().for_each(|c| c.other_acks = 5);
+    tick(&mut a);
+    assert_eq!(a.dev.tcp.len(), 1);
+    tick(&mut a);
+    assert_eq!(a.dev.tcp.len(), 0);
+}
+
+#[test]
+fn streams_are_coalesced_but_messages_are_not() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    let mut reads = |g: &mut Guest, len: usize| {
+        s.write_all(&pattern(len)).unwrap();
+        g.dev.now = Instant::now();
+        g.dev.poll_epoll();
+        let tok = *g.dev.tcp.keys().next().unwrap();
+        g.dev.tcp.get_mut(&tok).unwrap().read_at = g.dev.now;
+        let before = g.dev.stats.rx_reads;
+        let v = g.vrings.clone();
+        let mem = g.mem.memory().into_inner();
+        let mut sig = None;
+        g.dev.service_all(&v[RXQ], &mut Queue { st: v[TXQ].get_mut(), mem: &mem, signalled: &mut sig, dry: None }, false);
+        g.dev.stats.rx_reads > before
+    };
+    assert!(reads(&mut g, 100));
+    assert!(reads(&mut g, 40_000), "a message was sent before");
+    assert!(!reads(&mut g, 40_000), "a stream waits for more");
+    assert_eq!(g.dev.delayed.len(), 1);
+    // It is not forgotten.
+    g.run();
+    assert!(g.dev.delayed.is_empty());
+    p.receive(&mut g, || false);
+    assert_eq!(p.data.len(), 80_100);
 }
