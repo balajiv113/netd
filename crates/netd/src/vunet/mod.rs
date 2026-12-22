@@ -120,7 +120,7 @@ const GAP_WAIT: Duration = Duration::from_millis(2);
 /// How often busy downloads are spread over the workers, and what is busy.
 const BALANCE: Duration = Duration::from_millis(20);
 const BUSY_BYTES: u32 = 96 << 10;
-/// A connection stays this long before it is moved for the guest's sake.
+/// A connection stays this long before it is moved to spread the load.
 const SETTLE: Duration = Duration::from_millis(200);
 /// While a stream arrives faster than this, wait for more after a short read
 /// instead of sending the guest many small packets. Reads below the size are
@@ -409,8 +409,6 @@ struct Tcp {
     seen: (u32, u32),
     /// Was moving much data then.
     busy: bool,
-    /// Acknowledgments since then that came by another worker.
-    other_acks: u32,
     settled_at: Instant,
     /// When and how much was last read from the socket.
     read_at: Instant,
@@ -465,7 +463,6 @@ impl Tcp {
             ahead_since: now,
             seen: (iss, 0),
             busy: false,
-            other_acks: 0,
             settled_at: now,
             read_at: now,
             read_len: 0,
@@ -1177,10 +1174,8 @@ impl Dev {
     /// Moves a busy connection to a worker that has at least two fewer of
     /// them. Connections start on the queue of the CPU that opened them, and
     /// their interrupts attract the application, so they tend to crowd.
-    ///
-    /// A lone download moves when all acknowledgments come from the CPU that
-    /// gets its packets. That CPU then does all the work, protocol and
-    /// application, and the guest's scheduler sees no reason to change it.
+    /// (A lone connection stays even if one guest CPU does all its work: the
+    /// application only follows it, over and over.)
     fn balance(&mut self) {
         if self.now.saturating_duration_since(self.balanced_at) < BALANCE {
             return;
@@ -1191,19 +1186,18 @@ impl Dev {
             let (down, up) = (c.snd_max.wrapping_sub(c.seen.0), c.rcv_nxt.wrapping_sub(c.seen.1));
             c.seen = (c.snd_max, c.rcv_nxt);
             c.busy = c.state == State::Open && down.max(up) > BUSY_BYTES;
-            let others = std::mem::take(&mut c.other_acks);
             if c.busy {
                 load += 1;
                 if c.recover.is_none() && self.now.saturating_duration_since(c.settled_at) >= SETTLE {
-                    candidate = Some((tok, down > up && others == 0));
+                    candidate = Some(tok);
                 }
             }
         }
         self.me().load.store(load, Ordering::Relaxed);
-        let Some((tok, crowded)) = candidate else { return };
+        let Some(tok) = candidate else { return };
         let others = self.port.pairs.iter().enumerate().filter(|(i, p)| *i != self.pair && p.active());
         let Some((to, l)) = others.map(|(i, p)| (i, p.load.load(Ordering::Relaxed))).min_by_key(|x| x.1) else { return };
-        if l + 2 <= load || (crowded && l == 0 && load == 1) {
+        if l + 2 <= load {
             self.port.pairs[to].load.fetch_add(1, Ordering::Relaxed);
             self.me().load.fetch_sub(1, Ordering::Relaxed);
             self.migrate(tok, to);
@@ -1754,7 +1748,6 @@ impl Dev {
             c.queued = false;
             c.later = false;
             c.foreign = 0;
-            c.other_acks = 0;
             c.settled_at = self.now;
             self.port.hand_over((false, c.key), to, Msg::Tcp(Box::new(c)));
         }
@@ -1822,7 +1815,6 @@ impl Dev {
         } else {
             c.mixed = true;
             c.foreign += u32::from(len > 0);
-            c.other_acks += u32::from(len == 0);
             if c.foreign >= MOVE_AFTER {
                 // The guest tends to run all senders on the CPU that gets the
                 // interrupts; following all of them would leave it that way.

@@ -937,14 +937,10 @@ fn busy_downloads_are_spread() {
     // One each: they stay.
     tick(&mut a);
     assert_eq!(a.dev.tcp.len(), 1);
-    // The other queue is free: one that keeps a single CPU busy goes there,
-    // but not one whose acknowledgments come from elsewhere.
+    // Nor does a lone one move, even to a queue without any.
     a.dev.port.pairs[1].load.store(0, Ordering::Relaxed);
-    a.dev.tcp.values_mut().for_each(|c| c.other_acks = 5);
     tick(&mut a);
     assert_eq!(a.dev.tcp.len(), 1);
-    tick(&mut a);
-    assert_eq!(a.dev.tcp.len(), 0);
 }
 
 #[test]
