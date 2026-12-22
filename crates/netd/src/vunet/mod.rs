@@ -1296,7 +1296,7 @@ impl Dev {
         if self.tick.is_some_and(|t| t.0 == FAST_TICK) {
             return;
         }
-        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.readable && (c.snd_wnd == 0 || c.reserve > 0));
+        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && c.readable);
         let want = if !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
             Some(FAST_TICK)
         } else if !self.udp.is_empty() {
@@ -1364,13 +1364,6 @@ impl Dev {
                     continue;
                 }
                 c.need |= NEED_SYN;
-            } else if c.reserve > 0 && c.readable && c.inflight() == 0 && c.snd_wnd > 0 {
-                // Nothing is under way that could still make room: the
-                // reserve is what holds the data back.
-                c.reserve = 0;
-                c.sent_at = now;
-                mark(&mut self.work, tok, c);
-                continue;
             } else if c.snd_una != c.snd_max {
                 self.stats.retransmits += 1;
                 c.rewind();
@@ -2427,11 +2420,11 @@ impl Dev {
         let mss = c.mss;
         let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
         let wnd = c.snd_wnd as usize;
-        // The guest tells when the window opens again; if not, the timer
-        // makes the reserve smaller.
-        let room = wnd.saturating_sub(c.reserve as usize).min(self.max_inflight).saturating_sub(inflight);
-        let crumbs = c.reserve > 0 && room < c.mss.min(c.max_wnd as usize / 8);
-        if room == 0 || (room < c.mss && inflight > 0) || crumbs {
+        // The reserve never holds back the only packet: a guest short of memory
+        // shrinks its window below it, and would have no reason to report.
+        let least = if inflight == 0 { packet.min(wnd) } else { 0 };
+        let room = wnd.saturating_sub(c.reserve as usize).min(self.max_inflight).saturating_sub(inflight).max(least);
+        if room == 0 || (room < mss && inflight > 0) {
             self.stats.window_full += 1;
             return Ok(true); // the next acknowledgment brings it back
         }
