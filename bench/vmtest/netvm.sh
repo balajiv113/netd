@@ -48,10 +48,11 @@ if [ "$role" = b ]; then
 fi
 G=192.168.5.2; B=192.168.5.16
 if grep -q stress= /proc/cmdline; then
-  # Many short downloads, until one stalls.
+  # Many short transfers, until a download stalls.
   for i in $(seq $(grep -o 'stress=[^ ]*' /proc/cmdline | cut -d= -f2)); do
-    r=$(iperf3 -c $G -t 1 -R --connect-timeout 5000 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
-    say "perf stress-$i $r"
+    u=$(iperf3 -c $G -t 2 -O 1 --connect-timeout 5000 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
+    r=$(iperf3 -c $G -t 2 -O 1 -R --connect-timeout 5000 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
+    say "perf stress-$i up $u down $r"
     case $r in *Gbits*) ;; *) say "FAIL stress-$i"; break ;; esac
   done
   poweroff -f
@@ -134,7 +135,7 @@ fi
 wait $Q || true
 if [ -n "${STRESS:-}" ]; then
   grep -a NETVM "$W/a.log" | tr -d '\r'
-  ! grep -aq FAIL "$W/a.log" || { grep -E '192.168.5.15|netd: queue' "$W/netd.log" | tail -60; exit 1; }
+  ! grep -aq FAIL "$W/a.log" || { grep -E '192.168.5.15|netd: queue' "$W/netd.log" | tail -30 | cut -c1-900; exit 1; }
   grep -E 'stats 192.168.5.15/|netd: conn .192.168.5.15' "$W/netd.log" | tail -12
   exit
 fi
