@@ -46,12 +46,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          sudo chmod 666 /dev/kvm
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 iperf3 cpio zstd python3 >/dev/null
+          # Afterwards: installing QEMU resets the permissions.
+          sudo udevadm settle; sudo chmod 666 /dev/kvm; test -w /dev/kvm
           lscpu | grep "Model name"
           bench/vmtest/vmtest.sh >/dev/null
-          for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress }} "$e" bench/vmtest/netvm.sh; done
+          for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress }} "$e" bench/vmtest/netvm.sh || r=1; done; test -w /dev/kvm; exit ${r:-0}
 
   linux-kvm:
     if: ${{ !inputs.stress }}
