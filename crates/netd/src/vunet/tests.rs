@@ -527,6 +527,48 @@ fn zero_window_is_probed_and_resumes() {
     });
 }
 
+/// Another thread's write fills the socket, which drains before the result is
+/// looked at: there is no further event to wait for.
+#[test]
+fn a_socket_that_drains_during_a_write_stays_writable() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    g.dev.offload = 1;
+    let data = vec![7u8; 60_000];
+    // Until the socket is full, and a write by the other thread is under way.
+    let mut sent = 0;
+    let tok = loop {
+        g.dev.run(&[]);
+        let (&tok, c) = g.dev.tcp.iter().next().unwrap();
+        if !c.writable {
+            break tok;
+        }
+        assert!(sent < 100 << 20, "the socket never fills");
+        p.send(&mut g, ACK, &[], &data);
+        sent += data.len();
+        while g.used(TXQ).is_some() {
+            g.tx_done += 1;
+        }
+    };
+    g.dev.tcp.get_mut(&tok).unwrap().writable = true;
+    g.dev.offload(&[tok]);
+    assert!(g.dev.tcp[&tok].writing);
+    g.dev.writers[0].wait();
+    // Drains now; the event comes before the result.
+    let reader = std::thread::spawn(move || {
+        let mut b = vec![0; 1 << 20];
+        let mut n = 0;
+        while n < sent {
+            n += s.read(&mut b).unwrap();
+        }
+        s
+    });
+    g.dev.handle_events(&[Event { tok, writable: true, ..Event::default() }]);
+    g.dev.reap(true);
+    assert!(g.dev.tcp[&tok].writable);
+    g.until(|_| reader.is_finished().then_some(()));
+}
+
 /// Sends more than the guest's window, of which it drops everything after the
 /// first packet; returns the guest once netd has filled the window.
 fn dropped_tail() -> (Guest, Peer, TcpStream, Vec<u8>) {

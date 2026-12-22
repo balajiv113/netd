@@ -47,6 +47,15 @@ if [ "$role" = b ]; then
   while :; do say ready; sleep 1; ping -c1 -W1 192.168.5.2 >/dev/null; done
 fi
 G=192.168.5.2; B=192.168.5.16
+if grep -q stress= /proc/cmdline; then
+  # Many short downloads, until one stalls.
+  for i in $(seq $(grep -o 'stress=[^ ]*' /proc/cmdline | cut -d= -f2)); do
+    r=$(iperf3 -c $G -t 1 -R --connect-timeout 5000 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
+    say "perf stress-$i $r"
+    case $r in *Gbits*) ;; *) say "FAIL stress-$i"; break ;; esac
+  done
+  poweroff -f
+fi
 ping -c1 -W5 $G >/dev/null && say "ok ping gateway" || say "FAIL ping gateway"
 nslookup test.netd 2>/dev/null | grep -q 10.9.8.7 && say "ok dns" || say "FAIL dns"
 sum=$(wget -q -O - http://$G:7080/blob | md5sum | cut -d' ' -f1)
@@ -56,6 +65,11 @@ dd if=/dev/zero bs=65536 count=300 2>/dev/null | tr '\0' x | nc $G 7081 | grep -
 say "refused $(nbench crr $G:1 1 2>&1)"
 perf() { # name target iperf-args
   local n=$1 t=$2; shift 2
+  if [ $t = $G ] && grep -q tool=nbench /proc/cmdline; then
+    # The host has no iperf3.
+    local dir=up c=1; [ "$1" = -P ] && { c=$2; shift 2; }; [ "$1" = -R ] && dir=down; [ "$1" = -u ] && return
+    say "perf $n $(nbench $dir $t:7000 $S $c 2>&1)"; return
+  fi
   say "perf $n $(iperf3 -c $t -t $S -O 1 --connect-timeout 5000 "$@" 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')"
 }
 perf up1 $G; perf down1 $G -R; perf up4 $G -P 4; perf down4 $G -P 4 -R
@@ -66,6 +80,7 @@ i=0; until ping -c1 -W1 $B >/dev/null; do i=$((i+1)); [ $i -lt 90 ] || { say "FA
 perf g2g-up1 $B; perf g2g-down1 $B -R; perf g2g-up4 $B -P 4; perf g2g-bidir $B --bidir
 say "g2g-rr $(nbench rr $B:7000 2000 2>&1)"
 say "g2g-crr $(nbench crr $B:7000 2 2>&1)"
+grep -q tool=nbench /proc/cmdline && { say DONE; poweroff -f; }
 iperf3 -s -1 -p 5301 >/dev/null 2>&1 & fwd=$!
 # Port 5301 in state LISTEN.
 until cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -q ':14B5 .* 0A '; do sleep 0.1; done
@@ -75,40 +90,18 @@ say DONE; poweroff -f
 EOS
 chmod +x "$R/init" "$R/dhcp.sh"
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -1 > "$W/initrd.gz")
+# For vz.sh, which runs where this guest cannot be put together.
+[ -z "${INITRD_OUT:-}" ] || { cp "$W/initrd.gz" "$INITRD_OUT"; rm -r "$W"; exit; }
 
 mkdir "$W/www"; echo small-file > "$W/www/small"
 head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5sum "$W/www/blob" | cut -d' ' -f1)
-cat > "$W/host.py" <<'EOS'
-import http.server, os, socket, sys, threading
-os.chdir(sys.argv[1])
-class H(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, *a): pass
-    # No Content-Length: only the connection's end tells the client it is over.
-    def do_GET(self):
-        self.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n" + open(self.path[1:], "rb").read())
-def upload():
-    l = socket.create_server(("127.0.0.1", 7081))
-    while True:
-        c, n, ok = l.accept()[0], 0, 1
-        while d := c.recv(1 << 20):
-            n += len(d); ok &= d.count(b"x") == len(d)
-        c.sendall(b"%d %d\n" % (n, ok)); c.close()
-def dns():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 7053))
-    while True:
-        q, a = s.recvfrom(512); end = q.index(0, 12) + 5
-        if q[end - 3] == 1: s.sendto(q[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + q[12:end] + b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4\x0a\x09\x08\x07", a)
-        else: s.sendto(q[:2] + b"\x81\x80\0\1\0\0\0\0\0\0" + q[12:end], a)
-for f in (upload, dns): threading.Thread(target=f, daemon=True).start()
-http.server.ThreadingHTTPServer(("127.0.0.1", 7080), H).serve_forever()
-EOS
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
-python3 "$W/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
+python3 -B "$ROOT/bench/vmtest/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
 iperf3 -s -p 5201 >"$W/iperf.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
 OPT=--vhost-user-net; [ "$LINK" = vhost ] || OPT=--net-stream
-NETD_STATS=1 "$N/netd" "$OPT" "$W/a.sock" "$OPT" "$W/b.sock" --dns 127.0.0.1:7053 \
+NETD_STATS=$([ -n "${STRESS:-}" ] && echo 2 || echo 1) "$N/netd" "$OPT" "$W/a.sock" "$OPT" "$W/b.sock" --dns 127.0.0.1:7053 \
   --forward 127.0.0.1:15301=5301 --forward 127.0.0.1:15302=192.168.5.16:5201 >"$W/netd.log" 2>&1 & PIDS+=($!); NETD=$!
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 ARCH=$(uname -m); ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
@@ -126,7 +119,7 @@ guest() { # role mac
   fi
   exec timeout "${TIMEOUT:-240}" "qemu-system-$ARCH" "${M[@]}" -accel $ACCEL -smp 2 -m 512 -nodefaults -display none \
     "${NET[@]}" \
-    -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM" \
+    -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM${STRESS:+ stress=$STRESS}" \
     -serial "file:$W/$1.log" -no-reboot
 }
 guest b 52:54:00:00:00:0b 2>"$W/qemu-b.log" & PIDS+=($!)
@@ -139,6 +132,11 @@ if grep -q fwd-ready "$W/a.log"; then
   echo "NETVM: host netd open fds $(ls "/proc/$NETD/fd" | wc -l)" >> "$W/fwd.txt"
 fi
 wait $Q || true
+if [ -n "${STRESS:-}" ]; then
+  grep -a NETVM "$W/a.log" | tr -d '\r'
+  ! grep -aq FAIL "$W/a.log" || { grep -E '192.168.5.15|netd: queue' "$W/netd.log" | tail -60; exit 1; }
+  exit
+fi
 { grep -h -a 'NETVM: b lease' "$W/b.log"; grep -a NETVM "$W/a.log"; cat "$W/fwd.txt" 2>/dev/null; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt" || true
 cat "$W"/qemu-?.log
 echo "logs: $W"

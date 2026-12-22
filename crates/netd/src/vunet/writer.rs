@@ -69,6 +69,14 @@ impl Writer {
         self.thread.as_ref().unwrap().thread().unpark();
     }
 
+    /// Waits for the write, but leaves its result where it is.
+    #[cfg(test)]
+    pub fn wait(&self) {
+        while self.shared.state.load(Ordering::Acquire) != DONE {
+            std::thread::yield_now();
+        }
+    }
+
     /// The connection, the size asked for and the result of a completed write.
     pub fn finished(&mut self, wait: bool) -> Option<(u64, usize, Result<usize, i32>)> {
         let (tok, want) = self.current?;

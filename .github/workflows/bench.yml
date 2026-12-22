@@ -20,6 +20,10 @@ on:
         type: boolean
         required: false
         default: false
+      stress:
+        description: "only repeat this many short downloads on a minimal guest"
+        required: false
+        default: ""
   push:
     branches: [main]
     paths: ["crates/**", "bench/**", ".github/workflows/bench.yml"]
@@ -31,7 +35,22 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo clippy --all-targets -- -D warnings && cargo test
 
+  stress:
+    if: ${{ inputs.stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 iperf3 cpio zstd python3 >/dev/null
+          lscpu | grep "Model name"
+          bench/vmtest/vmtest.sh >/dev/null
+          STRESS=${{ inputs.stress }} bench/vmtest/netvm.sh
+
   linux-kvm:
+    if: ${{ !inputs.stress }}
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 90

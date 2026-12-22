@@ -414,6 +414,8 @@ struct Tcp {
     txq_bytes: usize,
     /// A writer thread is at work on the front of `txq`.
     writing: bool,
+    /// The socket became writable during that write.
+    drained: bool,
     writable: bool,
     guest_fin: bool,
     wr_shut: bool,
@@ -486,6 +488,7 @@ impl Tcp {
             txq: VecDeque::new(),
             txq_bytes: 0,
             writing: false,
+            drained: false,
             writable: false,
             guest_fin: false,
             wr_shut: false,
@@ -956,6 +959,8 @@ struct Dev {
     ack_bytes: usize,
     late_irq: bool,
     no_reserve: bool,
+    /// Print the state of busy connections, too.
+    stats_conns: bool,
     next_tok: u64,
     next_port: u16,
     /// Queue pair that got the last forwarded connection.
@@ -1033,6 +1038,7 @@ impl Dev {
             rx_batch: knob("NETD_RX_BATCH", RX_BATCH),
             max_inflight: knob("NETD_MAX_INFLIGHT", usize::MAX),
             ack_bytes: knob("NETD_ACK_BYTES", 0),
+            stats_conns: knob("NETD_STATS", 0) > 1,
             no_reserve: knob("NETD_NO_RESERVE", 0) != 0,
             late_irq: knob("NETD_LATE_IRQ", 0) != 0,
             next_tok: 1,
@@ -1206,6 +1212,19 @@ impl Dev {
         }
         if self.stats.wakeups > 1 {
             eprintln!("netd: stats {}/{} {:?} tcp={} udp={}", self.port.ip, self.pair, self.stats, self.tcp.len(), self.udp.len());
+        }
+        if self.stats_conns {
+            for c in self.tcp.values().filter(|c| c.snd_una != c.snd_max || c.readable || c.txq_bytes > 0) {
+                eprintln!(
+                    "netd: conn {:?} {:?} inflight={}/{} wnd={} max={} reserve={} rto={:?} waited={:?} readable={} eof={} hup={} refused={} recover={:?} burst={} mixed={} queued={} discard={} need={} mss={} txq={} writable={} writing={}",
+                    c.key, c.state, c.inflight(), c.snd_max.wrapping_sub(c.snd_una), c.snd_wnd, c.max_wnd, c.reserve, c.rto,
+                    self.now.saturating_duration_since(c.sent_at), c.readable, c.eof, c.hup, c.refused, c.recover.map(|r| r.wrapping_sub(c.snd_una)),
+                    c.burst, c.mixed, c.queued, c.discard, c.need, c.mss, c.txq_bytes, c.writable, c.writing
+                );
+            }
+            let v = self.vring(RXQ);
+            let avail = self.mem.as_ref().and_then(|m| v.ring(m)).map(|r| r.avail_idx());
+            eprintln!("netd: queue {} rx next={} avail={avail:?} starved={} work={} tick={:?}", self.pair, v.next_avail, self.starved.len(), self.work.len(), self.tick);
         }
         self.stats = Stats::default();
         self.stats_at = Some(Instant::now());
@@ -1414,6 +1433,7 @@ impl Dev {
                 c.hup |= ev.hup;
                 c.readable |= ev.readable;
                 c.writable |= ev.writable;
+                c.drained |= ev.writable;
                 mark(&mut self.work, tok, c);
             }
         }
@@ -2202,6 +2222,7 @@ impl Dev {
             }
             let c = self.tcp.get_mut(&tok).unwrap();
             c.writing = true;
+            c.drained = false;
             // SAFETY: the pieces and the socket stay until `reap` has seen the
             // result; see `settle` and `release_held`.
             unsafe { self.writers[i].start(tok, c.fd.as_raw_fd(), |iov| c.gather(self.tx_batch, iov)) };
@@ -2217,7 +2238,11 @@ impl Dev {
             let Some((tok, want, res)) = w.finished(wait) else { continue };
             let c = self.tcp.get_mut(&tok).expect("connection outlives its writes");
             c.writing = false;
-            if c.written(want, res, &mut self.orphans, &mut self.stats).is_err() {
+            let done = c.written(want, res, &mut self.orphans, &mut self.stats);
+            // The event may be newer than the write that filled the socket,
+            // and there will not be another.
+            c.writable |= c.drained;
+            if done.is_err() {
                 failed.push(tok);
             } else {
                 mark(&mut self.work, tok, c);

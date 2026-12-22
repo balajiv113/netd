@@ -3,6 +3,7 @@
 //!   nbench server ADDR                 serve rr / crr clients
 //!   nbench rr ADDR [COUNT] [SIZE]      round-trip latency on one connection
 //!   nbench crr ADDR [SECS]             connect + 1-byte request/response + close rate
+//!   nbench up|down ADDR [SECS] [N]     throughput of N connections, as the receiver sees it
 //!
 //! Clients print one JSON object.
 
@@ -41,10 +42,59 @@ fn serve(addr: &str) {
                     // not on the client's ephemeral ports.
                     let _ = c.shutdown(Shutdown::Both);
                 }
+                b'U' => {
+                    let n = sink(&mut c, None);
+                    let _ = c.write_all(&n.to_be_bytes());
+                }
+                b'D' => {
+                    let buf = vec![0x5au8; CHUNK];
+                    while c.write_all(&buf).is_ok() {}
+                }
                 _ => {}
             }
         });
     }
+}
+
+const CHUNK: usize = 256 << 10;
+
+/// Reads until the end, or `until`; returns how much came.
+fn sink(c: &mut TcpStream, until: Option<Instant>) -> u64 {
+    let mut buf = vec![0u8; CHUNK];
+    let mut n = 0;
+    while until.is_none_or(|t| Instant::now() < t) {
+        match c.read(&mut buf) {
+            Ok(got @ 1..) => n += got as u64,
+            _ => break,
+        }
+    }
+    n
+}
+
+fn throughput(addr: &str, up: bool, secs: u64, conns: usize) {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(secs);
+    let one = || {
+        let mut c = connect(addr);
+        c.write_all(&[if up { b'U' } else { b'D' }, 0, 0, 0, 0]).unwrap();
+        if !up {
+            return sink(&mut c, Some(end));
+        }
+        let buf = vec![0x5au8; CHUNK];
+        while Instant::now() < end {
+            c.write_all(&buf).unwrap();
+        }
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut n = [0; 8];
+        c.read_exact(&mut n).unwrap();
+        u64::from_be_bytes(n)
+    };
+    let bytes: u64 = thread::scope(|s| {
+        let all: Vec<_> = (0..conns).map(|_| s.spawn(one)).collect();
+        all.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    let el = start.elapsed().as_secs_f64();
+    println!("{{\"conns\":{conns},\"bytes\":{bytes},\"secs\":{el:.2},\"gbps\":{:.2}}}", bytes as f64 * 8e-9 / el);
 }
 
 fn connect(addr: &str) -> TcpStream {
@@ -115,8 +165,9 @@ fn main() {
         Some("server") => serve(&arg(2, "0.0.0.0:7000")),
         Some("rr") if a.len() > 2 => rr(&a[2], arg(3, "20000").parse().unwrap(), arg(4, "64").parse().unwrap()),
         Some("crr") if a.len() > 2 => crr(&a[2], arg(3, "5").parse().unwrap()),
+        Some(d @ ("up" | "down")) if a.len() > 2 => throughput(&a[2], d == "up", arg(3, "5").parse().unwrap(), arg(4, "1").parse().unwrap()),
         _ => {
-            eprintln!("usage: nbench server ADDR | rr ADDR [COUNT] [SIZE] | crr ADDR [SECS]");
+            eprintln!("usage: nbench server ADDR | rr ADDR [COUNT] [SIZE] | crr ADDR [SECS] | up|down ADDR [SECS] [N]");
             exit(2)
         }
     }
