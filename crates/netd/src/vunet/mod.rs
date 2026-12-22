@@ -167,11 +167,25 @@ pub struct Guest {
 /// Receive window offered to the guest.
 static WINDOW: LazyLock<u32> = LazyLock::new(|| knob("NETD_WINDOW", DEFAULT_WINDOW as usize) as u32);
 
-/// Buffer sizes of host sockets; 0 leaves them to the system.
-static RCVBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_RCVBUF", 0));
+/// Receive buffer of sockets to the host itself. In benchmarks, larger ones
+/// made single downloads erratic on AMD hosts, and smaller ones were slower.
+const LOCAL_RCVBUF: usize = 1 << 20;
+
+/// Buffer sizes of sockets to the host itself; 0 leaves them to the system.
+static RCVBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_RCVBUF", local_rcvbuf(os::max_rcvbuf())));
 static SNDBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_SNDBUF", 0));
 
-fn set_buffers(fd: RawFd) {
+/// A buffer cut short by the system's limit would be slower than none.
+fn local_rcvbuf(limit: Option<usize>) -> usize {
+    if limit.is_some_and(|l| l >= LOCAL_RCVBUF) { LOCAL_RCVBUF } else { 0 }
+}
+
+/// Fixed buffers are for loopback only: far away peers need the system to
+/// grow them with the round trip time.
+fn set_buffers(fd: RawFd, peer: IpAddr) {
+    if !peer.is_loopback() {
+        return;
+    }
     for (which, size) in [(libc::SO_RCVBUF, *RCVBUF), (libc::SO_SNDBUF, *SNDBUF)] {
         if size > 0 {
             os::set_buffer(fd, which, size);
@@ -1471,8 +1485,8 @@ impl Dev {
         let forwards = self.forwards.clone();
         let (l, gport) = &forwards[idx];
         loop {
-            let s = match l.accept() {
-                Ok((s, _)) => s,
+            let (s, peer) = match l.accept() {
+                Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) => {
                     eprintln!("netd: forward accept: {e}");
@@ -1484,7 +1498,7 @@ impl Dev {
             }
             let fd: OwnedFd = s.into();
             set_nodelay(fd.as_raw_fd());
-            set_buffers(fd.as_raw_fd());
+            set_buffers(fd.as_raw_fd(), peer.ip());
             // Spread over the queue pairs that the guest uses.
             let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
             self.last_pair = to;
@@ -1523,7 +1537,7 @@ impl Dev {
 
     fn open(&mut self, key: Key, s: &wire::Seg) {
         let conn = match self.target(key.2, key.3) {
-            Some(dst) if self.tcp.len() < MAX_TCP => connect_nb(dst),
+            Some(dst) if self.tcp.len() < MAX_TCP => connect_nb(dst).inspect(|(fd, _)| set_buffers(fd.as_raw_fd(), dst.ip())),
             _ => Err(io::ErrorKind::ConnectionRefused.into()),
         };
         let Ok((fd, in_progress)) = conn else {
@@ -1531,7 +1545,6 @@ impl Dev {
             self.refuse(key, s, 1);
             return;
         };
-        set_buffers(fd.as_raw_fd());
         let iss = self.next_isn();
         let mut c = Tcp::new(key, self.guest_mac, fd, State::Connecting, iss, self.now);
         c.syn(s);

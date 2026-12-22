@@ -223,6 +223,15 @@ pub(crate) fn set_buffer(fd: RawFd, which: libc::c_int, size: usize) {
     }
 }
 
+/// The largest receive buffer that a socket may ask for, where one that is
+/// fixed is known to help.
+pub(crate) fn max_rcvbuf() -> Option<usize> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::read_to_string("/proc/sys/net/core/rmem_max").ok()?.trim().parse().ok()
+}
+
 /// Makes closing the socket reset the connection.
 pub(crate) fn linger_reset(fd: RawFd) {
     let l = libc::linger { l_onoff: 1, l_linger: 0 };

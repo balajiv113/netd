@@ -60,6 +60,12 @@ queue; other packets on the wrong queue are passed on to the right worker.
 `net.core.busy_read=50` in the guest lets blocking reads poll the network card,
 which can shorten round trips at the cost of guest CPU time.
 
+For the last few percent of throughput, back the guest's memory with huge pages
+(`hugetlb=on,hugetlbsize=2M` on the memory backend, with enough
+`vm.nr_hugepages`): 2 to 12 % more with four streams, depending on the CPU.
+netd fixes the receive buffer of its connections to the host's loopback at
+1 MiB if `net.core.rmem_max` allows that; raise it if it is lower.
+
 Limitations: IPv4 only between guest and host (guests can use IPv6 among
 themselves); no ICMP beyond the gateway; at most 8 queue pairs per guest. Guests on
 the same netd can reach each other. MAC addresses cannot be taken over from a

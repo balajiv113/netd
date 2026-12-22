@@ -1301,3 +1301,27 @@ fn serves_a_guest_over_datagrams() {
     echo_over_link(ours, send, recv, || drop(theirs.take()));
     let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
 }
+
+#[test]
+fn fixes_receive_buffers_for_local_peers_only() {
+    assert_eq!(super::local_rcvbuf(None), 0);
+    assert_eq!(super::local_rcvbuf(Some(212_992)), 0);
+    assert_eq!(super::local_rcvbuf(Some(super::LOCAL_RCVBUF)), super::LOCAL_RCVBUF);
+    let size = |peer: &str| {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let get = || {
+            let (mut v, mut len) = (0i32, 4u32);
+            let p = (&mut v as *mut i32).cast();
+            assert_eq!(unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, p, &mut len) }, 0);
+            v as usize
+        };
+        let before = get();
+        super::set_buffers(s.as_raw_fd(), peer.parse().unwrap());
+        (before, get())
+    };
+    let (before, after) = size("192.0.2.1");
+    assert_eq!(before, after);
+    let (before, after) = size("127.0.0.1");
+    // Linux reports twice what was asked for.
+    assert_eq!(after, if *super::RCVBUF > 0 { 2 * *super::RCVBUF } else { before });
+}
