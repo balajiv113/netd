@@ -39,6 +39,10 @@ const USAGE: &str = "usage: netd [options]
                            mq=on,vectors=2N+2); up to 8 queue pairs, or one without these.
                            Repeat it for more guests: they get 192.168.5.15, .16, ... over DHCP and
                            reach each other directly; every guest needs its own MAC address
+  --net-stream PATH        same for hypervisors that send frames over a Unix stream socket, on any system
+                           (QEMU: -netdev stream,id=n0,addr.type=unix,addr.path=PATH; Lima: socket: PATH)
+  --net-dgram PATH         same over a Unix datagram socket, for Apple's Virtualization framework
+                           (vfkit: --device virtio-net,unixSocketPath=PATH); macOS only
   --dns ADDR:PORT          with --vhost-user-net: where guest DNS queries go (default: first
                            nameserver in /etc/resolv.conf)
   --guest-cid CID          guest CID for --vhost-user (default 3)
@@ -62,7 +66,8 @@ enum GuestPath {
 
 struct Config {
     vhost_user: Option<String>,
-    vhost_user_net: Vec<String>,
+    /// Guests of the agentless mode.
+    vhost_user_net: Vec<(vunet::Attach, String)>,
     dns: Option<SocketAddr>,
     guest_cid: u64,
     listen_uds: Vec<String>,
@@ -115,7 +120,11 @@ fn parse_args() -> Config {
         let v = args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
             "--vhost-user" => c.vhost_user = Some(v),
-            "--vhost-user-net" => c.vhost_user_net.push(v),
+            "--vhost-user-net" => c.vhost_user_net.push((vunet::Attach::Vhost, v)),
+            "--net-stream" => c.vhost_user_net.push((vunet::Attach::Stream, v)),
+            // Elsewhere the end of such a peer goes unnoticed.
+            "--net-dgram" if !cfg!(target_os = "macos") => die("--net-dgram is only supported on macOS"),
+            "--net-dgram" => c.vhost_user_net.push((vunet::Attach::Dgram, v)),
             "--dns" => c.dns = Some(parse(&v, "DNS server")),
             "--guest-cid" => c.guest_cid = parse(&v, "cid"),
             "--listen-uds" => c.listen_uds.push(v),
@@ -275,7 +284,8 @@ fn run_vhost_user_net(cfg: &Config) -> ! {
         .vhost_user_net
         .iter()
         .enumerate()
-        .map(|(i, socket)| vunet::Guest {
+        .map(|(i, (attach, socket))| vunet::Guest {
+            attach: *attach,
             socket: socket.clone(),
             ip: Ipv4Addr::from(u32::from(FIRST_GUEST) + i as u32),
             forwards: bind_forwards(cfg, i),

@@ -218,7 +218,7 @@ mod tests {
 
     /// Two regions with a hole between 0x10000 and 0x20000.
     fn queue() -> Q {
-        let mem = Mem::anonymous(&[(0, 0x1_0000), (0x2_0000, 0x1_0000)]);
+        let mem = Mem::anonymous(&[(0, 0x1_0000), (0x2_0000, 0x1_0000)]).unwrap();
         let ring = Ring::new(&mem, SIZE, 0, AVAIL, USED).unwrap();
         Q(mem, ring)
     }

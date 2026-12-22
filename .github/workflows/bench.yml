@@ -92,6 +92,7 @@ jobs:
           sudo apt-get install -y -q cpio zstd python3 >/dev/null
           bench/vmtest/vmtest.sh
           bench/vmtest/netvm.sh
+          LINK=stream bench/vmtest/netvm.sh
 
       - name: Cache cloud image
         uses: actions/cache@v4

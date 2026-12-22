@@ -32,6 +32,7 @@
 //! Everything in guest memory is untrusted: descriptors are bounds-checked by
 //! `ring`, and headers are copied out before they are looked at.
 
+mod link;
 mod mem;
 mod net;
 mod ring;
@@ -143,8 +144,20 @@ pub struct Config {
 /// Host listeners and the guest port each leads to.
 pub type Forwards = Vec<(TcpListener, u16)>;
 
-/// A guest's vhost-user socket, address and port forwards.
+/// How the hypervisor hands over packets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Attach {
+    /// vhost-user: shared memory.
+    Vhost,
+    /// Frames over a stream socket, as QEMU's `-netdev stream` has them.
+    Stream,
+    /// Frames over a datagram socket, for Apple's Virtualization framework.
+    Dgram,
+}
+
+/// A guest's socket, address and port forwards.
 pub struct Guest {
+    pub attach: Attach,
     pub socket: String,
     pub ip: Ipv4Addr,
     pub forwards: Forwards,
@@ -316,6 +329,19 @@ impl<'a> Queue<'a> {
         self.publish(&fill(&chains, need));
         true
     }
+}
+
+/// Adds the checksum of a part of `segs` to `acc`.
+fn segs_sum(segs: &[Seg], off: usize, len: usize, mut acc: u64) -> u64 {
+    let mut odd = false;
+    segs_range(segs, off, len, |p, n| {
+        // SAFETY: mapped; at worst the guest changes it and spoils its sum.
+        let part = wire::fold(wire::sum(0, unsafe { std::slice::from_raw_parts(p, n) }));
+        // A piece at an odd offset has its bytes the other way round.
+        acc += u64::from(if odd { part.swap_bytes() } else { part });
+        odd ^= n % 2 == 1;
+    });
+    acc
 }
 
 /// Distributes `len` written bytes over the buffers of a packet.
@@ -1319,16 +1345,18 @@ impl Dev {
                     continue;
                 }
                 c.need |= NEED_SYN;
+            } else if c.reserve > 0 && c.readable && c.inflight() == 0 && c.snd_wnd > 0 {
+                // Nothing is under way that could still make room: the
+                // reserve is what holds the data back.
+                c.reserve = 0;
+                c.sent_at = now;
+                mark(&mut self.work, tok, c);
+                continue;
             } else if c.snd_una != c.snd_max {
                 self.stats.retransmits += 1;
                 c.rewind();
             } else if c.snd_wnd == 0 && c.readable {
                 c.need |= NEED_PROBE;
-            } else if c.reserve > 0 && c.readable {
-                c.reserve /= 2;
-                c.sent_at = now;
-                mark(&mut self.work, tok, c);
-                continue;
             } else {
                 continue;
             }
@@ -2354,9 +2382,7 @@ impl Dev {
         }
         let mut sum = wire::pseudo(src, dst, wire::PROTO_TCP, l4_len);
         if !partial {
-            let mut d = vec![0u8; o.payload];
-            segs_read(segs, hlen, &mut d);
-            sum = wire::sum(wire::sum(sum, &t[..TCP + opts.len()]), &d);
+            sum = segs_sum(segs, hlen, o.payload, wire::sum(sum, &t[..TCP + opts.len()]));
         }
         let csum = if partial { wire::fold(sum) } else { !wire::fold(sum) };
         t[16..18].copy_from_slice(&csum.to_be_bytes());
@@ -2575,8 +2601,8 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
             s.spawn(move || {
                 let forwards = Arc::new(g.forwards);
                 loop {
-                    if let Err(e) = serve_once(&g.socket, cfg, net, i, forwards.clone()) {
-                        eprintln!("netd: vhost-user-net: {}: {e}", g.socket);
+                    if let Err(e) = serve_once(g.attach, &g.socket, cfg, net, i, forwards.clone()) {
+                        eprintln!("netd: {}: {e}", g.socket);
                         std::thread::sleep(Duration::from_millis(200));
                     }
                     net.detach(i);
@@ -2587,20 +2613,33 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
     unreachable!("the guest threads never end")
 }
 
-fn serve_once(socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<()> {
-    let workers = (0..MAX_PAIRS).map(|p| Dev::new(cfg, net.clone(), index, p, forwards.clone()).map(Worker::new)).collect::<io::Result<Vec<_>>>()?;
+fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<()> {
+    // Sockets carry a single queue.
+    let pairs = if attach == Attach::Vhost { MAX_PAIRS } else { 1 };
+    let workers = (0..pairs).map(|p| Dev::new(cfg, net.clone(), index, p, forwards.clone()).map(Worker::new)).collect::<io::Result<Vec<_>>>()?;
     let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
     let ip = net.ports[index].ip;
-    eprintln!("netd: vhost-user-net listening on {socket} (guest {ip}, gateway {}, dns {})", cfg.gateway, cfg.dns);
-    let (qemu, _) = listener.accept()?;
+    let name = match attach {
+        Attach::Vhost => "vhost-user-net",
+        Attach::Stream => "net-stream",
+        Attach::Dgram => "net-dgram",
+    };
+    eprintln!("netd: {name} listening on {socket} (guest {ip}, gateway {}, dns {})", cfg.gateway, cfg.dns);
     // Only one frontend at a time; others are refused until it leaves.
-    drop(listener);
+    let run: Box<dyn FnOnce() -> io::Result<()>> = if attach == Attach::Vhost {
+        let (qemu, _) = UnixListener::bind(socket)?.accept()?;
+        let workers = &workers;
+        Box::new(move || vhost::Session::new(workers).run(&qemu))
+    } else {
+        let link = link::Link::accept(socket, attach == Attach::Dgram)?;
+        let worker = &workers[0];
+        Box::new(move || link.run(worker))
+    };
     std::thread::scope(|s| {
         for w in &workers {
             std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run())?;
         }
-        let ended = vhost::Session::new(&workers).run(&qemu);
+        let ended = run();
         workers.iter().for_each(Worker::stop);
         ended
     })

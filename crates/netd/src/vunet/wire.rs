@@ -32,7 +32,15 @@ pub fn be32(b: &[u8], o: usize) -> u32 {
 /// Adds `b` to a ones'-complement sum. Only the last piece of a sum may have
 /// an odd length.
 pub fn sum(mut acc: u64, b: &[u8]) -> u64 {
-    let (words, rest) = b.as_chunks::<2>();
+    // The sum of larger words folds to the same, in either byte order; plain
+    // additions of native words are what compilers turn into vector code.
+    let (words, rest) = b.as_chunks::<4>();
+    let mut native = 0u64;
+    for w in words {
+        native += u64::from(u32::from_ne_bytes(*w));
+    }
+    acc += u64::from(u16::from_be(fold(native)));
+    let (words, rest) = rest.as_chunks::<2>();
     for w in words {
         acc += u64::from(u16::from_be_bytes(*w));
     }
@@ -318,6 +326,16 @@ pub fn dhcp_reply(q: &[u8], us: Mac, l: &Lease) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sums_like_the_definition() {
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+        for r in [0..0, 0..1, 1..4, 3..10, 5..65_540, 0..70_000] {
+            let b = &data[r];
+            let want: u64 = b.chunks(2).map(|c| u64::from(c[0]) << 8 | u64::from(*c.get(1).unwrap_or(&0))).sum();
+            assert_eq!(fold(sum(7, b)), fold(7 + want));
+        }
+    }
 
     const US: Mac = [2, 0, 0, 0, 0, 1];
     const GUEST: Mac = [2, 0, 0, 0, 0, 2];

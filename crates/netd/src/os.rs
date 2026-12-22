@@ -146,13 +146,7 @@ impl Waker {
 
     #[cfg(not(target_os = "linux"))]
     pub fn new(poller: &Poller, tok: u64) -> io::Result<Self> {
-        let mut p = [0; 2];
-        cvt(unsafe { libc::pipe(p.as_mut_ptr()) })?;
-        let (rx, tx) = (owned(p[0])?, owned(p[1])?);
-        for fd in [&rx, &tx] {
-            set_nonblocking(fd.as_raw_fd())?;
-            cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
-        }
+        let (rx, tx) = signal()?;
         poller.add(rx.as_raw_fd(), Watch::Read, tok)?;
         Ok(Waker { rx, tx })
     }
@@ -167,6 +161,33 @@ impl Waker {
     pub fn clear(&self) {
         drain(self.rx.as_raw_fd());
     }
+}
+
+/// What a thread waits for, and what others `notify` to end that.
+#[cfg(target_os = "linux")]
+pub(crate) fn signal() -> io::Result<(OwnedFd, OwnedFd)> {
+    let rx = owned(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+    let tx = rx.try_clone()?;
+    Ok((rx, tx))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn signal() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut p = [0; 2];
+    cvt(unsafe { libc::pipe(p.as_mut_ptr()) })?;
+    let (rx, tx) = (owned(p[0])?, owned(p[1])?);
+    for fd in [&rx, &tx] {
+        set_nonblocking(fd.as_raw_fd())?;
+        cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok((rx, tx))
+}
+
+/// Waits for a `signal` and resets it.
+pub(crate) fn wait_signal(fd: RawFd) {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut p, 1, -1) };
+    drain(fd);
 }
 
 /// Signals an eventfd, or the pipe that stands in for one.

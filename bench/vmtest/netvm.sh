@@ -13,6 +13,7 @@ KERNEL=${KERNEL:-$C/boot/vmlinuz-${KVER:-6.8.0-147}-generic}
 BUSYBOX=${BUSYBOX:-$C/usr/bin/busybox}
 SECS=${SECS:-3}
 QUEUES=${QUEUES:-2} # queue pairs per guest
+LINK=${LINK:-vhost} # or stream: frames over a socket, as on hosts without vhost-user
 [ -r "$KERNEL" ] && [ -x "$BUSYBOX" ] || { echo "no KERNEL or BUSYBOX; run bench/vmtest/vmtest.sh first" >&2; exit 1; }
 cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=${CARGO_TARGET_DIR:-$ROOT/target}/release
@@ -106,7 +107,8 @@ trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
 python3 "$W/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
 iperf3 -s -p 5201 >"$W/iperf.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
-NETD_STATS=1 "$N/netd" --vhost-user-net "$W/a.sock" --vhost-user-net "$W/b.sock" --dns 127.0.0.1:7053 \
+OPT=--vhost-user-net; [ "$LINK" = vhost ] || OPT=--net-stream
+NETD_STATS=1 "$N/netd" "$OPT" "$W/a.sock" "$OPT" "$W/b.sock" --dns 127.0.0.1:7053 \
   --forward 127.0.0.1:15301=5301 --forward 127.0.0.1:15302=192.168.5.16:5201 >"$W/netd.log" 2>&1 & PIDS+=($!); NETD=$!
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 ARCH=$(uname -m); ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
@@ -115,10 +117,15 @@ case $ARCH in
   *) M=(-machine q35); CON=ttyS0 ;;
 esac
 guest() { # role mac
+  if [ "$LINK" = vhost ]; then
+    NET=(-object memory-backend-memfd,id=mem,size=512M,share=on -numa node,memdev=mem
+      -chardev "socket,id=c0,path=$W/$1.sock" -netdev "vhost-user,id=n0,chardev=c0,queues=$QUEUES"
+      -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,tx_queue_size=1024,mq=on,vectors=$((2 * QUEUES + 2)),romfile=")
+  else
+    NET=(-netdev "stream,id=n0,addr.type=unix,addr.path=$W/$1.sock" -device "virtio-net-pci,netdev=n0,mac=$2,romfile=")
+  fi
   exec timeout "${TIMEOUT:-240}" "qemu-system-$ARCH" "${M[@]}" -accel $ACCEL -smp 2 -m 512 -nodefaults -display none \
-    -object memory-backend-memfd,id=mem,size=512M,share=on -numa node,memdev=mem \
-    -chardev "socket,id=c0,path=$W/$1.sock" -netdev "vhost-user,id=n0,chardev=c0,queues=$QUEUES" \
-    -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,tx_queue_size=1024,mq=on,vectors=$((2 * QUEUES + 2)),romfile=" \
+    "${NET[@]}" \
     -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM" \
     -serial "file:$W/$1.log" -no-reboot
 }
@@ -140,5 +147,6 @@ if grep -q DONE "$W/out.txt" && ! grep -qE 'FAIL|error -|"errors":[1-9].*"conns"
   [ "$(grep -c '"errors":0' "$W/out.txt")" -eq 2 ] && grep -q 'refused {"conns":0,"errors":[1-9]' "$W/out.txt"; then
   echo "NETVM: PASS"
 else
+  grep 'netd: stats' "$W/netd.log" | tail -4
   echo "NETVM: FAIL"; exit 1
 fi

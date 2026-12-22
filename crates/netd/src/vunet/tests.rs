@@ -69,7 +69,7 @@ impl Guest {
             busy_poll: Duration::ZERO,
         };
         let mut dev = Dev::new(&cfg, net, index, pair, Arc::new(forwards)).unwrap();
-        let mem = Arc::new(Mem::anonymous(&[(0, 64 << 20)]));
+        let mem = Arc::new(Mem::anonymous(&[(0, 64 << 20)]).unwrap());
         dev.set_memory(mem.clone());
         dev.set_features(u64::from(features) | 1 << vn::F_EVENT_IDX);
         for q in [RXQ, TXQ] {
@@ -575,6 +575,22 @@ fn refused_data_is_resent_when_the_window_reopens() {
     assert_eq!(first, Some(p.ack), "must not wait for the timer");
     let g = finish(g, p, &data);
     assert_eq!(g.dev.stats.refused, 1);
+}
+
+/// The guest once offered far more than it does after refusing data, so the
+/// reserve is larger than its window.
+#[test]
+fn a_small_window_after_a_refusal_does_not_stall() {
+    let (mut g, mut p, _s, data) = dropped_tail();
+    g.dev.tcp.values_mut().for_each(|c| c.max_wnd = 8 << 20);
+    p.wnd = 0;
+    p.send(&mut g, ACK, &[], &[]);
+    g.run();
+    p.wnd = 250;
+    p.send(&mut g, ACK, &[], &[]);
+    let start = Instant::now();
+    finish(g, p, &data);
+    assert!(start.elapsed() < RTO, "{:?}", start.elapsed());
 }
 
 /// Downloads `total` bytes to a guest that offers more room than it has;
@@ -1097,4 +1113,125 @@ fn busy_downloads_are_spread() {
     a.dev.port.pairs[1].load.store(0, Ordering::Relaxed);
     tick(&mut a);
     assert_eq!(a.dev.tcp.len(), 1);
+}
+
+/// A TCP echo through a guest that sends its frames over a socket.
+fn echo_over_link(link: link::Link, send: impl Fn(&[u8]), recv: impl Fn() -> Vec<u8>, hang_up: impl FnOnce()) {
+    let cfg = Config {
+        gateway: HOST,
+        dns: Ipv4Addr::new(192, 168, 5, 3),
+        resolver: "127.0.0.1:53".parse().unwrap(),
+        aliases: vec![IpAddr::V4(HOST)],
+        busy_poll: Duration::ZERO,
+    };
+    let w = Worker::new(Dev::new(&cfg, Net::new([GUEST]), 0, 0, Arc::default()).unwrap());
+    let (l, port) = listener();
+    let (mut seq, mut ack) = (1000u32, 0u32);
+    let frame = |seq: u32, ack: u32, flags: u8, opts: &[u8], data: &[u8]| {
+        let l4 = TCP + opts.len() + data.len();
+        let mut f = vec![0u8; ETH + IP4 + l4];
+        wire::eth(&mut f, OUR_MAC, GUEST_MAC, wire::ETHERTYPE_IP4);
+        wire::ip4(&mut f[ETH..], GUEST, HOST, wire::PROTO_TCP, IP4 + l4);
+        let t = &mut f[ETH + IP4..];
+        wire::tcp(t, 5555, port, seq, ack, flags, 0x4000);
+        t[12] = (((TCP + opts.len()) / 4) as u8) << 4;
+        t[TCP..TCP + opts.len()].copy_from_slice(opts);
+        t[TCP + opts.len()..].copy_from_slice(data);
+        f
+    };
+    let parse = |f: Vec<u8>| {
+        let p = Packet { vnet: [0; VNET], frame: f };
+        let (s, d) = p.tcp(); // checks the checksum
+        (s, d.to_vec())
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| w.run());
+        let served = s.spawn(|| link.run(&w));
+        send(&frame(seq, 0, SYN, &wire::syn_options(OUR_MSS, Some(7)), &[]));
+        let (syn, _) = parse(recv());
+        assert_eq!(syn.flags, SYN | ACK);
+        (seq, ack) = (seq + 1, syn.seq.wrapping_add(1));
+        send(&frame(seq, ack, ACK, &[], &[]));
+        let mut host = l.accept().unwrap().0;
+        host.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // More than there are buffers, in the largest frames.
+        let data = pattern(200 * usize::from(OUR_MSS));
+        let echo = s.spawn(move || {
+            let mut b = vec![0; usize::from(OUR_MSS)];
+            for _ in 0..200 {
+                host.read_exact(&mut b).unwrap();
+                host.write_all(&b).unwrap();
+            }
+            host
+        });
+        let mut back = Vec::new();
+        for d in data.chunks(OUR_MSS.into()) {
+            send(&frame(seq, ack, ACK | PSH, &[], d));
+            seq = seq.wrapping_add(d.len() as u32);
+            while back.len() + 4 * usize::from(OUR_MSS) < (seq - 1001) as usize || seq - 1001 == data.len() as u32 && back.len() < data.len() {
+                let (s, d) = parse(recv());
+                if s.seq == ack && !d.is_empty() {
+                    ack = ack.wrapping_add(d.len() as u32);
+                    back.extend(d);
+                    send(&frame(seq, ack, ACK, &[], &[]));
+                }
+            }
+        }
+        assert!(back == data);
+        drop(echo.join().unwrap());
+        hang_up();
+        served.join().unwrap().unwrap();
+        w.stop();
+    });
+}
+
+#[test]
+fn serves_a_guest_over_a_stream() {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let send = |f: &[u8]| {
+        // In pieces, to cover partial reads.
+        (&theirs).write_all(&(f.len() as u32).to_be_bytes()[..3]).unwrap();
+        (&theirs).write_all(&[&[f.len() as u8], f].concat()).unwrap();
+    };
+    let recv = || {
+        let mut len = [0; 4];
+        (&theirs).read_exact(&mut len).unwrap();
+        let mut f = vec![0; u32::from_be_bytes(len) as usize];
+        (&theirs).read_exact(&mut f).unwrap();
+        f
+    };
+    echo_over_link(link::Link::Stream(ours), send, recv, || theirs.shutdown(std::net::Shutdown::Both).unwrap());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn serves_a_guest_over_datagrams() {
+    let path = |n: &str| std::env::temp_dir().join(format!("netd-dgram-{}-{n}", std::process::id()));
+    let (a, b) = (path("a"), path("b"));
+    let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
+    let theirs = std::os::unix::net::UnixDatagram::bind(&b).unwrap();
+    link::set_buffers(theirs.as_raw_fd());
+    theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let to = a.clone();
+    let accept = std::thread::spawn(move || link::Link::accept(to.to_str().unwrap(), true).unwrap());
+    while theirs.connect(&a).is_err() {
+        std::thread::yield_now();
+    }
+    theirs.send(b"VFKT").unwrap();
+    let ours = accept.join().unwrap();
+    let theirs = std::cell::RefCell::new(Some(theirs));
+    let send = |f: &[u8]| {
+        while theirs.borrow().as_ref().unwrap().send(f).is_err_and(|e| e.raw_os_error() == Some(libc::ENOBUFS)) {
+            std::thread::yield_now();
+        }
+    };
+    let recv = || {
+        let mut f = vec![0; 70_000];
+        let n = theirs.borrow().as_ref().unwrap().recv(&mut f).unwrap();
+        f.truncate(n);
+        f
+    };
+    echo_over_link(ours, send, recv, || drop(theirs.take()));
+    let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
 }

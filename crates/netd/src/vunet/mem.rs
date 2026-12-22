@@ -69,14 +69,13 @@ impl Mem {
         Ok(m)
     }
 
-    /// Memory of our own, for tests. Addresses count from `start`.
-    #[cfg(test)]
-    pub fn anonymous(ranges: &[(u64, usize)]) -> Self {
+    /// Memory of our own.
+    pub fn anonymous(ranges: &[(u64, usize)]) -> io::Result<Self> {
         let region = |&(start, len): &(u64, usize)| {
-            let base = map(-1, len, libc::MAP_PRIVATE | libc::MAP_ANON).unwrap();
-            Region { start, len: len as u64, host: base, user: start, base, mapped: len }
+            let base = map(-1, len, libc::MAP_PRIVATE | libc::MAP_ANON)?;
+            Ok(Region { start, len: len as u64, host: base, user: start, base, mapped: len })
         };
-        Mem(ranges.iter().map(region).collect())
+        ranges.iter().map(region).collect::<io::Result<_>>().map(Mem)
     }
 
     /// Host address of a range that lies within one region.
@@ -102,6 +101,17 @@ impl Drop for Mem {
     }
 }
 
+/// Access to memory known to be there.
+impl Mem {
+    pub fn write_obj<T: Copy>(&self, v: T, at: u64) {
+        unsafe { self.get(at, size_of::<T>() as u64).unwrap().cast::<T>().write_unaligned(v) };
+    }
+
+    pub fn read_obj<T: Copy>(&self, at: u64) -> T {
+        unsafe { self.get(at, size_of::<T>() as u64).unwrap().cast::<T>().read_unaligned() }
+    }
+}
+
 #[cfg(test)]
 impl Mem {
     pub fn write_slice(&self, d: &[u8], at: u64) {
@@ -112,14 +122,6 @@ impl Mem {
     pub fn read_slice(&self, d: &mut [u8], at: u64) {
         let p = self.get(at, d.len() as u64).unwrap();
         unsafe { std::ptr::copy_nonoverlapping(p, d.as_mut_ptr(), d.len()) };
-    }
-
-    pub fn write_obj<T: Copy>(&self, v: T, at: u64) {
-        unsafe { self.get(at, size_of::<T>() as u64).unwrap().cast::<T>().write_unaligned(v) };
-    }
-
-    pub fn read_obj<T: Copy>(&self, at: u64) -> T {
-        unsafe { self.get(at, size_of::<T>() as u64).unwrap().cast::<T>().read_unaligned() }
     }
 }
 
