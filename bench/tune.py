@@ -21,33 +21,25 @@ NIC = "N=$(ls /sys/class/net | grep '^en' | head -1); Q=/sys/class/net/$N/queues
 GUEST = {
     "plain": ("", "", []),
     "threaded-napi": (NIC + "echo 1 > /sys/class/net/$N/threaded", NIC + "echo 0 > /sys/class/net/$N/threaded", []),
-    "tsq4m": ("sysctl -w net.ipv4.tcp_limit_output_bytes=4194304", "sysctl -w net.ipv4.tcp_limit_output_bytes=1048576", []),
-    "haltpoll": ("modprobe cpuidle-haltpoll force=1", "rmmod cpuidle-haltpoll", []),
 }
-THP = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
-# Best guess of what works together.
-BEST = {"NETD_TX_BATCH": "262144", "NETD_RX_BATCH": "1047680"}
 # name: (queue pairs, environment of netd, options, guest settings, repeats)
 # Options: huge (guest memory in huge pages), noinit (guest does not zero
-# pages on allocation), profile.
+# pages on allocation), profile (in the first round).
 NETD = {
     "1q": (1, {}, "profile", list(GUEST), 2),
-    "1q-huge": (1, {}, "huge profile", list(GUEST), 2),
-    "1q-ack256k": (1, {"NETD_ACK_BYTES": "262144"}, "", ["plain"], 2),
+    "1q-writers0": (1, {"NETD_WRITERS": "0"}, "", ["plain"], 2),
+    "1q-writers2": (1, {"NETD_WRITERS": "2"}, "", ["plain"], 2),
+    "1q-quiet0": (1, {"NETD_QUIET": "0"}, "", ["plain"], 2),
     "1q-lateirq": (1, {"NETD_LATE_IRQ": "1"}, "", ["plain"], 2),
-    "1q-win1m": (1, {"NETD_WINDOW": "1048576"}, "", ["plain"], 2),
-    "1q-win4m": (1, {"NETD_WINDOW": "4194304"}, "", ["plain"], 2),
-    "1q-noinit": (1, {}, "noinit", ["plain"], 2),
-    "1q-huge-best": (1, BEST, "huge", ["plain"], 2),
-    "1q-huge-best-noinit": (1, BEST, "huge noinit profile", ["plain", "threaded-napi", "haltpoll"], 2),
-    "2q-huge-best": (2, BEST, "huge", ["plain", "haltpoll"], 2),
-    "2q-huge-best-noinit": (2, BEST, "huge noinit", ["plain"], 2),
-    "1q-again": (1, {}, "", ["plain"], 2),
+    "1q-huge": (1, {}, "huge", ["plain"], 2),
+    "2q": (2, {}, "", ["plain"], 2),
 }
+ROUNDS = 2
+MEM = "memory-backend-memfd,id=mem,size=2048M,share=on"
 
 
 def host_huge(on):
-    subprocess.run(["sudo", "sh", "-c", f"echo {'always' if on else 'never'} > {THP}"], check=True)
+    subprocess.run(["sudo", "sysctl", "-w", f"vm.nr_hugepages={1100 if on else 0}"], check=True)
 
 
 def reboot_noinit(g):
@@ -74,12 +66,22 @@ def profile(g, tag):
     log("guest perf:", (out + err)[-200:])
     g.run("sysctl -w kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1", check=False)
     for t, extra in TESTS.items():
+        profile_one(g, tag, t, extra)
+
+
+def profile_one(g, tag, t, extra):
+    # Single downloads are sometimes much slower: catch that.
+    worst = None
+    for _ in range(5 if t == "down1" else 1):
         host = subprocess.Popen(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "999", "-a", "-g", "-o", "/tmp/perf.data",
                                  "--", "sleep", "5"], stderr=subprocess.DEVNULL)
         g.run("(sleep 1; perf record -q -e cpu-clock -F 999 -a -g -o /tmp/p.data -- sleep 3) >/dev/null 2>&1 &", check=False)
         speed = iperf(g, [], extra)
         host.wait()
         time.sleep(1)
+        if worst is not None and speed >= worst:
+            continue
+        worst = speed
         with open(W / f"perf-{tag}-{t}.txt", "w") as f:
             f.write(f"{t} {speed} Gbps\n\n== host, by process\n")
             rep = ["sudo", "perf", "report", "-i", "/tmp/perf.data", "--stdio", "--no-children", "-g", "none", "--percent-limit", "0.3"]
@@ -108,13 +110,15 @@ def main():
             for _ in range(2):
                 out = subprocess.run(["taskset", "-c", "0,1"] + run.iperf_args("127.0.0.1", 5201, extra, SECS), capture_output=True, text=True)
                 note("host loopback", t, run.iperf_gbps(out.stdout))
-        for name, (queues, env, options, settings, repeats) in NETD.items():
+        for rnd, (name, (queues, env, options, settings, repeats)) in [(r, x) for r in range(ROUNDS) for x in NETD.items()]:
             procs = []
             c = run.NetdNet(procs)
             c.name = "tune-" + name
             c.queues = queues
             spawn = functools.partial(run.NetdNet.spawn, c)
-            c.spawn = lambda argv, log_name, env=None, spawn=spawn, extra=env, name=name: spawn(argv, f"tune-{name}-{log_name}", dict(env or {}, **extra))
+            c.spawn = lambda argv, log_name, env=None, spawn=spawn, extra=env, name=name, opts=options, rnd=rnd: spawn(
+                [MEM + ",hugetlb=on,hugetlbsize=2M" if a == MEM and "huge" in opts else a for a in argv],
+                f"tune-{name}-{rnd}-{log_name}", dict(env or {}, **extra))
             overlay = None
             try:
                 host_huge("huge" in options)
@@ -124,7 +128,7 @@ def main():
                 if "noinit" in options:
                     reboot_noinit(g)
                 log(name, "guest:", g.run("dmesg | grep -i 'auto-init'; uname -r", check=False)[1].strip())
-                log(name, "host:", subprocess.run("grep -i shmem /proc/meminfo; sudo dmesg | grep -i auto-init; uname -r", shell=True,
+                log(name, "host:", subprocess.run("grep -i -E 'HugePages_(Total|Free)' /proc/meminfo; sudo dmesg | grep -i auto-init; uname -r", shell=True,
                                                   capture_output=True, text=True).stdout.replace("\n", " "))
                 for _ in range(repeats):
                     for s in settings:
@@ -144,7 +148,7 @@ def main():
                         if undo:
                             g.run(undo, check=False)
                         log(name, s, {k: v[-1] for k, v in results[f"{name} {s}"].items()})
-                if "profile" in options:
+                if "profile" in options and rnd == 0:
                     profile(g, name)
             except Exception as e:
                 log(f"{name} FAILED: {e}")

@@ -35,6 +35,7 @@
 mod filter;
 mod net;
 mod wire;
+mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -62,6 +63,7 @@ use crate::vu::{
 };
 use net::{Msg, Net, Pair, Port};
 use wire::{ACK, ETH, FIN, IP4, Lease, Mac, PSH, RST, SYN, TCP, UDP};
+use writer::Writer;
 
 /// Queue pairs offered per guest; QEMU's `queues=` picks how many are used.
 const MAX_PAIRS: usize = 8;
@@ -91,6 +93,12 @@ const TX_BATCH: usize = 512 << 10;
 const RX_BATCH: usize = 4 * OUR_MSS as usize;
 /// Guest TX packets handled before the host sockets are written.
 const TX_BUDGET: usize = 64;
+/// Threads that help a worker with several uploads, and the backlog from which
+/// one is used.
+const WRITERS: usize = 1;
+const OFFLOAD: usize = 64 << 10;
+/// Acknowledgments from the guest to take before interrupting it for them.
+const MAX_QUIET: u16 = 64;
 /// Acknowledged bytes / acknowledgments after which data leaves the socket.
 const DISCARD_BYTES: usize = 128 << 10;
 const DISCARD_ACKS: u32 = 16;
@@ -234,6 +242,11 @@ impl Queue<'_> {
         true
     }
 
+    /// Completions published since the last call of `signal`.
+    fn unsignalled(&self) -> Option<u16> {
+        self.signalled.map(|s| self.st.get_queue().next_used().wrapping_sub(s))
+    }
+
     /// Asks for kicks; returns true if the guest added buffers meanwhile.
     fn arm(&mut self) -> bool {
         self.st.enable_notification().unwrap_or(false)
@@ -366,6 +379,8 @@ struct Tcp {
     our_scale: u8,
     txq: VecDeque<Piece>,
     txq_bytes: usize,
+    /// A writer thread is at work on the front of `txq`.
+    writing: bool,
     writable: bool,
     guest_fin: bool,
     wr_shut: bool,
@@ -432,6 +447,7 @@ impl Tcp {
             our_scale: 0,
             txq: VecDeque::new(),
             txq_bytes: 0,
+            writing: false,
             writable: false,
             guest_fin: false,
             wr_shut: false,
@@ -588,51 +604,65 @@ impl Tcp {
 
     /// Writes the backlog to the host socket; collects finished descriptors.
     fn flush(&mut self, batch: usize, iov: &mut Vec<libc::iovec>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
+        if self.writing {
+            return Ok(());
+        }
         while self.writable && self.txq_bytes > 0 {
-            iov.clear();
-            let mut want = 0;
-            for p in &self.txq {
-                if want >= batch || iov.len() == 1024 {
-                    break;
-                }
-                iov.push(libc::iovec { iov_base: p.ptr as *mut _, iov_len: p.len });
-                want += p.len;
-            }
+            let want = self.gather(batch, iov);
             let n = unsafe { libc::writev(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32) };
-            if n < 0 {
-                match errno() {
-                    libc::EINTR => continue,
-                    libc::EAGAIN => {
-                        self.writable = false;
-                        stats.tx_full += 1;
-                        break;
-                    }
-                    e => return Err(io::Error::from_raw_os_error(e)),
-                }
-            }
-            let mut n = n as usize;
-            stats.tx_writes += 1;
-            stats.tx_bytes += n as u64;
-            if n < want {
-                self.writable = false;
-                stats.tx_full += 1;
-            }
-            self.txq_bytes -= n;
-            while let Some(p) = self.txq.front_mut() {
-                if n < p.len {
-                    // SAFETY: stays inside the piece.
-                    p.ptr = unsafe { p.ptr.add(n) };
-                    p.len -= n;
-                    break;
-                }
-                n -= p.len;
-                done.extend(p.head.map(|h| (h, 0)));
-                self.txq.pop_front();
-            }
+            let res = if n < 0 { Err(errno()) } else { Ok(n as usize) };
+            self.written(want, res, done, stats)?;
         }
         if self.guest_fin && !self.wr_shut && self.txq_bytes == 0 {
             unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_WR) };
             self.wr_shut = true;
+        }
+        Ok(())
+    }
+
+    /// Lists up to about `batch` bytes to write; returns how many.
+    fn gather(&self, batch: usize, iov: &mut Vec<libc::iovec>) -> usize {
+        iov.clear();
+        let mut want = 0;
+        for p in &self.txq {
+            if want >= batch || iov.len() == 1024 {
+                break;
+            }
+            iov.push(libc::iovec { iov_base: p.ptr as *mut _, iov_len: p.len });
+            want += p.len;
+        }
+        want
+    }
+
+    /// Takes note of what a write of `want` bytes did.
+    fn written(&mut self, want: usize, res: Result<usize, i32>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
+        let mut n = match res {
+            Ok(n) => n,
+            Err(libc::EINTR) => return Ok(()),
+            Err(libc::EAGAIN) => {
+                self.writable = false;
+                stats.tx_full += 1;
+                return Ok(());
+            }
+            Err(e) => return Err(io::Error::from_raw_os_error(e)),
+        };
+        stats.tx_writes += 1;
+        stats.tx_bytes += n as u64;
+        if n < want {
+            self.writable = false;
+            stats.tx_full += 1;
+        }
+        self.txq_bytes -= n;
+        while let Some(p) = self.txq.front_mut() {
+            if n < p.len {
+                // SAFETY: stays inside the piece.
+                p.ptr = unsafe { p.ptr.add(n) };
+                p.len -= n;
+                break;
+            }
+            n -= p.len;
+            done.extend(p.head.map(|h| (h, 0)));
+            self.txq.pop_front();
         }
         Ok(())
     }
@@ -781,6 +811,7 @@ struct Stats {
     tx_bytes: u64,
     tx_writes: u64,
     tx_full: u64,
+    tx_offloaded: u64,
     tx_irqs: u64,
     /// Packets to the guest, how many carried payload, how many were
     /// acknowledgments only, and reads from host sockets.
@@ -821,6 +852,15 @@ struct Out {
 }
 
 struct Dev {
+    /// Dropped first: these use the sockets and the guest's memory.
+    writers: Vec<Writer>,
+    max_writers: usize,
+    /// Bytes that make handing a write to another thread worthwhile.
+    offload: usize,
+    /// Completions the guest has not been told of, all of acknowledgments,
+    /// and how many to collect.
+    quiet: u16,
+    max_quiet: u16,
     stats: Stats,
     stats_at: Option<Instant>,
     lease: Lease,
@@ -953,6 +993,11 @@ impl Dev {
             tick: None,
             now: Instant::now(),
             peek_off: probe_peek_off(),
+            writers: Vec::new(),
+            max_writers: knob("NETD_WRITERS", WRITERS),
+            offload: OFFLOAD,
+            quiet: 0,
+            max_quiet: knob("NETD_QUIET", MAX_QUIET as usize) as u16,
             tx_batch: knob("NETD_TX_BATCH", TX_BATCH),
             rx_batch: knob("NETD_RX_BATCH", RX_BATCH),
             max_inflight: knob("NETD_MAX_INFLIGHT", usize::MAX),
@@ -1024,6 +1069,7 @@ impl Dev {
             let before = self.stats.work();
             self.poll_epoll();
             self.receive();
+            let writing = self.reap(false);
             if txq.ready() {
                 self.process_tx(txq);
                 self.forward(txq, false);
@@ -1040,7 +1086,7 @@ impl Dev {
             }
             // While polling, the guest has no reason to kick.
             let active = !self.tcp.is_empty() || self.fwd_at.is_some_and(|t| self.now - t < self.busy_poll);
-            if !self.work.is_empty() || worked || (active && self.now - last_work < self.busy_poll) {
+            if !self.work.is_empty() || worked || writing || (active && self.now - last_work < self.busy_poll) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1091,6 +1137,7 @@ impl Dev {
     /// Copies held guest packets out and gives their descriptors back: the
     /// queue is about to stop or the memory to go away.
     fn release_held(&mut self) {
+        self.reap(true);
         let mut done = std::mem::take(&mut self.orphans);
         for c in self.tcp.values_mut() {
             c.unhold(&mut done);
@@ -1111,6 +1158,7 @@ impl Dev {
             self.stopped = true;
         }
         if index == TXQ {
+            self.quiet = 0;
             self.tx_signalled = None;
         } else {
             self.me().rx.lock().unwrap().signalled = None;
@@ -1414,6 +1462,7 @@ impl Dev {
     }
 
     fn remove(&mut self, tok: u64) {
+        self.settle(tok);
         let Some(mut c) = self.tcp.remove(&tok) else { return };
         if self.keys.get(&c.key) == Some(&tok) {
             self.keys.remove(&c.key);
@@ -1440,6 +1489,7 @@ impl Dev {
             if self.on_packet(&segs, head, self.held < hold) {
                 self.held += 1;
             } else {
+                self.quiet += u16::from(segs_len(&segs) <= HDRS + 40);
                 done.push((head, 0));
             }
         }
@@ -1725,6 +1775,7 @@ impl Dev {
 
     /// Hands a flow to another worker.
     fn migrate(&mut self, tok: u64, to: usize) {
+        self.settle(tok);
         let ep = self.epoll.as_raw_fd();
         let forget = |fd: RawFd| unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
         if let Some(u) = self.udp.remove(&tok) {
@@ -1956,12 +2007,26 @@ impl Dev {
 
     /// Services all marked connections. With `idle`, asks for kicks if RX
     /// buffers are missing and returns true if some have appeared since.
+    /// Interrupts the guest for completed packets. It does not wait for those
+    /// of acknowledgments, so they are collected.
+    fn signal_tx(&mut self, txq: &mut Queue, idle: bool) {
+        if !txq.ready() {
+            return;
+        }
+        let done = txq.unsignalled();
+        if !idle && done == Some(self.quiet) && self.quiet < self.max_quiet {
+            return;
+        }
+        self.quiet = 0;
+        if txq.signal() {
+            self.stats.tx_irqs += 1;
+        }
+    }
+
     fn service_all(&mut self, rx: &VringRwLock, txq: &mut Queue, idle: bool) -> bool {
         let nothing = self.work.is_empty() && self.starved.is_empty() && self.frames.is_empty() && self.orphans.is_empty();
         if nothing {
-            if txq.ready() && txq.signal() {
-                self.stats.tx_irqs += 1;
-            }
+            self.signal_tx(txq, idle);
             return false;
         }
         let port = self.port.clone();
@@ -1971,7 +2036,12 @@ impl Dev {
             self.requeue_starved();
         }
         let mut done = std::mem::take(&mut self.orphans);
-        for tok in std::mem::take(&mut self.work) {
+        let work = std::mem::take(&mut self.work);
+        for (i, &tok) in work.iter().enumerate() {
+            if i + 1 < work.len() {
+                self.reap(false);
+                self.offload(&work[i + 1..]);
+            }
             self.service(tok, rxq, &mut done, idle);
             // Give the guest its packets while the next ones are copied.
             if !self.late_irq && rxq.signal() {
@@ -2005,14 +2075,67 @@ impl Dev {
                 self.stats.rx_irqs += 1;
             }
         }
-        if txq.ready() && txq.signal() {
-            self.stats.tx_irqs += 1;
-        }
+        self.signal_tx(txq, idle);
         if idle && rxq.ready() && !(self.starved.is_empty() && self.frames.is_empty()) {
             self.stats.rx_starved += 1;
             return rxq.arm_dry();
         }
         false
+    }
+
+    /// Has other threads write for connections that would wait for their turn.
+    fn offload(&mut self, waiting: &[u64]) {
+        for i in 0..self.max_writers {
+            if self.writers.get(i).is_some_and(Writer::busy) {
+                continue;
+            }
+            // From the back: the front is next in line here.
+            let ready = |c: &Tcp| c.writable && !c.writing && c.txq_bytes >= self.offload && c.state != State::Connecting;
+            let Some(&tok) = waiting.iter().rev().find(|t| self.tcp.get(t).is_some_and(ready)) else { return };
+            if i == self.writers.len() {
+                match Writer::new() {
+                    Ok(w) => self.writers.push(w),
+                    Err(e) => {
+                        eprintln!("netd: vhost-user-net: writer thread: {e}");
+                        self.max_writers = i;
+                        return;
+                    }
+                }
+            }
+            let c = self.tcp.get_mut(&tok).unwrap();
+            c.writing = true;
+            // SAFETY: the pieces and the socket stay until `reap` has seen the
+            // result; see `settle` and `release_held`.
+            unsafe { self.writers[i].start(tok, c.fd.as_raw_fd(), |iov| c.gather(self.tx_batch, iov)) };
+            self.stats.tx_offloaded += 1;
+        }
+    }
+
+    /// Takes the results of other threads' writes. Returns true if some are
+    /// still at work.
+    fn reap(&mut self, wait: bool) -> bool {
+        let mut failed = Vec::new();
+        for w in &mut self.writers {
+            let Some((tok, want, res)) = w.finished(wait) else { continue };
+            let c = self.tcp.get_mut(&tok).expect("connection outlives its writes");
+            c.writing = false;
+            if c.written(want, res, &mut self.orphans, &mut self.stats).is_err() {
+                failed.push(tok);
+            } else {
+                mark(&mut self.work, tok, c);
+            }
+        }
+        for tok in failed {
+            self.abort(tok, true);
+        }
+        self.writers.iter().any(Writer::busy)
+    }
+
+    /// Waits until no other thread uses the connection.
+    fn settle(&mut self, tok: u64) {
+        if self.tcp.get(&tok).is_some_and(|c| c.writing) {
+            self.reap(true);
+        }
     }
 
     fn service(&mut self, tok: u64, rxq: &mut Queue, done: &mut Vec<(u16, u32)>, idle: bool) {

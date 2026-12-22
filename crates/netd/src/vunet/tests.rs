@@ -295,6 +295,90 @@ fn upload_then_clean_close() {
     assert!(g.dev.keys.is_empty());
 }
 
+/// Several uploads, some written by another thread; one connection is cut.
+#[test]
+fn uploads_share_the_writing() {
+    let mut g = Guest::new(ALL, vec![]);
+    g.dev.offload = 1;
+    let mut conns: Vec<_> = (0..4)
+        .map(|i| {
+            let (l, port) = listener();
+            let mut p = Peer::new(41_000 + i, port);
+            p.connect(&mut g, OUR_MSS);
+            g.run();
+            (p, l.accept().unwrap().0)
+        })
+        .collect();
+    let (mut cut, cut_sock) = conns.pop().unwrap();
+    let data = pattern(3_000_000);
+    let (peers, socks): (Vec<_>, Vec<_>) = conns.into_iter().unzip();
+    let mut peers: Vec<Peer> = peers;
+    let readers: Vec<_> = socks
+        .into_iter()
+        .map(|mut s: TcpStream| {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                s.read_to_end(&mut v).map(|_| v)
+            })
+        })
+        .collect();
+    for (i, c) in data.chunks(60_000).enumerate() {
+        g.until(|g| (usize::from(g.avail[TXQ]) - g.tx_done + 8 < usize::from(QSIZE)).then_some(()));
+        for p in &mut peers {
+            p.send(&mut g, ACK, &[], c);
+        }
+        if i < 10 {
+            cut.send(&mut g, ACK, &[], c);
+        } else if i == 10 {
+            cut.send(&mut g, RST, &[], &[]);
+        }
+        g.run();
+    }
+    for p in &mut peers {
+        p.send(&mut g, FIN | ACK, &[], &[]);
+    }
+    g.until(|g| {
+        let _ = g.recv();
+        (g.dev.held == 0 && g.dev.tcp.values().all(|c| c.wr_shut)).then_some(())
+    });
+    for r in readers {
+        assert!(r.join().unwrap().unwrap() == data, "data arrives complete and in order");
+    }
+    assert!(g.dev.stats.tx_offloaded > 0);
+    assert_eq!((g.dev.tcp.len(), g.tx_done), (3, usize::from(g.avail[TXQ])));
+    drop(cut_sock);
+}
+
+/// Stopping the queue waits for writes in progress and returns everything.
+#[test]
+fn stop_waits_for_other_writers() {
+    let mut g = Guest::new(ALL, vec![]);
+    g.dev.offload = 1;
+    let (l, port) = listener();
+    let mut conns = Vec::new();
+    for i in 0..3 {
+        let mut p = Peer::new(42_000 + i, port);
+        p.connect(&mut g, OUR_MSS);
+        g.run();
+        conns.push((p, l.accept().unwrap().0));
+    }
+    let chunk = pattern(60_000);
+    while g.dev.held < 6 {
+        for (p, _) in &mut conns {
+            p.send(&mut g, ACK, &[], &chunk);
+        }
+        g.run();
+        let _ = g.recv();
+    }
+    g.dev.stop_vring(TXQ);
+    while g.used(TXQ).is_some() {
+        g.tx_done += 1;
+    }
+    assert!(g.dev.tcp.values().all(|c| !c.writing));
+    assert_eq!((g.dev.held, g.tx_done), (0, usize::from(g.avail[TXQ])));
+}
+
 fn download(features: u32, peek_off: bool, mss: u16, lose_every: usize) {
     let mut g = Guest::new(features, vec![]);
     g.dev.peek_off &= peek_off;
