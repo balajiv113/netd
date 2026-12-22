@@ -1001,6 +1001,28 @@ fn connections_follow_the_data() {
 }
 
 #[test]
+fn packets_may_precede_a_connection_that_comes_back() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let tok = *a.dev.tcp.keys().next().unwrap();
+    // Waits for the first queue, which gives the connection away and gets it
+    // back before it looks.
+    p.send(&mut b, ACK, &[], b"early");
+    b.run();
+    a.dev.migrate(tok, 1);
+    b.run();
+    let tok = *b.dev.tcp.keys().next().unwrap();
+    b.dev.migrate(tok, 0);
+    a.run();
+    assert_eq!((a.dev.tcp.len(), b.dev.tcp.len()), (1, 0));
+    let mut got = [0; 5];
+    s.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"early");
+    p.receive(&mut a, || false);
+    assert!(!p.reset);
+}
+
+#[test]
 fn acknowledgments_through_the_other_queue() {
     let (mut a, mut b) = two_queues(vec![]);
     let (mut p, mut s) = connected(&mut a, OUR_MSS);

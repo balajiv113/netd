@@ -1899,11 +1899,11 @@ impl Dev {
 
     /// Handles what other workers have sent.
     fn receive(&mut self) {
-        for m in self.me().inbox.take() {
-            let Msg::Packet { from, mut data } = m else {
-                self.adopt(m);
-                continue;
-            };
+        // Flows first: one that has left and come back follows packets for it.
+        let (packets, flows): (VecDeque<_>, VecDeque<_>) = self.me().inbox.take().into_iter().partition(|m| matches!(m, Msg::Packet { .. }));
+        flows.into_iter().for_each(|m| self.adopt(m));
+        for m in packets {
+            let Msg::Packet { from, mut data } = m else { unreachable!("only packets are left") };
             self.stats.tx_pkts += 1;
             self.from = Some(from);
             let seg = Seg { ptr: data.as_mut_ptr(), len: data.len() };
