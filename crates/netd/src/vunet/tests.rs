@@ -863,3 +863,69 @@ fn udp_keeps_its_socket_across_queues() {
     s.send_to(b"pong", from).unwrap();
     b.until(|b| b.recv().pop());
 }
+
+#[test]
+fn overtaken_packets_are_waited_for() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let data = pattern(50_000);
+    p.send(&mut a, ACK, &[], &data[..10_000]);
+    let first = p.seq;
+    p.seq = first.wrapping_add(10_000);
+    for d in data[20_000..].chunks(10_000) {
+        p.send(&mut b, ACK, &[], d);
+    }
+    p.send(&mut b, FIN | ACK, &[], &[]);
+    b.run();
+    a.run();
+    let end = p.seq;
+    assert!(a.recv().iter().all(|q| q.tcp().0.ack == first), "nothing beyond the gap is acknowledged");
+    // The missing packet turns up on the first queue.
+    p.seq = first;
+    p.send(&mut a, ACK, &[], &data[10_000..20_000]);
+    a.run();
+    let last = a.recv().pop().unwrap().tcp().0;
+    assert_eq!(last.ack, end);
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).unwrap();
+    assert!(got == data);
+
+    // A gap that stays is reported.
+    let (mut p, _s) = connected(&mut a, OUR_MSS);
+    p.seq = p.seq.wrapping_add(1000);
+    p.send(&mut b, ACK, &[], b"x");
+    b.run();
+    a.run();
+    assert!(a.recv().is_empty());
+    std::thread::sleep(GAP_WAIT);
+    p.send(&mut b, ACK, &[], b"y");
+    b.run();
+    a.run();
+    assert_eq!(a.recv().len(), 1);
+}
+
+#[test]
+fn busy_downloads_are_spread() {
+    let (mut a, _b) = two_queues(vec![]);
+    let mut c: Vec<_> = (0..2)
+        .map(|i| {
+            let (l, port) = listener();
+            let mut p = Peer::new(41000 + i, port);
+            p.connect(&mut a, OUR_MSS);
+            a.run();
+            (p, l.accept().unwrap().0)
+        })
+        .collect();
+    for (_, s) in &mut c {
+        s.set_nonblocking(true).unwrap();
+        let _ = s.write(&pattern(200_000));
+    }
+    a.run();
+    a.dev.balanced_at -= BALANCE;
+    a.dev.on_tick();
+    assert_eq!((a.dev.tcp.len(), a.dev.port.pairs[1].load.load(Ordering::Relaxed)), (1, 1));
+    // One each: they stay.
+    a.dev.balanced_at -= BALANCE;
+    a.dev.on_tick();
+    assert_eq!(a.dev.tcp.len(), 1);
+}

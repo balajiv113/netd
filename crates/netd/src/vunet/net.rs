@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
 
 use vhost_user_backend::{VringRwLock, VringT};
@@ -138,6 +138,8 @@ pub struct Pair {
     waiters: Mutex<Vec<Arc<OwnedFd>>>,
     waiting: AtomicBool,
     pub inbox: Inbox,
+    /// Connections that are moving much data.
+    pub load: AtomicUsize,
 }
 
 /// Protocol (UDP or not) and addresses.
@@ -155,7 +157,7 @@ pub struct Port {
 
 impl Port {
     fn new(index: usize, ip: Ipv4Addr) -> Self {
-        let pair = |_| Pair { rx: Mutex::default(), waiters: Mutex::default(), waiting: AtomicBool::new(false), inbox: Inbox::new() };
+        let pair = |_| Pair { rx: Mutex::default(), waiters: Mutex::default(), waiting: AtomicBool::new(false), inbox: Inbox::new(), load: AtomicUsize::new(0) };
         Port { index, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new(([0xff; 6], ip)), flows: Mutex::default() }
     }
 

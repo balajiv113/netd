@@ -486,6 +486,16 @@ def guest_cpu_sample(g):
     return [int(x) for x in out.split()[1:1 + len(STAT_FIELDS)]]
 
 
+def host_cpu_sample():
+    return [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:1 + len(STAT_FIELDS)]]
+
+
+def host_busy(a, b):
+    """Busy cores of the whole host. Near its CPU count, the host is the limit."""
+    d = [y - x for x, y in zip(a, b)]
+    return round((1 - (d[3] + d[4]) / (sum(d) or 1)) * os.cpu_count(), 2)
+
+
 def guest_cpu_delta(a, b):
     """Busy cores per category between two samples (e.g. {'system': 0.8, ...})."""
     d = [y - x for x, y in zip(a, b)]
@@ -590,9 +600,10 @@ def run_contender(name, args):
                                    timeout=args.secs + 40, check=False)
                 return iperf_gbps(out or err)
             try:
-                s0 = guest_cpu_sample(g)
+                s0, h0 = guest_cpu_sample(g), host_cpu_sample()
                 v, cpu = measure(go, list(pids.values()))
                 res[t] = v
+                res[t + "_host_busy"] = host_busy(h0, host_cpu_sample())
                 res[t + "_cpu"] = {k: cpu[p] for k, p in pids.items()}
                 res[t + "_guest_cpu"] = guest_cpu_delta(s0, guest_cpu_sample(g))
             except Exception as e:  # keep going; record the failure
@@ -669,8 +680,8 @@ def report(results):
     pin = results.get("native-cpu", {})
     lines = [
         ("Percentages: of native" + (" / of native-cpu" if pin else "") + "\n"),
-        "| contender | up1 Gbps | down1 Gbps | up4 Gbps | down4 Gbps | fwd1 Gbps | rr p50 µs | crr conn/s | g2g1 / g2g4 Gbps | g2g rr p50 µs | host helper CPU (up1) | guest busy cores up1 / down1 | link MTU |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| contender | up1 Gbps | down1 Gbps | up4 Gbps | down4 Gbps | fwd1 Gbps | rr p50 µs | crr conn/s | g2g1 / g2g4 Gbps | g2g rr p50 µs | host helper CPU (up1) | guest busy cores up1 / down1 | all host cores up1 / down1 / up4 / down4 | link MTU |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, r in results.items():
         cells = [name]
@@ -687,6 +698,7 @@ def report(results):
         helpers = {k: v for k, v in cpu.items() if k != "qemu"}
         cells.append(", ".join(f"{k} {v}" for k, v in helpers.items()) + (f"; qemu {cpu['qemu']}" if "qemu" in cpu else ""))
         cells.append(" / ".join(str((r.get(t + "_guest_cpu") or {}).get("busy", "")) for t in ("up1", "down1")).strip(" /"))
+        cells.append(" / ".join(str(r.get(t + "_host_busy", "")) for t in ("up1", "down1", "up4", "down4")).strip(" /"))
         cells.append(r.get("mtu", "host loopback"))
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

@@ -114,6 +114,12 @@ const FORWARD_WAIT: Duration = Duration::from_millis(100);
 const FORWARD_BATCH: usize = 128 << 10;
 /// Data packets that arrive for another worker before the flow moves.
 const MOVE_AFTER: u32 = 16;
+/// How long packets on one queue may be overtaken by those on another before
+/// the guest is told of a gap.
+const GAP_WAIT: Duration = Duration::from_millis(2);
+/// How often busy downloads are spread over the workers, and what is busy.
+const BALANCE: Duration = Duration::from_millis(20);
+const BUSY_BYTES: u32 = 96 << 10;
 
 const YIELD_TOK: u64 = 0;
 const LISTENER_BIT: u64 = 1 << 63;
@@ -389,6 +395,11 @@ struct Tcp {
     /// The guest's packets come through several queues, so they may overtake
     /// each other.
     mixed: bool,
+    /// Data that has overtaken other data: sequence number, payload, FIN.
+    ahead: Vec<(u32, Vec<u8>, bool)>,
+    ahead_since: Instant,
+    /// snd_max and rcv_nxt at the last look at the load.
+    seen: (u32, u32),
 }
 
 impl Tcp {
@@ -435,6 +446,9 @@ impl Tcp {
             tries: 0,
             foreign: 0,
             mixed: false,
+            ahead: Vec::new(),
+            ahead_since: now,
+            seen: (iss, 0),
         }
     }
 
@@ -444,6 +458,7 @@ impl Tcp {
         self.rcv_nxt = s.seq.wrapping_add(1);
         self.acked = self.rcv_nxt;
         self.right = self.rcv_nxt;
+        self.seen.1 = self.rcv_nxt;
         self.mss = usize::from(s.mss.unwrap_or(536).clamp(88, OUR_MSS));
         self.snd_wnd = u32::from(s.wnd);
         if let Some(w) = s.wscale {
@@ -649,6 +664,47 @@ impl Tcp {
         self.txq.push_back(Piece::copied(data));
     }
 
+    /// Keeps a packet that has overtaken others. Returns false if the guest
+    /// should be told that something is missing.
+    fn keep_ahead(&mut self, seq: u32, data: Vec<u8>, fin: bool, now: Instant) -> bool {
+        let dist = |s: u32| s.wrapping_sub(self.rcv_nxt);
+        if dist(seq) > WINDOW || self.ahead.iter().map(|a| a.1.len()).sum::<usize>() + data.len() > WINDOW as usize {
+            return false;
+        }
+        if self.ahead.is_empty() {
+            self.ahead_since = now;
+        }
+        let at = self.ahead.partition_point(|a| dist(a.0) < dist(seq));
+        if self.ahead.get(at).is_none_or(|a| a.0 != seq) {
+            self.ahead.insert(at, (seq, data, fin));
+        }
+        now.saturating_duration_since(self.ahead_since) < GAP_WAIT
+    }
+
+    /// Takes in what has become the next data; returns true for a FIN.
+    fn catch_up(&mut self, now: Instant) -> bool {
+        while let Some(&(seq, ref d, fin)) = self.ahead.first() {
+            let old = self.rcv_nxt.wrapping_sub(seq);
+            if old > 1 << 30 {
+                self.ahead_since = now;
+                return false;
+            }
+            let (old, len) = (old as usize, d.len());
+            let (_, mut d, _) = self.ahead.remove(0);
+            if old < len {
+                d.drain(..old);
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(d.len() as u32);
+                self.txq_bytes += d.len();
+                self.txq.push_back(Piece::copied(d));
+            }
+            if fin && old <= len {
+                self.ahead.clear();
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resets the host side as well when the socket is closed.
     fn linger_reset(&self) {
         let l = libc::linger { l_onoff: 1, l_linger: 0 };
@@ -765,6 +821,7 @@ struct Dev {
     from: Option<usize>,
     /// Connection that is to move there.
     moving: Option<u64>,
+    balanced_at: Instant,
     fwd: VecDeque<Forward>,
     /// When a packet was last passed to another guest or worker.
     fwd_at: Option<Instant>,
@@ -858,6 +915,7 @@ impl Dev {
             pair,
             from: None,
             moving: None,
+            balanced_at: Instant::now(),
             fwd: VecDeque::new(),
             fwd_at: None,
             mem: None,
@@ -1063,6 +1121,10 @@ impl Dev {
         } else {
             None
         };
+        if want != Some(FAST_TICK) {
+            // No ticks, so nobody would correct it.
+            self.me().load.store(0, Ordering::Relaxed);
+        }
         // A running faster timer is left alone; its tick settles the matter.
         if want.is_none() || self.tick.is_some_and(|t| t <= want.unwrap()) {
             return;
@@ -1073,6 +1135,36 @@ impl Dev {
         t.it_value.tv_sec = d.as_secs() as _;
         t.it_value.tv_nsec = d.subsec_nanos() as _;
         unsafe { libc::timerfd_settime(self.timer.as_raw_fd(), 0, &t, std::ptr::null_mut()) };
+    }
+
+    /// Moves a busy download to a worker that has at least two fewer busy
+    /// connections. Connections start on the queue of the CPU that opened
+    /// them, and only uploads leave it by themselves.
+    fn balance(&mut self) {
+        if self.now.saturating_duration_since(self.balanced_at) < BALANCE {
+            return;
+        }
+        self.balanced_at = self.now;
+        let (mut load, mut candidate) = (0, None);
+        for (&tok, c) in &mut self.tcp {
+            let (down, up) = (c.snd_max.wrapping_sub(c.seen.0), c.rcv_nxt.wrapping_sub(c.seen.1));
+            c.seen = (c.snd_max, c.rcv_nxt);
+            if c.state == State::Open && down.max(up) > BUSY_BYTES {
+                load += 1;
+                if down > BUSY_BYTES && up < BUSY_BYTES && c.recover.is_none() {
+                    candidate = Some(tok);
+                }
+            }
+        }
+        self.me().load.store(load, Ordering::Relaxed);
+        let (Some(tok), 2..) = (candidate, load) else { return };
+        let others = self.port.pairs.iter().enumerate().filter(|(i, p)| *i != self.pair && p.active());
+        let Some((to, l)) = others.map(|(i, p)| (i, p.load.load(Ordering::Relaxed))).min_by_key(|x| x.1) else { return };
+        if l + 2 <= load {
+            self.port.pairs[to].load.fetch_add(1, Ordering::Relaxed);
+            self.me().load.fetch_sub(1, Ordering::Relaxed);
+            self.migrate(tok, to);
+        }
     }
 
     fn on_tick(&mut self) {
@@ -1112,6 +1204,7 @@ impl Dev {
         for tok in idle {
             self.close_udp(tok);
         }
+        self.balance();
     }
 
     // ---- host sockets ----
@@ -1701,8 +1794,17 @@ impl Dev {
         }
         let behind = c.rcv_nxt.wrapping_sub(s.seq);
         if behind > 1 << 30 || c.guest_fin {
-            // Beyond a gap (the guest dropped a packet itself), or after its FIN.
-            c.need |= NEED_ACK;
+            // Beyond a gap, or after the FIN. Either the guest dropped a packet
+            // itself, or that one is still on its way through another queue.
+            // Duplicate acknowledgments would make the guest slow down.
+            let kept = c.mixed && !c.guest_fin && {
+                let mut d = vec![0u8; len];
+                segs_read(segs, off, &mut d);
+                c.keep_ahead(s.seq, d, fin, now)
+            };
+            if !kept {
+                c.need |= NEED_ACK;
+            }
             return false;
         }
         let old = behind as usize;
@@ -1732,7 +1834,7 @@ impl Dev {
             c.txq_bytes += len;
             c.rcv_nxt = c.rcv_nxt.wrapping_add(len as u32);
         }
-        if fin {
+        if fin || c.catch_up(now) {
             c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
             c.guest_fin = true;
             c.need |= NEED_ACK;
