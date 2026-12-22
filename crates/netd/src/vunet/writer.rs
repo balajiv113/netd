@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::errno;
+use crate::os::errno;
 
 /// How long the thread waits for the next write before it goes to sleep.
 const SPIN: Duration = Duration::from_micros(50);

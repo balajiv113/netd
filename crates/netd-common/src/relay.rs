@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::thread;
 
+#[cfg(target_os = "linux")]
 const CHUNK: usize = 1 << 20;
 const FALLBACK_BUF: usize = 256 * 1024;
 
@@ -16,8 +17,10 @@ fn last_err() -> io::Error {
     io::Error::last_os_error()
 }
 
+#[cfg(target_os = "linux")]
 struct Pipe([RawFd; 2]);
 
+#[cfg(target_os = "linux")]
 impl Drop for Pipe {
     fn drop(&mut self) {
         unsafe {
@@ -27,6 +30,7 @@ impl Drop for Pipe {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn new_pipe() -> io::Result<Pipe> {
     let mut p = [0; 2];
     if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
@@ -39,6 +43,7 @@ fn new_pipe() -> io::Result<Pipe> {
 
 /// Splice `src` into `dst` until EOF. Returns `Ok(None)` when splice is not
 /// supported for these descriptors and nothing was transferred yet.
+#[cfg(target_os = "linux")]
 fn pump_splice(src: RawFd, dst: RawFd) -> io::Result<Option<u64>> {
     let pipe = new_pipe()?;
     let mut total = 0u64;
@@ -73,6 +78,11 @@ fn pump_splice(src: RawFd, dst: RawFd) -> io::Result<Option<u64>> {
         }
         total += n as u64;
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pump_splice(_src: RawFd, _dst: RawFd) -> io::Result<Option<u64>> {
+    Ok(None)
 }
 
 fn pump_copy(src: RawFd, dst: RawFd) -> io::Result<u64> {

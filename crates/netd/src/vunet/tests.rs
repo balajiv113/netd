@@ -3,7 +3,6 @@
 use super::*;
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
-use vhost_user_backend::VringT;
 
 const QSIZE: u16 = 256;
 const BUF: u64 = 4096;
@@ -13,16 +12,15 @@ const TX_SLOT: u64 = 0x1_0000 + 256;
 const GUEST_MAC: Mac = [0x52, 0x54, 0, 1, 2, 3];
 const HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 2);
 const GUEST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 15);
-const ALL: u32 = 1 << vn::VIRTIO_NET_F_CSUM
-    | 1 << vn::VIRTIO_NET_F_GUEST_CSUM
-    | 1 << vn::VIRTIO_NET_F_GUEST_TSO4
-    | 1 << vn::VIRTIO_NET_F_HOST_TSO4
-    | 1 << vn::VIRTIO_NET_F_MRG_RXBUF;
+const ALL: u32 = 1 << vn::F_CSUM
+    | 1 << vn::F_GUEST_CSUM
+    | 1 << vn::F_GUEST_TSO4
+    | 1 << vn::F_HOST_TSO4
+    | 1 << vn::F_MRG_RXBUF;
 
 struct Guest {
     dev: Dev,
-    mem: GuestMemoryAtomic<GuestMemoryMmap>,
-    vrings: Vec<VringRwLock>,
+    mem: Arc<Mem>,
     avail: [u16; 2],
     used: [u16; 2],
     /// TX descriptors given back so far.
@@ -71,21 +69,22 @@ impl Guest {
             busy_poll: Duration::ZERO,
         };
         let mut dev = Dev::new(&cfg, net, index, pair, Arc::new(forwards)).unwrap();
-        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 64 << 20)]).unwrap());
-        dev.mem = Some(mem.clone());
-        dev.features = u64::from(features);
-        let vrings: Vec<_> = (0..2)
-            .map(|q| {
-                let v = VringRwLock::new(mem.clone(), 1024).unwrap();
-                v.set_queue_size(QSIZE);
-                v.set_queue_info(ring(q), ring(q) + 0x4000, ring(q) + 0x8000).unwrap();
-                v.set_queue_event_idx(true);
-                v.set_queue_ready(true);
-                v.set_enabled(true);
-                v
-            })
-            .collect();
-        let mut g = Guest { dev, mem, vrings, avail: [0; 2], used: [0; 2], tx_done: 0 };
+        let mem = Arc::new(Mem::anonymous(&[(0, 64 << 20)]));
+        dev.set_memory(mem.clone());
+        dev.set_features(u64::from(features) | 1 << vn::F_EVENT_IDX);
+        for q in [RXQ, TXQ] {
+            *dev.vring(q) = Vring {
+                size: QSIZE,
+                desc: ring(q),
+                avail: ring(q) + 0x4000,
+                used: ring(q) + 0x8000,
+                enabled: true,
+                event_idx: true,
+                ..Vring::default()
+            };
+            dev.start_queue(q, None).unwrap();
+        }
+        let mut g = Guest { dev, mem, avail: [0; 2], used: [0; 2], tx_done: 0 };
         for i in 0..QSIZE {
             g.post(RXQ, i, RX_BUFS + u64::from(i) * BUF, BUF as u32, 2);
         }
@@ -93,31 +92,30 @@ impl Guest {
     }
 
     fn post(&mut self, q: usize, id: u16, addr: u64, len: u32, flags: u16) {
-        let m = self.mem.memory();
+        let m = self.mem.clone();
         let d = ring(q) + 16 * u64::from(id);
-        m.write_obj(addr, GuestAddress(d)).unwrap();
-        m.write_obj(len, GuestAddress(d + 8)).unwrap();
-        m.write_obj(flags, GuestAddress(d + 12)).unwrap();
+        m.write_obj(addr, d);
+        m.write_obj(len, d + 8);
+        m.write_obj(flags, d + 12);
         let a = ring(q) + 0x4000;
-        m.write_obj(id, GuestAddress(a + 4 + 2 * u64::from(self.avail[q] % QSIZE))).unwrap();
+        m.write_obj(id, a + 4 + 2 * u64::from(self.avail[q] % QSIZE));
         self.avail[q] = self.avail[q].wrapping_add(1);
-        m.write_obj(self.avail[q], GuestAddress(a + 2)).unwrap();
+        m.write_obj(self.avail[q], a + 2);
     }
 
     fn used(&mut self, q: usize) -> Option<(u16, u32)> {
-        let m = self.mem.memory();
+        let m = self.mem.clone();
         let u = ring(q) + 0x8000;
-        if m.read_obj::<u16>(GuestAddress(u + 2)).unwrap() == self.used[q] {
+        if m.read_obj::<u16>(u + 2) == self.used[q] {
             return None;
         }
-        let e: u64 = m.read_obj(GuestAddress(u + 4 + 8 * u64::from(self.used[q] % QSIZE))).unwrap();
+        let e: u64 = m.read_obj(u + 4 + 8 * u64::from(self.used[q] % QSIZE));
         self.used[q] = self.used[q].wrapping_add(1);
         Some((e as u16, (e >> 32) as u32))
     }
 
     fn run(&mut self) {
-        let v = self.vrings.clone();
-        self.dev.run(&v);
+        self.dev.run(&[]);
         while self.used(TXQ).is_some() {
             self.tx_done += 1;
         }
@@ -128,10 +126,9 @@ impl Guest {
         assert!(usize::from(self.avail[TXQ]) - self.tx_done < usize::from(QSIZE), "TX ring full");
         let id = self.avail[TXQ] % QSIZE;
         let at = TX_BUFS + u64::from(id) * TX_SLOT;
-        let m = self.mem.memory();
-        m.write_slice(&[0u8; VNET], GuestAddress(at)).unwrap();
-        m.write_slice(frame, GuestAddress(at + VNET as u64)).unwrap();
-        drop(m);
+        let m = self.mem.clone();
+        m.write_slice(&[0u8; VNET], at);
+        m.write_slice(frame, at + VNET as u64);
         self.post(TXQ, id, at, (VNET + frame.len()) as u32, 0);
     }
 
@@ -142,7 +139,7 @@ impl Guest {
             let mut take = |g: &mut Guest, id: u16, len: u32| {
                 let at = b.len();
                 b.resize(at + len as usize, 0);
-                g.mem.memory().read_slice(&mut b[at..], GuestAddress(RX_BUFS + u64::from(id) * BUF)).unwrap();
+                g.mem.read_slice(&mut b[at..], RX_BUFS + u64::from(id) * BUF);
                 g.post(RXQ, id, RX_BUFS + u64::from(id) * BUF, BUF as u32, 2);
                 u16::from_le_bytes([b[10], b[11]])
             };
@@ -257,8 +254,14 @@ fn listener() -> (TcpListener, u16) {
 }
 
 fn connected(g: &mut Guest, mss: u16) -> (Peer, TcpStream) {
+    connected_with(g, mss, 0x4000)
+}
+
+/// The guest offers `wnd` from the start.
+fn connected_with(g: &mut Guest, mss: u16, wnd: u16) -> (Peer, TcpStream) {
     let (l, port) = listener();
     let mut p = Peer::new(40000, port);
+    p.wnd = wnd;
     p.connect(g, mss);
     g.run();
     let s = l.accept().unwrap().0;
@@ -401,7 +404,10 @@ fn download(features: u32, peek_off: bool, mss: u16, lose_every: usize) {
     assert_eq!(p.data.len(), data.len());
     assert!(p.data == data);
     let sent = g.dev.stats.rx_bytes as usize;
-    assert!(sent < 3 * data.len(), "{sent} bytes sent for {}", data.len());
+    // Where reads cannot start past the data in flight, more is in flight at
+    // each loss, and sent again.
+    let limit = if cfg!(target_os = "linux") { 3 } else { 5 };
+    assert!(sent < limit * data.len(), "{sent} bytes sent for {}", data.len());
     p.send(&mut g, FIN | ACK, &[], &[]);
     g.until(|g| g.dev.tcp.is_empty().then_some(()));
     writer.join().unwrap();
@@ -428,7 +434,7 @@ fn download_without_peek_offset() {
 #[test]
 fn download_without_offloads() {
     download(0, true, 1460, 0);
-    download(1 << vn::VIRTIO_NET_F_MRG_RXBUF, true, OUR_MSS, 6);
+    download(1 << vn::F_MRG_RXBUF, true, OUR_MSS, 6);
 }
 
 #[test]
@@ -525,10 +531,8 @@ fn zero_window_is_probed_and_resumes() {
 /// first packet; returns the guest once netd has filled the window.
 fn dropped_tail() -> (Guest, Peer, TcpStream, Vec<u8>) {
     let mut g = Guest::new(ALL, vec![]);
-    let (mut p, mut s) = connected(&mut g, OUR_MSS);
-    p.wnd = 800; // 102400 bytes, less than the host socket's buffer
-    p.send(&mut g, ACK, &[], &[]);
-    g.run();
+    // 102400 bytes, less than the host socket's buffer.
+    let (mut p, mut s) = connected_with(&mut g, OUR_MSS, 800);
     let data = pattern(400_000);
     s.write_all(&data).unwrap();
     let mut seen = 0;
@@ -628,6 +632,20 @@ fn part_of_the_window_stays_unused_after_refusals() {
     assert!(with <= 10 && with * 3 < without, "{with} refusals, {without} without a reserve");
 }
 
+/// The reserve must not stall a stream whose window never grows beyond it.
+#[test]
+fn a_reserve_beyond_the_window_does_not_stall() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    p.wnd = 1000; // 128000 bytes
+    p.send(&mut g, ACK, &[], &[]);
+    g.run();
+    g.dev.tcp.values_mut().for_each(|c| c.reserve = 1 << 20);
+    let data = pattern(500_000);
+    s.write_all(&data).unwrap();
+    finish(g, p, &data);
+}
+
 #[test]
 fn silent_loss_of_the_tail_is_repaired_quickly() {
     let (mut g, mut p, _s, data) = dropped_tail();
@@ -667,8 +685,7 @@ fn resets_travel_both_ways() {
     assert!(g.dev.tcp.is_empty());
 
     let (mut p, s) = connected(&mut g, OUR_MSS);
-    let l = libc::linger { l_onoff: 1, l_linger: 0 };
-    unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&l as *const libc::linger).cast(), 8) };
+    linger_reset(s.as_raw_fd());
     drop(s);
     g.until(|g| {
         p.receive(g, || false);
@@ -740,9 +757,9 @@ fn garbage_is_ignored() {
     let good = {
         let mut p = Peer::new(9, port);
         p.send(&mut g, SYN, &wire::syn_options(1460, Some(7)), &[]);
-        let at = GuestAddress(TX_BUFS + VNET as u64);
+        let at = TX_BUFS + VNET as u64;
         let mut f = vec![0; ETH + IP4 + TCP + 8];
-        g.mem.memory().read_slice(&mut f, at).unwrap();
+        g.mem.read_slice(&mut f, at);
         f
     };
     g.run();

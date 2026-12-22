@@ -9,6 +9,12 @@ pub const VMADDR_CID_HOST: u32 = 2;
 const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
 const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
 
+#[cfg(target_os = "linux")]
+const CLOEXEC: libc::c_int = libc::SOCK_CLOEXEC;
+/// netd starts no programs that could inherit a socket.
+#[cfg(not(target_os = "linux"))]
+const CLOEXEC: libc::c_int = 0;
+
 fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
 }
@@ -22,7 +28,7 @@ fn vsock_addr(cid: u32, port: u32) -> libc::sockaddr_vm {
 }
 
 fn vsock_socket() -> io::Result<OwnedFd> {
-    let fd = cvt(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) })?;
+    let fd = cvt(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | CLOEXEC, 0) })?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -61,7 +67,10 @@ pub fn set_vsock_buffer(fd: RawFd, size: u64) -> io::Result<()> {
 
 pub fn accept(listener: RawFd) -> io::Result<OwnedFd> {
     loop {
-        let fd = unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
+        #[cfg(target_os = "linux")]
+        let fd = unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), CLOEXEC) };
+        #[cfg(not(target_os = "linux"))]
+        let fd = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
         if fd >= 0 {
             return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
         }

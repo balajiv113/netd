@@ -1,0 +1,374 @@
+//! What netd needs from the operating system beyond `std`: waiting for many
+//! sockets, waking a thread that does, and a few socket calls.
+
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::Duration;
+
+pub(crate) fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+}
+
+fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
+}
+
+/// Takes ownership of a descriptor just returned by the system.
+fn owned(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: a freshly created descriptor nobody else owns.
+    cvt(fd).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// What a file descriptor is watched for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Watch {
+    /// Readable, reported as long as it is.
+    Read,
+    /// Became readable or writable.
+    BothEdge,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Event {
+    pub tok: u64,
+    pub readable: bool,
+    /// Can take data, or has failed.
+    pub writable: bool,
+    /// The peer has shut down, or the socket has failed.
+    pub hup: bool,
+}
+
+pub(crate) const MAX_EVENTS: usize = 64;
+
+/// Waits for events on many file descriptors. Closed ones drop out.
+pub(crate) struct Poller(OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Poller {
+    pub fn new() -> io::Result<Self> {
+        owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }).map(Poller)
+    }
+
+    pub fn add(&self, fd: RawFd, watch: Watch, tok: u64) -> io::Result<()> {
+        let events = match watch {
+            Watch::Read => libc::EPOLLIN,
+            Watch::BothEdge => libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET,
+        };
+        let mut ev = libc::epoll_event { events: events as u32, u64: tok };
+        cvt(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) }).map(drop)
+    }
+
+    pub fn remove(&self, fd: RawFd) {
+        unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+    }
+
+    /// Fills `out`; waits for up to `timeout`, or for ever.
+    pub fn wait(&self, out: &mut Vec<Event>, timeout: Option<Duration>) {
+        out.clear();
+        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; MAX_EVENTS];
+        // Rounded up: waking early would only mean waiting again.
+        let ms = timeout.map_or(-1, |t| t.as_micros().div_ceil(1000).min(1 << 30) as i32);
+        let n = unsafe { libc::epoll_wait(self.0.as_raw_fd(), evs.as_mut_ptr(), MAX_EVENTS as i32, ms) };
+        out.extend(evs[..n.max(0) as usize].iter().map(|e| {
+            let has = |f: i32| e.events & f as u32 != 0;
+            let err = has(libc::EPOLLERR | libc::EPOLLHUP);
+            let hup = err || has(libc::EPOLLRDHUP);
+            Event { tok: e.u64, readable: hup || has(libc::EPOLLIN), writable: err || has(libc::EPOLLOUT), hup }
+        }));
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Poller {
+    pub fn new() -> io::Result<Self> {
+        let fd = owned(unsafe { libc::kqueue() })?;
+        cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        Ok(Poller(fd))
+    }
+
+    fn change(&self, changes: &[libc::kevent]) -> io::Result<()> {
+        cvt(unsafe {
+            libc::kevent(self.0.as_raw_fd(), changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null())
+        })
+        .map(drop)
+    }
+
+    pub fn add(&self, fd: RawFd, watch: Watch, tok: u64) -> io::Result<()> {
+        let edge = if watch == Watch::Read { 0 } else { libc::EV_CLEAR };
+        let ev = |filter| libc::kevent { ident: fd as usize, filter, flags: libc::EV_ADD | edge, fflags: 0, data: 0, udata: tok as *mut _ };
+        if watch == Watch::BothEdge {
+            self.change(&[ev(libc::EVFILT_READ), ev(libc::EVFILT_WRITE)])
+        } else {
+            self.change(&[ev(libc::EVFILT_READ)])
+        }
+    }
+
+    pub fn remove(&self, fd: RawFd) {
+        for filter in [libc::EVFILT_READ, libc::EVFILT_WRITE] {
+            let ev = libc::kevent { ident: fd as usize, filter, flags: libc::EV_DELETE, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+            let _ = self.change(&[ev]); // fails if it was not watched for that
+        }
+    }
+
+    /// Fills `out`; waits for up to `timeout`, or for ever.
+    pub fn wait(&self, out: &mut Vec<Event>, timeout: Option<Duration>) {
+        out.clear();
+        let mut evs: [libc::kevent; MAX_EVENTS] = unsafe { std::mem::zeroed() };
+        let ts = timeout.map(|t| libc::timespec { tv_sec: t.as_secs() as _, tv_nsec: t.subsec_nanos() as _ });
+        let ts = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+        let n = unsafe { libc::kevent(self.0.as_raw_fd(), std::ptr::null(), 0, evs.as_mut_ptr(), MAX_EVENTS as i32, ts) };
+        out.extend(evs[..n.max(0) as usize].iter().map(|e| {
+            let eof = e.flags & libc::EV_EOF != 0;
+            let writable = e.filter == libc::EVFILT_WRITE;
+            // On the write side EOF means that nothing can be sent any more.
+            let err = e.flags & libc::EV_ERROR != 0 || eof && (writable || e.fflags != 0);
+            Event { tok: e.udata as u64, readable: !writable || err, writable: writable || err, hup: eof || err }
+        }));
+    }
+}
+
+/// Wakes a thread that waits in a `Poller`.
+pub(crate) struct Waker {
+    rx: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    tx: OwnedFd,
+}
+
+impl Waker {
+    /// Watched by `poller`; its events carry `tok`.
+    #[cfg(target_os = "linux")]
+    pub fn new(poller: &Poller, tok: u64) -> io::Result<Self> {
+        let rx = owned(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+        poller.add(rx.as_raw_fd(), Watch::Read, tok)?;
+        Ok(Waker { rx })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn new(poller: &Poller, tok: u64) -> io::Result<Self> {
+        let mut p = [0; 2];
+        cvt(unsafe { libc::pipe(p.as_mut_ptr()) })?;
+        let (rx, tx) = (owned(p[0])?, owned(p[1])?);
+        for fd in [&rx, &tx] {
+            set_nonblocking(fd.as_raw_fd())?;
+            cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        }
+        poller.add(rx.as_raw_fd(), Watch::Read, tok)?;
+        Ok(Waker { rx, tx })
+    }
+
+    pub fn wake(&self) {
+        #[cfg(target_os = "linux")]
+        notify(self.rx.as_raw_fd());
+        #[cfg(not(target_os = "linux"))]
+        notify(self.tx.as_raw_fd());
+    }
+
+    pub fn clear(&self) {
+        drain(self.rx.as_raw_fd());
+    }
+}
+
+/// Signals an eventfd, or the pipe that stands in for one.
+pub(crate) fn notify(fd: RawFd) {
+    // Fails if it is full, and then it is signalled already.
+    unsafe { libc::write(fd, (&1u64 as *const u64).cast(), 8) };
+}
+
+/// Resets an eventfd or pipe, which must not block.
+pub(crate) fn drain(fd: RawFd) {
+    let mut b = [0u8; 512];
+    while unsafe { libc::read(fd, b.as_mut_ptr().cast(), b.len()) } == b.len() as isize {}
+}
+
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let f = cvt(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK) }).map(drop)
+}
+
+pub(crate) fn set_nodelay(fd: RawFd) {
+    let one: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&one as *const libc::c_int).cast(), 4);
+    }
+}
+
+/// Makes closing the socket reset the connection.
+pub(crate) fn linger_reset(fd: RawFd) {
+    let l = libc::linger { l_onoff: 1, l_linger: 0 };
+    unsafe {
+        let p = (&l as *const libc::linger).cast();
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, p, size_of::<libc::linger>() as u32);
+    }
+}
+
+pub(crate) fn so_error(fd: RawFd) -> i32 {
+    let mut e: libc::c_int = 0;
+    let mut l = size_of::<libc::c_int>() as libc::socklen_t;
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut libc::c_int).cast(), &mut l) } < 0 {
+        return errno();
+    }
+    e
+}
+
+/// Starts a non-blocking TCP connect. Returns the socket and whether the
+/// connect is still in progress.
+pub(crate) fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
+    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let (dom, len) = match dst {
+        SocketAddr::V4(a) => {
+            let sin = (&mut ss as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+            unsafe {
+                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+                (*sin).sin_port = a.port().to_be();
+                (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+            }
+            (libc::AF_INET, size_of::<libc::sockaddr_in>())
+        }
+        SocketAddr::V6(a) => {
+            let sin6 = (&mut ss as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>();
+            unsafe {
+                (*sin6).sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                (*sin6).sin6_port = a.port().to_be();
+                (*sin6).sin6_addr.s6_addr = a.ip().octets();
+                (*sin6).sin6_scope_id = a.scope_id();
+            }
+            (libc::AF_INET6, size_of::<libc::sockaddr_in6>())
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let fd = owned(unsafe { libc::socket(dom, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) })?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = {
+        let fd = owned(unsafe { libc::socket(dom, libc::SOCK_STREAM, 0) })?;
+        cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        set_nonblocking(fd.as_raw_fd())?;
+        fd
+    };
+    set_nodelay(fd.as_raw_fd());
+    let r = unsafe { libc::connect(fd.as_raw_fd(), (&ss as *const libc::sockaddr_storage).cast(), len as u32) };
+    if r == 0 {
+        return Ok((fd, false));
+    }
+    match errno() {
+        libc::EINPROGRESS => Ok((fd, true)),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
+}
+
+/// Sets where MSG_PEEK reads from (TCP: Linux 6.9). Unsupported elsewhere.
+pub(crate) fn set_peek_off(fd: RawFd, off: i32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return cvt(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_PEEK_OFF, (&off as *const i32).cast(), 4) }).map(drop);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, off);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+pub(crate) fn probe_peek_off() -> bool {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| std::net::TcpStream::connect(l.local_addr()?))
+        .is_ok_and(|s| set_peek_off(s.as_raw_fd(), 0).is_ok())
+}
+
+/// Takes up to `len` received bytes off the socket without looking at them.
+pub(crate) fn discard(fd: RawFd, len: usize, junk: &mut Vec<u8>) -> isize {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = junk;
+        unsafe { libc::recv(fd, std::ptr::null_mut(), len, libc::MSG_TRUNC | libc::MSG_DONTWAIT) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        junk.resize(junk.len().max(256 << 10), 0);
+        unsafe { libc::recv(fd, junk.as_mut_ptr().cast(), len.min(junk.len()), libc::MSG_DONTWAIT) }
+    }
+}
+
+pub(crate) fn random() -> u32 {
+    let mut b = [0u8; 4];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut b));
+    u32::from_ne_bytes(b)
+}
+
+/// Allows as many open files as the system lets this user have.
+pub(crate) fn raise_file_limit() {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            l.rlim_cur = l.rlim_max;
+            // macOS does not take "unlimited" here.
+            #[cfg(target_os = "macos")]
+            {
+                l.rlim_cur = l.rlim_cur.min(10240);
+            }
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    fn wait(p: &Poller) -> Vec<Event> {
+        let mut v = Vec::new();
+        p.wait(&mut v, Some(Duration::from_secs(2)));
+        v
+    }
+
+    #[test]
+    fn reports_edges_and_hangups() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut b = l.accept().unwrap().0;
+        let p = Poller::new().unwrap();
+        p.add(b.as_raw_fd(), Watch::BothEdge, 7).unwrap();
+        assert!(wait(&p).iter().any(|e| e.tok == 7 && e.writable && !e.hup));
+        a.write_all(b"x").unwrap();
+        assert!(wait(&p).iter().any(|e| e.readable && !e.hup));
+        let mut v = Vec::new();
+        p.wait(&mut v, Some(Duration::ZERO));
+        assert!(v.is_empty(), "nothing new");
+        a.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(wait(&p).iter().any(|e| e.readable && e.hup));
+        b.read_exact(&mut [0]).unwrap();
+        p.remove(b.as_raw_fd());
+        drop(a);
+        p.wait(&mut v, Some(Duration::from_millis(20)));
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn wakes_and_times_out() {
+        let p = Poller::new().unwrap();
+        let w = Waker::new(&p, 9).unwrap();
+        let t = Instant::now();
+        let mut v = Vec::new();
+        p.wait(&mut v, Some(Duration::from_millis(30)));
+        assert!(v.is_empty() && t.elapsed() >= Duration::from_millis(29));
+        w.wake();
+        w.wake();
+        assert_eq!(wait(&p)[0].tok, 9);
+        w.clear();
+        p.wait(&mut v, Some(Duration::ZERO));
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn failed_connects_are_errors() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let Ok((fd, true)) = connect_nb(addr) else { return };
+        let p = Poller::new().unwrap();
+        p.add(fd.as_raw_fd(), Watch::BothEdge, 1).unwrap();
+        assert!(wait(&p).iter().any(|e| e.writable && e.hup));
+        assert_eq!(so_error(fd.as_raw_fd()), libc::ECONNREFUSED);
+    }
+}

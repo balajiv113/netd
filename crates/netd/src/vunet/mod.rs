@@ -32,49 +32,37 @@
 //! Everything in guest memory is untrusted: descriptors are bounds-checked by
 //! `ring`, and headers are copied out before they are looked at.
 
-mod filter;
+mod mem;
 mod net;
 mod ring;
+mod vhost;
+mod virtio;
 mod wire;
 mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{Ordering, fence};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
-use vhost::vhost_user::Error as VhostUserError;
-use vhost_user_backend::{Error as DaemonError, VhostUserBackend, VhostUserDaemon, VringRwLock, VringT};
-use virtio_bindings::bindings::virtio_config::VIRTIO_F_VERSION_1;
-use virtio_bindings::bindings::virtio_net as vn;
-use virtio_bindings::bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
-use virtio_queue::QueueT;
-use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryAtomic, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_sys_util::epoll::EventSet;
-use vmm_sys_util::event::{EventConsumer, EventFlag, EventNotifier, new_event_consumer_and_notifier};
-
-use crate::vu::{
-    MAX_POLL, Mem, SOCK_EVENTS, Seg, VState, connect_nb, epoll_add, errno, segs_iov, segs_len, segs_range, segs_read,
-    segs_write, set_nodelay, so_error,
-};
+use crate::os::{self, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
+use crate::seg::{Seg, segs_iov, segs_len, segs_range, segs_read, segs_write};
+use mem::Mem;
 use net::{Msg, Net, Pair, Port};
-use ring::{Map, Popped, Ring};
+use ring::{Popped, Ring, Vring};
+use virtio as vn;
 use wire::{ACK, ETH, FIN, IP4, Lease, Mac, PSH, RST, SYN, TCP, UDP};
 use writer::Writer;
 
 /// Queue pairs offered per guest; QEMU's `queues=` picks how many are used.
 const MAX_PAIRS: usize = 8;
-const NUM_QUEUES: usize = 2 * MAX_PAIRS;
 /// Queues of a worker.
 const RXQ: usize = 0;
 const TXQ: usize = 1;
-/// Listener id for netd's own epoll fd (0..=NUM_QUEUES are reserved).
-const EPOLL_EVENT: u16 = NUM_QUEUES as u16 + 1;
 
 const VNET: usize = 12;
 /// virtio-net, Ethernet, IPv4 and TCP headers in front of the payload.
@@ -138,9 +126,10 @@ const SETTLE: Duration = Duration::from_millis(200);
 const YIELD_TOK: u64 = 0;
 const LISTENER_BIT: u64 = 1 << 63;
 const UDP_BIT: u64 = 1 << 62;
-const TIMER_TOK: u64 = 1 << 61;
-
-const SO_PEEK_OFF: libc::c_int = 42;
+/// The guest has kicked the queue in the low bits.
+const KICK_BIT: u64 = 1 << 61;
+/// Longest stretch of work before others get a chance at the locks.
+const MAX_POLL: Duration = Duration::from_millis(1);
 
 pub struct Config {
     pub gateway: Ipv4Addr,
@@ -190,9 +179,8 @@ fn mark(work: &mut Vec<u64>, tok: u64, c: &mut Tcp) {
 /// index update: the guest must never see part of a packet that spans
 /// several RX buffers.
 struct Queue<'a> {
-    st: VState<'a>,
+    st: MutexGuard<'a, Vring>,
     mem: &'a Mem,
-    map: &'a Map,
     /// Set when first needed.
     ring: Option<Ring>,
     /// Used index when the guest was last considered for an interrupt.
@@ -201,15 +189,18 @@ struct Queue<'a> {
     dry: Option<u16>,
 }
 
-impl Queue<'_> {
+impl<'a> Queue<'a> {
+    fn new(vring: &'a Mutex<Vring>, mem: &'a Mem, signalled: &'a mut Option<u16>) -> Self {
+        Queue { st: vring.lock().unwrap(), mem, ring: None, signalled, dry: None }
+    }
+
     fn ready(&self) -> bool {
-        self.st.get_queue().ready()
+        self.st.ready
     }
 
     fn ring(&mut self) -> Option<Ring> {
         if self.ring.is_none() {
-            let q = self.st.get_queue();
-            self.ring = Ring::new(self.map, q.size(), q.desc_table(), q.avail_ring(), q.used_ring());
+            self.ring = self.st.ring(self.mem);
             if self.ring.is_none() {
                 eprintln!("netd: vhost-user-net: queue is not in guest memory");
             }
@@ -221,21 +212,19 @@ impl Queue<'_> {
     fn pop(&mut self, writable: bool, segs: &mut Vec<Seg>) -> Option<u16> {
         self.ring()?;
         let ring = self.ring.as_mut()?;
-        let q = self.st.get_queue_mut();
+        let q = &mut *self.st;
         loop {
-            let next = q.next_avail();
-            let popped = ring.pop(self.map, next, writable, segs);
+            let popped = ring.pop(self.mem, q.next_avail, writable, segs);
             if let Popped::Empty = popped {
                 return None;
             }
-            q.set_next_avail(next.wrapping_add(1));
+            q.next_avail = q.next_avail.wrapping_add(1);
             match popped {
                 Popped::Chain(head) => return Some(head),
                 Popped::Malformed(head) => {
                     eprintln!("netd: vhost-user-net: dropping malformed descriptor chain");
                     if let Some(head) = head {
-                        let idx = ring.publish(q.next_used(), &[(head, 0)]);
-                        q.set_next_used(idx);
+                        q.next_used = ring.publish(q.next_used, &[(head, 0)]);
                     }
                 }
                 Popped::Empty => unreachable!(),
@@ -248,55 +237,42 @@ impl Queue<'_> {
             return;
         }
         let Some(ring) = self.ring() else { return };
-        let q = self.st.get_queue_mut();
-        let idx = ring.publish(q.next_used(), used);
-        q.set_next_used(idx);
+        self.st.next_used = ring.publish(self.st.next_used, used);
     }
 
     /// Interrupts the guest if it asked to hear about what was published.
     fn signal(&mut self) -> bool {
-        let q = self.st.get_queue();
-        let new = q.next_used();
+        let new = self.st.next_used;
         if *self.signalled == Some(new) {
             return false;
         }
         let old = self.signalled.replace(new);
-        if q.event_idx_enabled() && let Some(old) = old {
-            fence(Ordering::SeqCst);
-            let at = GuestAddress(q.avail_ring() + 4 + 2 * u64::from(q.size()));
-            let ev = self.mem.load::<u16>(at, Ordering::Relaxed).map_or(new.wrapping_sub(1), u16::from_le);
-            if new.wrapping_sub(ev).wrapping_sub(1) >= new.wrapping_sub(old) {
-                return false;
-            }
+        if self.ring().is_some_and(|r| !r.wants_interrupt(self.st.event_idx, old, new)) {
+            return false;
         }
-        let _ = self.st.signal_used_queue();
+        self.st.interrupt();
         true
     }
 
     /// Completions published since the last call of `signal`.
     fn unsignalled(&self) -> Option<u16> {
-        self.signalled.map(|s| self.st.get_queue().next_used().wrapping_sub(s))
+        self.signalled.map(|s| self.st.next_used.wrapping_sub(s))
     }
 
     /// Asks for kicks; returns true if the guest added buffers meanwhile.
     fn arm(&mut self) -> bool {
-        self.st.enable_notification().unwrap_or(false)
+        self.ask_for_kick(self.st.next_avail)
     }
 
     /// Asks for a kick when more buffers arrive than were there when the last
     /// packet did not fit; returns true if that has happened already. (The
     /// few that are left would make `arm` return true every time.)
     fn arm_dry(&mut self) -> bool {
-        let Some(at) = self.dry else { return self.arm() };
-        let q = self.st.get_queue_mut();
-        if !q.event_idx_enabled() {
-            let _ = q.enable_notification(self.mem);
-        } else {
-            let event = GuestAddress(q.used_ring() + 4 + 8 * u64::from(q.size()));
-            let _ = self.mem.store(at.to_le(), event, Ordering::Relaxed);
-            fence(Ordering::SeqCst);
-        }
-        q.avail_idx(self.mem, Ordering::Relaxed).is_ok_and(|i| i.0 != at)
+        self.ask_for_kick(self.dry.unwrap_or(self.st.next_avail))
+    }
+
+    fn ask_for_kick(&mut self, at: u16) -> bool {
+        self.ring().is_some_and(|r| r.ask_for_kick(self.st.event_idx, at))
     }
 
     /// Takes RX buffers for `need` bytes, appending to `segs` and `chains`.
@@ -306,7 +282,7 @@ impl Queue<'_> {
         while got < need {
             let s0 = segs.len();
             let Some(head) = self.pop(true, segs) else {
-                self.dry = Some(self.st.get_queue().next_avail());
+                self.dry = Some(self.st.next_avail);
                 break;
             };
             let n = segs_len(&segs[s0..]);
@@ -321,12 +297,12 @@ impl Queue<'_> {
 
     /// Sends one complete frame; false if there are not enough buffers.
     fn send_frame(&mut self, frame: &[u8], merge: bool) -> bool {
-        let start = self.st.get_queue().next_avail();
+        let start = self.st.next_avail;
         let (mut segs, mut chains) = (Vec::new(), Vec::new());
         let need = VNET + frame.len();
         if self.take(need, merge, &mut segs, &mut chains) < need {
             if merge || chains.is_empty() {
-                self.st.get_queue_mut().set_next_avail(start);
+                self.st.next_avail = start;
                 return false;
             }
             // Larger than the guest's buffers: hand the buffer back unused.
@@ -726,11 +702,11 @@ impl Tcp {
     }
 
     /// Takes acknowledged data off the socket and repairs its peek offset.
-    fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize) -> io::Result<()> {
+    fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize, junk: &mut Vec<u8>) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
         let due = now || self.peek_fix || self.discard >= batch || (batch == DISCARD_BYTES && self.discard_acks >= DISCARD_ACKS);
         while due && self.discard > 0 {
-            let n = unsafe { libc::recv(fd, std::ptr::null_mut(), self.discard, libc::MSG_TRUNC | libc::MSG_DONTWAIT) };
+            let n = os::discard(fd, self.discard, junk);
             match n {
                 1.. => self.discard -= n as usize,
                 // The data was there when it was peeked.
@@ -760,7 +736,7 @@ impl Tcp {
         }
         let mut data = Vec::with_capacity(self.txq_bytes);
         for p in self.txq.drain(..) {
-            // SAFETY: the memory is still mapped (Dev::held_mem) or owned by p.
+            // SAFETY: the memory is still mapped (Dev::mem) or owned by p.
             data.extend_from_slice(unsafe { std::slice::from_raw_parts(p.ptr, p.len) });
             done.extend(p.head.map(|h| (h, 0)));
         }
@@ -810,23 +786,8 @@ impl Tcp {
 
     /// Resets the host side as well when the socket is closed.
     fn linger_reset(&self) {
-        let l = libc::linger { l_onoff: 1, l_linger: 0 };
-        unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                (&l as *const libc::linger).cast(),
-                size_of::<libc::linger>() as u32,
-            )
-        };
+        linger_reset(self.fd.as_raw_fd());
     }
-}
-
-/// Fails with EOPNOTSUPP on TCP sockets before Linux 6.9.
-fn set_peek_off(fd: RawFd, off: i32) -> io::Result<()> {
-    let r = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, SO_PEEK_OFF, (&off as *const i32).cast(), 4) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// A guest's packet on its way to another port, still in its TX buffers.
@@ -861,7 +822,7 @@ struct Udp {
 struct Stats {
     wakeups: u64,
     passes: u64,
-    epoll_events: u64,
+    events: u64,
     /// Guest packets, those copied because the TX ring was too full to hold
     /// them, and writes to host sockets, incl. how often one was full.
     tx_pkts: u64,
@@ -896,7 +857,7 @@ struct Stats {
 
 impl Stats {
     fn work(&self) -> u64 {
-        self.epoll_events + self.tx_pkts + self.rx_pkts + self.tx_writes + self.moved
+        self.events + self.tx_pkts + self.rx_pkts + self.tx_writes + self.moved
     }
 }
 
@@ -939,14 +900,15 @@ struct Dev {
     /// When a packet was last passed to another guest or worker.
     fwd_at: Option<Instant>,
 
-    mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
-    /// Memory that the backlog's pieces point into.
-    held_mem: Option<Arc<Mem>>,
-    /// Where it is mapped.
-    map: Arc<Map>,
+    /// The backlog's pieces point into this.
+    mem: Option<Arc<Mem>>,
     /// Guest packets held by the backlogs.
     held: usize,
-    vrings: Vec<VringRwLock>,
+    vrings: [Arc<Mutex<Vring>>; 2],
+    /// Signalled when the guest has added buffers to a queue.
+    kicks: [Option<OwnedFd>; 2],
+    /// Watching for forwarded connections.
+    listening: bool,
     tx_signalled: Option<u16>,
     /// The TX queue was stopped after processing some packets.
     stopped: bool,
@@ -954,10 +916,11 @@ struct Dev {
     guest_mac: Mac,
     mac_warned: bool,
 
-    epoll: OwnedFd,
-    yield_fd: Arc<OwnedFd>,
-    timer: OwnedFd,
-    tick: Option<Duration>,
+    poller: Arc<Poller>,
+    waker: Arc<Waker>,
+    events: Vec<Event>,
+    /// The current timer interval and its end.
+    tick: Option<(Duration, Instant)>,
     now: Instant,
     peek_off: bool,
     tx_batch: usize,
@@ -990,40 +953,18 @@ struct Dev {
     junk: Vec<u8>,
 }
 
-// SAFETY: raw pointers refer to guest memory kept mapped by `held_mem`, or to
+// SAFETY: raw pointers refer to guest memory kept mapped by `mem`, or to
 // boxes owned by the same piece; Dev is always used behind a Mutex.
 unsafe impl Send for Dev {}
 
-fn owned(fd: RawFd) -> io::Result<OwnedFd> {
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a freshly created descriptor nobody else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn probe_peek_off() -> bool {
-    owned(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) })
-        .is_ok_and(|s| set_peek_off(s.as_raw_fd(), 0).is_ok())
-}
-
 impl Dev {
     fn new(cfg: &Config, net: Arc<Net>, index: usize, pair: usize, forwards: Arc<Forwards>) -> io::Result<Self> {
-        let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
-        let ep = epoll.as_raw_fd();
-        // The first worker accepts for all.
-        for (i, (l, _)) in forwards.iter().enumerate().take(if pair == 0 { usize::MAX } else { 0 }) {
-            epoll_add(ep, l.as_raw_fd(), libc::EPOLLIN as u32, LISTENER_BIT | i as u64)?;
-        }
-        let yield_fd = owned(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
-        epoll_add(ep, yield_fd.as_raw_fd(), libc::EPOLLIN as u32, YIELD_TOK)?;
-        let timer = owned(unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) })?;
-        epoll_add(ep, timer.as_raw_fd(), libc::EPOLLIN as u32, TIMER_TOK)?;
-        let mut isn = [0u8; 4];
-        unsafe { libc::getrandom(isn.as_mut_ptr().cast(), 4, 0) };
+        let poller = Arc::new(Poller::new()?);
+        let waker = Arc::new(Waker::new(&poller, YIELD_TOK)?);
         let port = net.ports[index].clone();
-        let yield_fd = Arc::new(yield_fd);
-        port.pairs[pair].inbox.reset(Some(yield_fd.clone()));
+        let vrings = [(); 2].map(|()| Arc::new(Mutex::new(Vring::default())));
+        port.pairs[pair].inbox.reset(Some(waker.clone()));
+        port.pairs[pair].rx.lock().unwrap().vring = Some(vrings[RXQ].clone());
         Ok(Dev {
             stats: Stats::default(),
             stats_at: std::env::var_os("NETD_STATS").map(|_| Instant::now()),
@@ -1041,21 +982,21 @@ impl Dev {
             fwd: VecDeque::new(),
             fwd_at: None,
             mem: None,
-            held_mem: None,
-            map: Arc::new(Map::new(&Mem::new())),
             held: 0,
-            vrings: Vec::new(),
+            vrings,
+            kicks: [None, None],
+            listening: false,
             tx_signalled: None,
             stopped: false,
             features: 0,
             guest_mac: [0xff; 6],
             mac_warned: false,
-            epoll,
-            yield_fd,
-            timer,
+            poller,
+            waker,
+            events: Vec::with_capacity(os::MAX_EVENTS),
             tick: None,
             now: Instant::now(),
-            peek_off: probe_peek_off(),
+            peek_off: os::probe_peek_off(),
             writers: Vec::new(),
             max_writers: knob("NETD_WRITERS", WRITERS),
             offload: OFFLOAD,
@@ -1071,7 +1012,7 @@ impl Dev {
             next_tok: 1,
             next_port: 0,
             last_pair: MAX_PAIRS - 1,
-            isn: u32::from_ne_bytes(isn),
+            isn: os::random(),
             tcp: HashMap::new(),
             keys: HashMap::new(),
             udp: HashMap::new(),
@@ -1095,37 +1036,91 @@ impl Dev {
         self.features & (1 << feature) != 0
     }
 
-    fn run(&mut self, vrings: &[VringRwLock]) {
-        let Some(atomic) = self.mem.clone() else { return };
-        if self.vrings.is_empty() {
-            self.vrings = vrings.to_vec();
-            let mut side = self.me().rx.lock().unwrap();
-            side.vring = Some(vrings[RXQ].clone());
-            side.mem = self.mem.clone();
-            side.features = self.features;
-        }
-        let mem = atomic.memory().into_inner();
-        if self.held_mem.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &mem)) {
-            self.release_held();
-            self.held_mem = Some(mem.clone());
-            self.map = Arc::new(Map::new(&mem));
-        }
-        let map = self.map.clone();
-        let mut sig = self.tx_signalled;
-        {
-            let mut txq = Queue { st: vrings[TXQ].get_mut(), mem: &mem, map: &map, ring: None, signalled: &mut sig, dry: None };
-            // The driver only starts over at zero after a guest reset, which
-            // ended all of its connections.
-            if std::mem::take(&mut self.stopped) && txq.st.get_queue().next_avail() == 0 {
-                self.guest_restarted();
-            }
-            self.run_queues(&vrings[RXQ], &mut txq);
-        }
-        self.tx_signalled = sig;
-        self.print_stats();
+    // ---- set up by the hypervisor ----
+
+    fn vring(&self, queue: usize) -> MutexGuard<'_, Vring> {
+        self.vrings[queue].lock().unwrap()
     }
 
-    fn run_queues(&mut self, rx: &VringRwLock, txq: &mut Queue) {
+    fn set_features(&mut self, features: u64) {
+        self.features = features;
+        self.me().rx.lock().unwrap().features = features;
+        for q in [RXQ, TXQ] {
+            self.vring(q).event_idx = features & 1 << vn::F_EVENT_IDX != 0;
+        }
+    }
+
+    fn set_memory(&mut self, mem: Arc<Mem>) {
+        self.release_held();
+        self.me().rx.lock().unwrap().mem = Some(mem.clone());
+        self.mem = Some(mem);
+    }
+
+    fn start_queue(&mut self, queue: usize, kick: Option<OwnedFd>) -> io::Result<()> {
+        if let Some(fd) = &kick {
+            self.poller.add(fd.as_raw_fd(), Watch::Read, KICK_BIT | queue as u64)?;
+        }
+        if let Some(old) = std::mem::replace(&mut self.kicks[queue], kick) {
+            self.poller.remove(old.as_raw_fd());
+        }
+        let mem = self.mem.clone().unwrap_or_default();
+        let mut v = self.vring(queue);
+        let ring = v.ring(&mem).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "vhost-user: queue is not in guest memory"))?;
+        v.next_used = ring.used_idx();
+        v.ready = true;
+        Ok(())
+    }
+
+    /// Returns where the queue is to continue.
+    fn stop_queue(&mut self, queue: usize) -> u16 {
+        self.stop_vring(queue);
+        if let Some(old) = self.kicks[queue].take() {
+            self.poller.remove(old.as_raw_fd());
+        }
+        let mut v = self.vring(queue);
+        v.ready = false;
+        v.call = None;
+        v.next_avail
+    }
+
+    // ---- main loop ----
+
+    /// Works until there is nothing to do, or for long enough; then returns
+    /// true to be called again soon. Takes the events that ended the wait.
+    fn run(&mut self, events: &[Event]) -> bool {
+        self.now = Instant::now();
+        self.handle_events(events);
+        let Some(mem) = self.mem.clone() else { return false };
+        // The first worker accepts for all.
+        if self.pair == 0 && !std::mem::replace(&mut self.listening, true) {
+            for (i, (l, _)) in self.forwards.clone().iter().enumerate() {
+                if let Err(e) = self.poller.add(l.as_raw_fd(), Watch::Read, LISTENER_BIT | i as u64) {
+                    eprintln!("netd: forward: {e}");
+                }
+            }
+        }
+        let mut sig = self.tx_signalled;
+        let vrings = self.vrings.clone();
+        let again = {
+            let mut txq = Queue::new(&vrings[TXQ], &mem, &mut sig);
+            // The driver only starts over at zero after a guest reset, which
+            // ended all of its connections.
+            if std::mem::take(&mut self.stopped) && txq.st.next_avail == 0 {
+                self.guest_restarted();
+            }
+            self.run_queues(&vrings[RXQ], &mut txq)
+        };
+        self.tx_signalled = sig;
+        self.print_stats();
+        again
+    }
+
+    /// When to run at the latest.
+    fn deadline(&self) -> Option<Instant> {
+        self.tick.map(|t| t.1)
+    }
+
+    fn run_queues(&mut self, rx: &Mutex<Vring>, txq: &mut Queue) -> bool {
         self.stats.wakeups += 1;
         self.me().inbox.awake();
         let start = Instant::now();
@@ -1134,7 +1129,10 @@ impl Dev {
             self.now = Instant::now();
             self.stats.passes += 1;
             let before = self.stats.work();
-            self.poll_epoll();
+            self.poll_sockets();
+            if self.tick.is_some_and(|t| t.1 <= self.now) {
+                self.on_tick();
+            }
             self.receive();
             let writing = self.reap(false);
             if txq.ready() {
@@ -1147,9 +1145,8 @@ impl Dev {
                 last_work = self.now;
             }
             if self.now - start >= MAX_POLL && (worked || !self.work.is_empty()) {
-                // Let others have the locks and come back through the event loop.
-                unsafe { libc::eventfd_write(self.yield_fd.as_raw_fd(), 1) };
-                break;
+                self.arm_timer();
+                return true;
             }
             // While polling, the guest has no reason to kick.
             let active = !self.tcp.is_empty() || self.fwd_at.is_some_and(|t| self.now - t < self.busy_poll);
@@ -1173,6 +1170,7 @@ impl Dev {
             }
         }
         self.arm_timer();
+        false
     }
 
     fn print_stats(&mut self) {
@@ -1212,8 +1210,8 @@ impl Dev {
         // Lost, as on a real network; the sender's TCP repeats them.
         done.extend(self.fwd.drain(..).map(|f| (f.head, 0)));
         self.held = 0;
-        if let (false, Some(v), Some(mem)) = (done.is_empty(), self.vrings.get(TXQ), &self.held_mem) {
-            let mut q = Queue { st: v.get_mut(), mem, map: &self.map, ring: None, signalled: &mut self.tx_signalled, dry: None };
+        if let (false, Some(mem)) = (done.is_empty(), &self.mem) {
+            let mut q = Queue::new(&self.vrings[TXQ], mem, &mut self.tx_signalled);
             q.publish(&done);
             q.signal();
         }
@@ -1250,10 +1248,10 @@ impl Dev {
     // ---- timers ----
 
     fn arm_timer(&mut self) {
-        if self.tick == Some(FAST_TICK) {
+        if self.tick.is_some_and(|t| t.0 == FAST_TICK) {
             return;
         }
-        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && c.readable);
+        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.readable && (c.snd_wnd == 0 || c.reserve > 0));
         let want = if !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
             Some(FAST_TICK)
         } else if !self.udp.is_empty() {
@@ -1266,15 +1264,10 @@ impl Dev {
             self.me().load.store(0, Ordering::Relaxed);
         }
         // A running faster timer is left alone; its tick settles the matter.
-        if want.is_none() || self.tick.is_some_and(|t| t <= want.unwrap()) {
-            return;
+        let Some(d) = want else { return };
+        if self.tick.is_none_or(|t| t.0 > d) {
+            self.tick = Some((d, Instant::now() + d));
         }
-        self.tick = want;
-        let d = want.unwrap();
-        let mut t: libc::itimerspec = unsafe { std::mem::zeroed() };
-        t.it_value.tv_sec = d.as_secs() as _;
-        t.it_value.tv_nsec = d.subsec_nanos() as _;
-        unsafe { libc::timerfd_settime(self.timer.as_raw_fd(), 0, &t, std::ptr::null_mut()) };
     }
 
     /// Moves a busy connection to a worker that has at least two fewer of
@@ -1311,8 +1304,6 @@ impl Dev {
     }
 
     fn on_tick(&mut self) {
-        let mut v = 0u64;
-        unsafe { libc::read(self.timer.as_raw_fd(), (&mut v as *mut u64).cast(), 8) };
         self.tick = None;
         let now = self.now;
         let mut dead = Vec::new();
@@ -1333,6 +1324,11 @@ impl Dev {
                 c.rewind();
             } else if c.snd_wnd == 0 && c.readable {
                 c.need |= NEED_PROBE;
+            } else if c.reserve > 0 && c.readable {
+                c.reserve /= 2;
+                c.sent_at = now;
+                mark(&mut self.work, tok, c);
+                continue;
             } else {
                 continue;
             }
@@ -1352,28 +1348,34 @@ impl Dev {
 
     // ---- host sockets ----
 
-    fn poll_epoll(&mut self) {
-        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
-        let n = unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), evs.as_mut_ptr(), evs.len() as i32, 0) };
-        if n <= 0 {
-            return;
-        }
-        self.stats.epoll_events += n as u64;
-        for e in &evs[..n as usize] {
-            let (ev, tok) = (e.events, e.u64);
+    fn poll_sockets(&mut self) {
+        let mut events = std::mem::take(&mut self.events);
+        self.poller.wait(&mut events, Some(Duration::ZERO));
+        self.handle_events(&events);
+        self.events = events;
+    }
+
+    fn handle_events(&mut self, events: &[Event]) {
+        self.stats.events += events.len() as u64;
+        for ev in events {
+            let tok = ev.tok;
             if tok == YIELD_TOK {
-                let mut v = 0;
-                unsafe { libc::eventfd_read(self.yield_fd.as_raw_fd(), &mut v) };
+                self.waker.clear();
             } else if tok & LISTENER_BIT != 0 {
                 self.accept_forward((tok & !LISTENER_BIT) as usize);
             } else if tok & UDP_BIT != 0 {
                 self.udp_readable(tok);
-            } else if tok == TIMER_TOK {
-                self.on_tick();
+            } else if tok & KICK_BIT != 0 {
+                let queue = (tok & !KICK_BIT) as usize;
+                if let Some(fd) = &self.kicks[queue] {
+                    os::drain(fd.as_raw_fd());
+                }
+                if queue == RXQ {
+                    self.me().wake_waiters();
+                }
             } else if let Some(c) = self.tcp.get_mut(&tok) {
-                let err = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
                 if c.state == State::Connecting {
-                    if ev & (libc::EPOLLOUT as u32 | err) != 0 {
+                    if ev.writable {
                         match so_error(c.fd.as_raw_fd()) {
                             0 => self.connected(tok),
                             _ => self.abort(tok, true),
@@ -1381,9 +1383,9 @@ impl Dev {
                     }
                     continue;
                 }
-                c.hup |= ev & (libc::EPOLLRDHUP as u32 | err) != 0;
-                c.readable |= ev & (libc::EPOLLIN as u32 | libc::EPOLLRDHUP as u32 | err) != 0;
-                c.writable |= ev & (libc::EPOLLOUT as u32 | err) != 0;
+                c.hup |= ev.hup;
+                c.readable |= ev.readable;
+                c.writable |= ev.writable;
                 mark(&mut self.work, tok, c);
             }
         }
@@ -1397,7 +1399,7 @@ impl Dev {
     fn add_tcp(&mut self, c: Tcp) -> io::Result<u64> {
         let tok = self.next_tok;
         self.next_tok += 1;
-        if let Err(e) = epoll_add(self.epoll.as_raw_fd(), c.fd.as_raw_fd(), SOCK_EVENTS, tok) {
+        if let Err(e) = self.poller.add(c.fd.as_raw_fd(), Watch::BothEdge, tok) {
             self.port.release(&(false, c.key), self.pair);
             return Err(e);
         }
@@ -1444,7 +1446,7 @@ impl Dev {
             }
             match self.add_tcp(c) {
                 Ok(tok) => self.mark(tok),
-                Err(e) => eprintln!("netd: epoll: {e}"),
+                Err(e) => eprintln!("netd: watching a socket: {e}"),
             }
         }
     }
@@ -1546,7 +1548,7 @@ impl Dev {
     // ---- guest -> host ----
 
     fn process_tx(&mut self, txq: &mut Queue) {
-        let hold = usize::from(txq.st.get_queue().size()) / 2;
+        let hold = usize::from(txq.st.size) / 2;
         let mut segs = std::mem::take(&mut self.segs);
         let mut done = Vec::new();
         for _ in 0..TX_BUDGET {
@@ -1668,13 +1670,10 @@ impl Dev {
             let pair = &p.pairs[i];
             let side = &mut *pair.rx.lock().unwrap();
             let (Some(mem), Some(vring)) = (&side.mem, &side.vring) else { continue };
-            let mem = mem.memory();
-            let st = vring.get_mut();
-            if i > 0 && !(st.is_enabled() && net::in_use(st.get_queue(), &mem)) {
+            if i > 0 && !vring.lock().unwrap().in_use(mem) {
                 continue;
             }
-            let map = Map::new(&mem);
-            let mut q = Queue { st, mem: &mem, map: &map, ring: None, signalled: &mut side.signalled, dry: None };
+            let mut q = Queue::new(vring, mem, &mut side.signalled);
             return q.ready().then(|| f(self, &mut q, side.features, pair));
         }
         None
@@ -1684,24 +1683,24 @@ impl Dev {
     /// was delivered, or None if it has to wait for buffers.
     fn deliver(&mut self, q: &mut Queue, features: u64, src: &[Seg]) -> Option<bool> {
         let has = |f: u32| features & (1 << f) != 0;
-        let merge = has(vn::VIRTIO_NET_F_MRG_RXBUF);
+        let merge = has(vn::F_MRG_RXBUF);
         let len = segs_len(src);
         let mut h = [0u8; VNET];
         segs_read(src, 0, &mut h);
-        let start = q.st.get_queue().next_avail();
+        let start = q.st.next_avail;
         let (mut segs, mut chains) = (Vec::with_capacity(24), Vec::with_capacity(24));
         let got = q.take(len, merge, &mut segs, &mut chains);
         let fits = got >= len;
         if !fits && (merge || chains.is_empty()) {
-            q.st.get_queue_mut().set_next_avail(start);
+            q.st.next_avail = start;
             return None;
         }
-        let csum = h[0] & vn::VIRTIO_NET_HDR_F_NEEDS_CSUM as u8 != 0;
+        let csum = h[0] & vn::HDR_F_NEEDS_CSUM != 0;
         // Linux guests take everything the sender may produce; a receiver
         // that does not is only given what it can digest.
-        let digestible = (h[1] == 0 || has(vn::VIRTIO_NET_F_GUEST_TSO4)) && (!csum || has(vn::VIRTIO_NET_F_GUEST_CSUM));
+        let digestible = (h[1] == 0 || has(vn::F_GUEST_TSO4)) && (!csum || has(vn::F_GUEST_CSUM));
         if !fits || !digestible {
-            q.st.get_queue_mut().set_next_avail(start);
+            q.st.next_avail = start;
             self.stats.fwd_dropped += 1;
             return Some(false);
         }
@@ -1734,7 +1733,7 @@ impl Dev {
                     if s.deliver(q, features, &f.segs).is_none() {
                         if idle {
                             s.stats.fwd_waits += 1;
-                            pair.wait(&s.yield_fd);
+                            pair.wait(&s.waker);
                             more |= q.arm_dry();
                         }
                         break;
@@ -1832,7 +1831,7 @@ impl Dev {
         match m {
             Msg::Tcp(c) => match self.add_tcp(*c) {
                 Ok(tok) => self.mark(tok),
-                Err(e) => eprintln!("netd: epoll: {e}"),
+                Err(e) => eprintln!("netd: watching a socket: {e}"),
             },
             Msg::Udp(u) => {
                 self.add_udp(u);
@@ -1844,8 +1843,8 @@ impl Dev {
     /// Hands a flow to another worker.
     fn migrate(&mut self, tok: u64, to: usize) {
         self.settle(tok);
-        let ep = self.epoll.as_raw_fd();
-        let forget = |fd: RawFd| unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+        let poller = self.poller.clone();
+        let forget = |fd: RawFd| poller.remove(fd);
         if let Some(u) = self.udp.remove(&tok) {
             forget(u.sock.as_raw_fd());
             self.udp_keys.remove(&u.key);
@@ -2043,7 +2042,7 @@ impl Dev {
     fn add_udp(&mut self, u: Udp) -> Option<u64> {
         let tok = UDP_BIT | self.next_tok;
         self.next_tok += 1;
-        if epoll_add(self.epoll.as_raw_fd(), u.sock.as_raw_fd(), libc::EPOLLIN as u32, tok).is_err() {
+        if self.poller.add(u.sock.as_raw_fd(), Watch::Read, tok).is_err() {
             self.port.release(&(true, u.key), self.pair);
             return None;
         }
@@ -2094,7 +2093,7 @@ impl Dev {
         }
     }
 
-    fn service_all(&mut self, rx: &VringRwLock, txq: &mut Queue, idle: bool) -> bool {
+    fn service_all(&mut self, rx: &Mutex<Vring>, txq: &mut Queue, idle: bool) -> bool {
         let nothing = self.work.is_empty() && self.starved.is_empty() && self.frames.is_empty() && self.orphans.is_empty();
         if nothing {
             self.signal_tx(txq, idle);
@@ -2102,7 +2101,7 @@ impl Dev {
         }
         let port = self.port.clone();
         let mut side = port.pairs[self.pair].rx.lock().unwrap();
-        let rxq = &mut Queue { st: rx.get_mut(), mem: txq.mem, map: txq.map, ring: None, signalled: &mut side.signalled, dry: None };
+        let rxq = &mut Queue::new(rx, txq.mem, &mut side.signalled);
         if rxq.ready() {
             self.requeue_starved();
         }
@@ -2134,7 +2133,7 @@ impl Dev {
             txq.publish(&done);
         }
         if rxq.ready() {
-            let merge = self.has(vn::VIRTIO_NET_F_MRG_RXBUF);
+            let merge = self.has(vn::F_MRG_RXBUF);
             while let Some(f) = self.frames.front() {
                 if !rxq.send_frame(f, merge) {
                     break;
@@ -2216,7 +2215,7 @@ impl Dev {
             return;
         }
         if c.state != State::SynSent
-            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard)).is_err()
+            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk)).is_err()
         {
             self.abort(tok, true);
             return;
@@ -2233,7 +2232,7 @@ impl Dev {
         let Some(c) = self.tcp.get_mut(&tok) else { return };
         if c.fin_acked && c.wr_shut && c.acked == c.rcv_nxt {
             // Closing a socket with unread data would reset the peer.
-            let _ = c.sync_socket(true, self.peek_off, 0);
+            let _ = c.sync_socket(true, self.peek_off, 0, &mut self.junk);
             self.remove(tok);
         } else if !c.later && (c.acked != c.rcv_nxt || c.discard > 0) {
             c.later = true;
@@ -2305,11 +2304,11 @@ impl Dev {
 
     /// Sends a TCP packet without payload.
     fn send_ctl(&mut self, tok: u64, rxq: &mut Queue, seq: u32, flags: u8, opts: &[u8]) -> bool {
-        let start = rxq.st.get_queue().next_avail();
+        let start = rxq.st.next_avail;
         let (mut segs, mut chains) = (Vec::new(), Vec::new());
         let need = HDRS + opts.len();
-        if rxq.take(need, self.has(vn::VIRTIO_NET_F_MRG_RXBUF), &mut segs, &mut chains) < need {
-            rxq.st.get_queue_mut().set_next_avail(start);
+        if rxq.take(need, self.has(vn::F_MRG_RXBUF), &mut segs, &mut chains) < need {
+            rxq.st.next_avail = start;
             return false;
         }
         self.write_headers(tok, &segs, opts, &Out { seq, flags, payload: 0, gso: 0, bufs: chains.len() });
@@ -2320,19 +2319,19 @@ impl Dev {
 
     /// Fills in all headers of a packet whose payload is already in place.
     fn write_headers(&mut self, tok: u64, segs: &[Seg], opts: &[u8], o: &Out) {
-        let partial = self.has(vn::VIRTIO_NET_F_GUEST_CSUM);
+        let partial = self.has(vn::F_GUEST_CSUM);
         let c = self.tcp.get_mut(&tok).unwrap();
         let (src, dst) = (c.key.2, c.key.0);
         let l4_len = TCP + opts.len() + o.payload;
         let mut b = [0u8; HDRS + 16];
         let hlen = HDRS + opts.len();
         if partial {
-            b[0] = vn::VIRTIO_NET_HDR_F_NEEDS_CSUM as u8;
+            b[0] = vn::HDR_F_NEEDS_CSUM;
             b[6..8].copy_from_slice(&((ETH + IP4) as u16).to_le_bytes());
             b[8..10].copy_from_slice(&16u16.to_le_bytes());
         }
         if o.gso > 0 {
-            b[1] = vn::VIRTIO_NET_HDR_GSO_TCPV4 as u8;
+            b[1] = vn::HDR_GSO_TCPV4;
             b[2..4].copy_from_slice(&((hlen - VNET) as u16).to_le_bytes());
             b[4..6].copy_from_slice(&(o.gso as u16).to_le_bytes());
         }
@@ -2367,8 +2366,8 @@ impl Dev {
     /// Moves one batch of payload from the host socket into the guest's RX
     /// buffers; false when out of buffers.
     fn send_data(&mut self, tok: u64, rxq: &mut Queue) -> io::Result<bool> {
-        let merge = self.has(vn::VIRTIO_NET_F_MRG_RXBUF);
-        let tso = self.has(vn::VIRTIO_NET_F_GUEST_TSO4) && self.has(vn::VIRTIO_NET_F_GUEST_CSUM);
+        let merge = self.has(vn::F_MRG_RXBUF);
+        let tso = self.has(vn::F_GUEST_TSO4) && self.has(vn::F_GUEST_CSUM);
         let c = self.tcp.get_mut(&tok).unwrap();
         if !c.readable || c.eof || c.fin_acked {
             return Ok(true);
@@ -2377,12 +2376,11 @@ impl Dev {
         let mss = c.mss;
         let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
         let wnd = c.snd_wnd as usize;
-        let mut room = wnd.saturating_sub(c.reserve as usize).min(self.max_inflight).saturating_sub(inflight);
-        if inflight == 0 {
-            // Its acknowledgment brings the next look at the window.
-            room = room.max(wnd.min(packet));
-        }
-        if room == 0 || (room < c.mss && inflight > 0) {
+        // The guest tells when the window opens again; if not, the timer
+        // makes the reserve smaller.
+        let room = wnd.saturating_sub(c.reserve as usize).min(self.max_inflight).saturating_sub(inflight);
+        let crumbs = c.reserve > 0 && room < c.mss.min(c.max_wnd as usize / 8);
+        if room == 0 || (room < c.mss && inflight > 0) || crumbs {
             self.stats.window_full += 1;
             return Ok(true); // the next acknowledgment brings it back
         }
@@ -2413,7 +2411,7 @@ impl Dev {
 
         // Lay out packets over the available buffers, then fill them all with
         // one call.
-        let start = rxq.st.get_queue().next_avail();
+        let start = rxq.st.next_avail;
         let mut chains: Vec<(u16, usize)> = Vec::new();
         let mut packets: Vec<(usize, usize, usize, usize)> = Vec::new(); // seg, chain range, payload
         let mut total = 0;
@@ -2497,7 +2495,7 @@ impl Dev {
             }
         }
         // Hand unused buffers back to the queue.
-        rxq.st.get_queue_mut().set_next_avail(start.wrapping_add(used.len() as u16));
+        rxq.st.next_avail = start.wrapping_add(used.len() as u16);
         rxq.publish(&used);
         if dry && res.is_ok() && self.tcp[&tok].readable {
             res = Ok(false);
@@ -2508,93 +2506,57 @@ impl Dev {
     }
 }
 
-struct Backend {
-    /// One per queue pair.
-    devs: Vec<Mutex<Dev>>,
-    exit: (EventConsumer, EventNotifier),
+/// A queue pair's thread and what others need to reach it.
+struct Worker {
+    dev: Mutex<Dev>,
+    poller: Arc<Poller>,
+    waker: Arc<Waker>,
+    /// Others who wait for `dev`; the lock itself would favour the worker.
+    wanted: AtomicUsize,
+    quit: AtomicBool,
 }
 
-impl VhostUserBackend for Backend {
-    type Bitmap = ();
-    type Vring = VringRwLock;
-
-    fn num_queues(&self) -> usize {
-        NUM_QUEUES
+impl Worker {
+    fn new(dev: Dev) -> Self {
+        let (poller, waker) = (dev.poller.clone(), dev.waker.clone());
+        Worker { dev: Mutex::new(dev), poller, waker, wanted: AtomicUsize::new(0), quit: AtomicBool::new(false) }
     }
 
-    fn max_queue_size(&self) -> usize {
-        1024
+    /// Locks the device from outside its thread.
+    fn lock(&self) -> MutexGuard<'_, Dev> {
+        self.wanted.fetch_add(1, Ordering::SeqCst);
+        let dev = self.dev.lock().unwrap();
+        self.wanted.fetch_sub(1, Ordering::SeqCst);
+        dev
     }
 
-    fn features(&self) -> u64 {
-        let net = [
-            vn::VIRTIO_NET_F_CSUM,
-            vn::VIRTIO_NET_F_GUEST_CSUM,
-            vn::VIRTIO_NET_F_GUEST_TSO4,
-            vn::VIRTIO_NET_F_HOST_TSO4,
-            vn::VIRTIO_NET_F_MRG_RXBUF,
-            // QEMU serves the control queue itself.
-            vn::VIRTIO_NET_F_CTRL_VQ,
-            vn::VIRTIO_NET_F_MQ,
-            VIRTIO_RING_F_INDIRECT_DESC,
-            VIRTIO_RING_F_EVENT_IDX,
-            VIRTIO_F_VERSION_1,
-        ];
-        // QEMU cannot enable queues without PROTOCOL_FEATURES.
-        net.iter().fold(VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(), |f, b| f | 1 << b)
+    fn wake(&self) {
+        self.waker.wake();
     }
 
-    fn queues_per_thread(&self) -> Vec<u64> {
-        (0..MAX_PAIRS).map(|p| 0b11 << (2 * p)).collect()
+    fn stop(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.wake();
     }
 
-    fn acked_features(&self, features: u64) {
-        for dev in &self.devs {
-            let mut dev = dev.lock().unwrap();
-            dev.features = features;
-            dev.me().rx.lock().unwrap().features = features;
+    fn run(&self) {
+        let mut events = Vec::with_capacity(os::MAX_EVENTS);
+        let mut timeout = None;
+        loop {
+            self.poller.wait(&mut events, timeout);
+            if self.quit.load(Ordering::SeqCst) {
+                return;
+            }
+            while self.wanted.load(Ordering::SeqCst) > 0 {
+                std::thread::yield_now();
+            }
+            let mut dev = self.dev.lock().unwrap();
+            timeout = if dev.run(&events) {
+                Some(Duration::ZERO)
+            } else {
+                dev.deadline().map(|t| t.saturating_duration_since(Instant::now()))
+            };
         }
-    }
-
-    fn protocol_features(&self) -> VhostUserProtocolFeatures {
-        VhostUserProtocolFeatures::MQ
-    }
-
-    fn set_event_idx(&self, _enabled: bool) {}
-
-    fn update_memory(&self, mem: GuestMemoryAtomic<GuestMemoryMmap>) -> io::Result<()> {
-        for r in mem.memory().iter() {
-            // Only a hint; needs shmem_enabled=advise on the host.
-            unsafe { libc::madvise(r.as_ptr().cast(), r.len() as usize, libc::MADV_HUGEPAGE) };
-        }
-        for dev in &self.devs {
-            let mut dev = dev.lock().unwrap();
-            dev.release_held();
-            dev.held_mem = None;
-            dev.me().rx.lock().unwrap().mem = Some(mem.clone());
-            dev.mem = Some(mem.clone());
-        }
-        Ok(())
-    }
-
-    fn stop_vring(&self, index: u32) -> io::Result<()> {
-        let index = index as usize;
-        self.devs[index / 2].lock().unwrap().stop_vring(index % 2);
-        Ok(())
-    }
-
-    fn exit_event(&self, _thread_index: usize) -> Option<(EventConsumer, EventNotifier)> {
-        Some((self.exit.0.try_clone().ok()?, self.exit.1.try_clone().ok()?))
-    }
-
-    fn handle_event(&self, event: u16, _evset: EventSet, vrings: &[VringRwLock], thread: usize) -> io::Result<()> {
-        // Events and vrings are numbered per thread.
-        let mut dev = self.devs[thread].lock().unwrap();
-        if usize::from(event) == RXQ {
-            dev.me().wake_waiters();
-        }
-        dev.run(vrings);
-        Ok(())
     }
 }
 
@@ -2602,15 +2564,9 @@ impl VhostUserBackend for Backend {
 /// (QEMU) connection.
 pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
     // One descriptor per guest connection.
-    unsafe {
-        let mut l: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
-            l.rlim_cur = l.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
-        }
-    }
-    if !probe_peek_off() {
-        eprintln!("netd: this kernel has no SO_PEEK_OFF for TCP (Linux 6.9): host-to-guest transfers will be slower");
+    os::raise_file_limit();
+    if !os::probe_peek_off() {
+        eprintln!("netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers will be slower");
     }
     let net = Net::new(guests.iter().map(|g| g.ip));
     std::thread::scope(|s| {
@@ -2632,15 +2588,7 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
 }
 
 fn serve_once(socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<()> {
-    let exit = new_event_consumer_and_notifier(EventFlag::NONBLOCK)?;
-    let devs = (0..MAX_PAIRS).map(|p| Dev::new(cfg, net.clone(), index, p, forwards.clone())).collect::<io::Result<Vec<_>>>()?;
-    let epfds: Vec<_> = devs.iter().map(|d| d.epoll.as_raw_fd()).collect();
-    let backend = Arc::new(Backend { devs: devs.into_iter().map(Mutex::new).collect(), exit });
-    let mut daemon = VhostUserDaemon::new("netd-net".into(), backend, GuestMemoryAtomic::new(GuestMemoryMmap::new()))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    for (h, epfd) in daemon.get_epoll_handlers().into_iter().zip(epfds) {
-        h.register_listener(epfd, EventSet::IN, u64::from(EPOLL_EVENT))?;
-    }
+    let workers = (0..MAX_PAIRS).map(|p| Dev::new(cfg, net.clone(), index, p, forwards.clone()).map(Worker::new)).collect::<io::Result<Vec<_>>>()?;
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
     let ip = net.ports[index].ip;
@@ -2648,20 +2596,14 @@ fn serve_once(socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards
     let (qemu, _) = listener.accept()?;
     // Only one frontend at a time; others are refused until it leaves.
     drop(listener);
-    // The daemon can only connect to a path, so meet it at a private one.
-    let inner = format!("{socket}.netd");
-    let _ = std::fs::remove_file(&inner);
-    let meet = UnixListener::bind(&inner)?;
-    let started = daemon.start_client(&inner);
-    let _ = std::fs::remove_file(&inner);
-    let err = |e| io::Error::other(format!("{e:?}"));
-    started.map_err(err)?;
-    let (session, _) = meet.accept()?;
-    let relayed = filter::relay(qemu, session);
-    match daemon.wait() {
-        Ok(()) | Err(DaemonError::HandleRequest(VhostUserError::Disconnected | VhostUserError::PartialMessage)) => relayed,
-        Err(e) => Err(err(e)),
-    }
+    std::thread::scope(|s| {
+        for w in &workers {
+            std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run())?;
+        }
+        let ended = vhost::Session::new(&workers).run(&qemu);
+        workers.iter().for_each(Worker::stop);
+        ended
+    })
 }
 
 #[cfg(test)]

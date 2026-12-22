@@ -35,6 +35,9 @@ use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryB
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{EventConsumer, EventFlag, EventNotifier, new_event_consumer_and_notifier};
 
+use crate::os::{connect_nb, errno, set_nodelay, so_error};
+use crate::seg::{Seg, segs_iov, segs_len, segs_read, segs_write};
+
 const NUM_QUEUES: usize = 3;
 const RXQ: usize = 0;
 const TXQ: usize = 1;
@@ -66,7 +69,7 @@ const LISTENER_BIT: u64 = 1 << 63;
 const YIELD_TOK: u64 = 0;
 /// Longest stretch the worker busy-polls before letting other users of the
 /// device lock (e.g. the vhost-user frontend thread) in.
-pub(crate) const MAX_POLL: Duration = Duration::from_millis(1);
+const MAX_POLL: Duration = Duration::from_millis(1);
 /// Host-side vsock ports for forwarded connections are allocated from here.
 const FIRST_HOST_PORT: u32 = 0x4000_0000;
 
@@ -131,57 +134,6 @@ impl Hdr {
         b[40..44].copy_from_slice(&self.fwd_cnt.to_le_bytes());
         b
     }
-}
-
-/// A contiguous piece of guest memory mapped into netd.
-#[derive(Clone, Copy)]
-pub(crate) struct Seg {
-    pub(crate) ptr: *mut u8,
-    pub(crate) len: usize,
-}
-
-pub(crate) fn segs_len(segs: &[Seg]) -> usize {
-    segs.iter().map(|s| s.len).sum()
-}
-
-/// Calls `f(ptr, len)` for every piece of `segs` in the byte range `off..off+len`.
-pub(crate) fn segs_range(segs: &[Seg], mut off: usize, mut len: usize, mut f: impl FnMut(*mut u8, usize)) {
-    for s in segs {
-        if len == 0 {
-            break;
-        }
-        if off >= s.len {
-            off -= s.len;
-            continue;
-        }
-        let n = (s.len - off).min(len);
-        // SAFETY: off < s.len, so the pointer stays inside the mapped segment.
-        f(unsafe { s.ptr.add(off) }, n);
-        off = 0;
-        len -= n;
-    }
-}
-
-pub(crate) fn segs_read(segs: &[Seg], off: usize, out: &mut [u8]) {
-    let mut o = 0;
-    segs_range(segs, off, out.len(), |p, n| {
-        // SAFETY: p..p+n is guest memory mapped for the lifetime of the memory guard.
-        unsafe { std::ptr::copy_nonoverlapping(p, out[o..].as_mut_ptr(), n) };
-        o += n;
-    });
-}
-
-pub(crate) fn segs_write(segs: &[Seg], off: usize, data: &[u8]) {
-    let mut o = 0;
-    segs_range(segs, off, data.len(), |p, n| {
-        // SAFETY: as in segs_read; the descriptor is device-writable.
-        unsafe { std::ptr::copy_nonoverlapping(data[o..].as_ptr(), p, n) };
-        o += n;
-    });
-}
-
-pub(crate) fn segs_iov(segs: &[Seg], off: usize, len: usize, iov: &mut Vec<libc::iovec>) {
-    segs_range(segs, off, len, |p, n| iov.push(libc::iovec { iov_base: p.cast(), iov_len: n }));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -502,11 +454,7 @@ struct Dev {
 // processing pass and are never shared; Dev is always used behind a Mutex.
 unsafe impl Send for Dev {}
 
-pub(crate) fn errno() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
-}
-
-pub(crate) fn epoll_add(ep: RawFd, fd: RawFd, events: u32, tok: u64) -> io::Result<()> {
+fn epoll_add(ep: RawFd, fd: RawFd, events: u32, tok: u64) -> io::Result<()> {
     let mut ev = libc::epoll_event { events, u64: tok };
     if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
         return Err(io::Error::last_os_error());
@@ -514,66 +462,9 @@ pub(crate) fn epoll_add(ep: RawFd, fd: RawFd, events: u32, tok: u64) -> io::Resu
     Ok(())
 }
 
-pub(crate) const SOCK_EVENTS: u32 = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+const SOCK_EVENTS: u32 = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
 
-pub(crate) fn set_nodelay(fd: RawFd) {
-    let one: libc::c_int = 1;
-    unsafe {
-        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&one as *const libc::c_int).cast(), 4);
-    }
-}
-
-/// Starts a non-blocking TCP connect. Returns the socket and whether the
-/// connect is still in progress.
-pub(crate) fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
-    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let (dom, len) = match dst {
-        SocketAddr::V4(a) => {
-            let sin = (&mut ss as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>();
-            unsafe {
-                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
-                (*sin).sin_port = a.port().to_be();
-                (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
-            }
-            (libc::AF_INET, size_of::<libc::sockaddr_in>())
-        }
-        SocketAddr::V6(a) => {
-            let sin6 = (&mut ss as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>();
-            unsafe {
-                (*sin6).sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                (*sin6).sin6_port = a.port().to_be();
-                (*sin6).sin6_addr.s6_addr = a.ip().octets();
-                (*sin6).sin6_scope_id = a.scope_id();
-            }
-            (libc::AF_INET6, size_of::<libc::sockaddr_in6>())
-        }
-    };
-    let fd = unsafe { libc::socket(dom, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    set_nodelay(fd.as_raw_fd());
-    let r = unsafe { libc::connect(fd.as_raw_fd(), (&ss as *const libc::sockaddr_storage).cast(), len as u32) };
-    if r == 0 {
-        return Ok((fd, false));
-    }
-    match errno() {
-        libc::EINPROGRESS => Ok((fd, true)),
-        e => Err(io::Error::from_raw_os_error(e)),
-    }
-}
-
-pub(crate) fn so_error(fd: RawFd) -> i32 {
-    let mut e: libc::c_int = 0;
-    let mut l = size_of::<libc::c_int>() as libc::socklen_t;
-    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut libc::c_int).cast(), &mut l) } < 0 {
-        return errno();
-    }
-    e
-}
-
-pub(crate) type Mem = GuestMemoryMmap;
+type Mem = GuestMemoryMmap;
 
 /// Maps the descriptors of one chain. `writable` selects RX (device-writable)
 /// or TX (device-readable) chains; mismatching descriptors invalidate it.
@@ -596,10 +487,10 @@ where
     true
 }
 
-pub(crate) type VState<'a> = std::sync::RwLockWriteGuard<'a, VringState<GuestMemoryAtomic<Mem>>>;
+type VState<'a> = std::sync::RwLockWriteGuard<'a, VringState<GuestMemoryAtomic<Mem>>>;
 
 /// Pops the next available chain, appending its segments to `segs`.
-pub(crate) fn pop_chain(st: &mut VState, mem: &Mem, writable: bool, segs: &mut Vec<Seg>) -> Option<u16> {
+fn pop_chain(st: &mut VState, mem: &Mem, writable: bool, segs: &mut Vec<Seg>) -> Option<u16> {
     loop {
         let chain = match st.get_queue_mut().iter(mem) {
             Ok(mut it) => it.next()?,

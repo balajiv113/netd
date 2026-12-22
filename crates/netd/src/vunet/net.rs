@@ -12,16 +12,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
 
-use vhost_user_backend::{VringRwLock, VringT};
-use virtio_queue::QueueT;
-use vm_memory::{GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
-
 use super::{Key, MAX_PAIRS, OUR_MAC, Tcp, Udp};
+use super::mem::Mem;
+use super::ring::Vring;
 use super::wire::Mac;
+use crate::os::Waker;
 
 /// A guest with many bridged interfaces must not fill the table for others.
 const MAX_MACS: usize = 1024;
@@ -31,8 +29,8 @@ const MAX_INBOX: usize = 1024;
 /// What it takes to put packets into a guest's RX queue.
 #[derive(Default)]
 pub struct RxSide {
-    pub vring: Option<VringRwLock>,
-    pub mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
+    pub vring: Option<Arc<Mutex<Vring>>>,
+    pub mem: Option<Arc<Mem>>,
     pub features: u64,
     /// Used index when the guest was last considered for an interrupt.
     pub signalled: Option<u16>,
@@ -55,7 +53,7 @@ pub struct Inbox {
     msgs: Mutex<VecDeque<Msg>>,
     pending: AtomicBool,
     asleep: AtomicBool,
-    wake: Mutex<Option<Arc<OwnedFd>>>,
+    wake: Mutex<Option<Arc<Waker>>>,
 }
 
 impl Inbox {
@@ -64,7 +62,7 @@ impl Inbox {
     }
 
     /// Starts over for a new worker, which is woken through `wake`.
-    pub fn reset(&self, wake: Option<Arc<OwnedFd>>) {
+    pub fn reset(&self, wake: Option<Arc<Waker>>) {
         self.msgs.lock().unwrap().clear();
         self.pending.store(false, Ordering::SeqCst);
         self.asleep.store(true, Ordering::SeqCst);
@@ -83,9 +81,9 @@ impl Inbox {
         }
         fence(Ordering::SeqCst);
         if self.asleep.load(Ordering::SeqCst) && self.asleep.swap(false, Ordering::SeqCst)
-            && let Some(fd) = &*self.wake.lock().unwrap()
+            && let Some(w) = &*self.wake.lock().unwrap()
         {
-            unsafe { libc::eventfd_write(fd.as_raw_fd(), 1) };
+            w.wake();
         }
         true
     }
@@ -135,7 +133,7 @@ impl Inbox {
 pub struct Pair {
     pub rx: Mutex<RxSide>,
     /// Workers waiting for the guest to add RX buffers.
-    waiters: Mutex<Vec<Arc<OwnedFd>>>,
+    waiters: Mutex<Vec<Arc<Waker>>>,
     waiting: AtomicBool,
     pub inbox: Inbox,
     /// Connections that are moving much data.
@@ -198,15 +196,14 @@ impl Pair {
     pub fn active(&self) -> bool {
         let side = self.rx.lock().unwrap();
         let (Some(v), Some(mem)) = (&side.vring, &side.mem) else { return false };
-        let v = v.get_ref();
-        v.is_enabled() && in_use(v.get_queue(), &mem.memory())
+        v.lock().unwrap().in_use(mem)
     }
 
-    /// Has `fd` written when the guest next kicks its RX queue.
-    pub fn wait(&self, fd: &Arc<OwnedFd>) {
+    /// Has `waker` used when the guest next kicks its RX queue.
+    pub fn wait(&self, waker: &Arc<Waker>) {
         let mut w = self.waiters.lock().unwrap();
-        if !w.iter().any(|x| Arc::ptr_eq(x, fd)) {
-            w.push(fd.clone());
+        if !w.iter().any(|x| Arc::ptr_eq(x, waker)) {
+            w.push(waker.clone());
         }
         self.waiting.store(true, Ordering::Release);
     }
@@ -217,15 +214,10 @@ impl Pair {
         }
         let mut w = self.waiters.lock().unwrap();
         self.waiting.store(false, Ordering::Release);
-        for fd in w.drain(..) {
-            unsafe { libc::eventfd_write(fd.as_raw_fd(), 1) };
+        for x in w.drain(..) {
+            x.wake();
         }
     }
-}
-
-/// Whether a queue is running and has been given buffers.
-pub fn in_use(q: &virtio_queue::Queue, mem: &GuestMemoryMmap) -> bool {
-    q.ready() && q.avail_idx(mem, Ordering::Relaxed).is_ok_and(|i| i.0 != 0)
 }
 
 pub struct Net {

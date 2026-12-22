@@ -4,37 +4,49 @@
 //! came to be mapped. The guest can change everything at any time: each field
 //! is read once, and checked after it has been read.
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU16, Ordering, fence};
 
-use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion};
-
-use crate::vu::{Mem, Seg};
+use super::mem::Mem;
+use crate::os;
+use crate::seg::Seg;
 
 const NEXT: u16 = 1;
 const WRITE: u16 = 2;
 const INDIRECT: u16 = 4;
 
-/// Where guest memory is mapped.
-pub(super) struct Map(Vec<(u64, u64, *mut u8)>);
+/// State of a virtqueue as set up by the hypervisor.
+#[derive(Default)]
+pub struct Vring {
+    pub size: u16,
+    /// Guest-physical addresses.
+    pub desc: u64,
+    pub avail: u64,
+    pub used: u64,
+    pub next_avail: u16,
+    pub next_used: u16,
+    pub event_idx: bool,
+    /// Between the hypervisor's start and stop.
+    pub ready: bool,
+    pub enabled: bool,
+    /// Interrupts the guest.
+    pub call: Option<OwnedFd>,
+}
 
-// SAFETY: only addresses; whoever uses them keeps the memory mapped.
-unsafe impl Send for Map {}
-unsafe impl Sync for Map {}
-
-impl Map {
-    pub fn new(mem: &Mem) -> Self {
-        let mut v: Vec<_> = mem.iter().map(|r| (r.start_addr().raw_value(), r.len(), r.as_ptr())).collect();
-        v.sort_by_key(|r| std::cmp::Reverse(r.1)); // most hits first
-        Map(v)
+impl Vring {
+    pub fn ring(&self, mem: &Mem) -> Option<Ring> {
+        Ring::new(mem, self.size, self.desc, self.avail, self.used)
     }
 
-    /// Host address of a range that lies within one region.
-    fn get(&self, addr: u64, len: u64) -> Option<*mut u8> {
-        self.0.iter().find_map(|&(start, size, host)| {
-            let off = addr.checked_sub(start)?;
-            // SAFETY: inside the mapping.
-            (off < size && len <= size - off).then(|| unsafe { host.add(off as usize) })
-        })
+    /// Whether the queue is running and has been given buffers.
+    pub fn in_use(&self, mem: &Mem) -> bool {
+        self.ready && self.enabled && self.ring(mem).is_some_and(|r| r.avail_idx() != 0)
+    }
+
+    pub fn interrupt(&self) {
+        if let Some(fd) = &self.call {
+            os::notify(fd.as_raw_fd());
+        }
     }
 }
 
@@ -68,7 +80,7 @@ pub(super) enum Popped {
 }
 
 impl Ring {
-    pub fn new(map: &Map, size: u16, desc: u64, avail: u64, used: u64) -> Option<Self> {
+    pub fn new(map: &Mem, size: u16, desc: u64, avail: u64, used: u64) -> Option<Self> {
         let n = u64::from(size);
         if n == 0 || !desc.is_multiple_of(16) || !avail.is_multiple_of(2) || !used.is_multiple_of(4) {
             return None;
@@ -82,12 +94,49 @@ impl Ring {
         })
     }
 
+    // SAFETY, here and below: the parts are mapped and aligned, see `new`.
+    fn avail(&self, i: usize) -> &AtomicU16 {
+        unsafe { &*self.avail.add(i).cast() }
+    }
+
+    fn used(&self, i: usize) -> &AtomicU16 {
+        unsafe { &*self.used.cast::<AtomicU16>().add(i) }
+    }
+
+    pub fn avail_idx(&self) -> u16 {
+        u16::from_le(self.avail(1).load(Ordering::Acquire))
+    }
+
+    pub fn used_idx(&self) -> u16 {
+        u16::from_le(self.used(1).load(Ordering::Relaxed))
+    }
+
+    /// Whether the guest wants an interrupt for what was used from `old` to
+    /// `new`.
+    pub fn wants_interrupt(&self, event_idx: bool, old: Option<u16>, new: u16) -> bool {
+        fence(Ordering::SeqCst);
+        if !event_idx {
+            return u16::from_le(self.avail(0).load(Ordering::Relaxed)) & 1 == 0;
+        }
+        let event = u16::from_le(self.avail(2 + usize::from(self.size)).load(Ordering::Relaxed));
+        old.is_none_or(|old| new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old))
+    }
+
+    /// Asks for a kick once there is more than `at`; returns true if that is
+    /// the case already.
+    pub fn ask_for_kick(&self, event_idx: bool, at: u16) -> bool {
+        if event_idx {
+            self.used(2 + 4 * usize::from(self.size)).store(at.to_le(), Ordering::Relaxed);
+        }
+        fence(Ordering::SeqCst);
+        self.avail_idx() != at
+    }
+
     /// Takes the chain at `next`, appending its buffers to `segs`. They must
     /// all be `writable`, or none.
-    pub fn pop(&mut self, map: &Map, next: u16, writable: bool, segs: &mut Vec<Seg>) -> Popped {
+    pub fn pop(&mut self, map: &Mem, next: u16, writable: bool, segs: &mut Vec<Seg>) -> Popped {
         if self.seen.is_none_or(|s| s == next) {
-            // SAFETY: mapped and aligned, see `new`; likewise below.
-            let idx = u16::from_le(unsafe { &*self.avail.add(1).cast::<AtomicU16>() }.load(Ordering::Acquire));
+            let idx = self.avail_idx();
             // More than fit: nothing in the ring can be trusted.
             if idx == next || idx.wrapping_sub(next) > self.size {
                 return Popped::Empty;
@@ -106,7 +155,7 @@ impl Ring {
         Popped::Chain(head)
     }
 
-    fn walk(&self, map: &Map, head: u16, writable: bool, segs: &mut Vec<Seg>) -> Option<()> {
+    fn walk(&self, map: &Mem, head: u16, writable: bool, segs: &mut Vec<Seg>) -> Option<()> {
         let (mut table, mut size, mut at) = (self.desc, u32::from(self.size), u32::from(head));
         let mut left = size;
         let mut indirect = false;
@@ -151,7 +200,7 @@ impl Ring {
             }
             idx = idx.wrapping_add(1);
         }
-        unsafe { &*self.used.cast::<AtomicU16>().add(1) }.store(idx.to_le(), Ordering::Release);
+        self.used(1).store(idx.to_le(), Ordering::Release);
         idx
     }
 }
@@ -159,38 +208,36 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vm_memory::{Bytes, GuestAddress};
 
     const SIZE: u16 = 4;
     const AVAIL: u64 = 0x1000;
     const USED: u64 = 0x2000;
     const TABLE: u64 = 0x3000;
 
-    struct Q(Mem, Map, Ring);
+    struct Q(Mem, Ring);
 
     /// Two regions with a hole between 0x10000 and 0x20000.
     fn queue() -> Q {
-        let mem = Mem::from_ranges(&[(GuestAddress(0), 0x1_0000), (GuestAddress(0x2_0000), 0x1_0000)]).unwrap();
-        let map = Map::new(&mem);
-        let ring = Ring::new(&map, SIZE, 0, AVAIL, USED).unwrap();
-        Q(mem, map, ring)
+        let mem = Mem::anonymous(&[(0, 0x1_0000), (0x2_0000, 0x1_0000)]);
+        let ring = Ring::new(&mem, SIZE, 0, AVAIL, USED).unwrap();
+        Q(mem, ring)
     }
 
     impl Q {
         fn desc(&self, table: u64, i: u64, addr: u64, len: u32, flags: u16, next: u16) {
             let at = table + 16 * i;
-            self.0.write_obj(addr, GuestAddress(at)).unwrap();
-            self.0.write_obj(len, GuestAddress(at + 8)).unwrap();
-            self.0.write_obj(flags, GuestAddress(at + 12)).unwrap();
-            self.0.write_obj(next, GuestAddress(at + 14)).unwrap();
+            self.0.write_obj(addr, at);
+            self.0.write_obj(len, at + 8);
+            self.0.write_obj(flags, at + 12);
+            self.0.write_obj(next, at + 14);
         }
 
         /// Offers one chain and takes it: the lengths found, or None.
         fn take(&mut self, head: u16, writable: bool) -> Option<Vec<usize>> {
-            self.0.write_obj(head, GuestAddress(AVAIL + 4)).unwrap();
-            self.0.write_obj(1u16, GuestAddress(AVAIL + 2)).unwrap();
+            self.0.write_obj(head, AVAIL + 4);
+            self.0.write_obj(1u16, AVAIL + 2);
             let mut segs = Vec::new();
-            match self.2.pop(&self.1, 0, writable, &mut segs) {
+            match self.1.pop(&self.0, 0, writable, &mut segs) {
                 Popped::Chain(h) => {
                     assert_eq!(h, head);
                     Some(segs.iter().map(|s| s.len).collect())
@@ -250,14 +297,14 @@ mod tests {
     #[test]
     fn ignores_an_impossible_index_and_wraps() {
         let mut q = queue();
-        q.0.write_obj(SIZE + 1, GuestAddress(AVAIL + 2)).unwrap();
-        assert!(matches!(q.2.pop(&q.1, 0, false, &mut Vec::new()), Popped::Empty));
-        assert_eq!(q.2.publish(u16::MAX, &[(2, 7), (3, 8)]), 1);
-        assert_eq!(q.0.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 1);
-        assert_eq!(q.0.read_obj::<[u32; 2]>(GuestAddress(USED + 4 + 24)).unwrap(), [2, 7]);
-        assert_eq!(q.0.read_obj::<[u32; 2]>(GuestAddress(USED + 4)).unwrap(), [3, 8]);
-        assert!(Ring::new(&q.1, SIZE, 8, AVAIL, USED).is_none());
-        assert!(Ring::new(&q.1, SIZE, 0, 0xfffe, USED).is_none());
-        assert!(Ring::new(&q.1, 0, 0, AVAIL, USED).is_none());
+        q.0.write_obj(SIZE + 1, AVAIL + 2);
+        assert!(matches!(q.1.pop(&q.0, 0, false, &mut Vec::new()), Popped::Empty));
+        assert_eq!(q.1.publish(u16::MAX, &[(2, 7), (3, 8)]), 1);
+        assert_eq!(q.0.read_obj::<u16>(USED + 2), 1);
+        assert_eq!(q.0.read_obj::<[u32; 2]>(USED + 4 + 24), [2, 7]);
+        assert_eq!(q.0.read_obj::<[u32; 2]>(USED + 4), [3, 8]);
+        assert!(Ring::new(&q.0, SIZE, 8, AVAIL, USED).is_none());
+        assert!(Ring::new(&q.0, SIZE, 0, 0xfffe, USED).is_none());
+        assert!(Ring::new(&q.0, 0, 0, AVAIL, USED).is_none());
     }
 }

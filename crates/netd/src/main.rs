@@ -11,9 +11,10 @@
 //! With `--vhost-user-net` netd is the guest's network card instead and ends
 //! its TCP connections itself, which needs no agent in the guest (see `vunet`).
 
+mod os;
+mod seg;
 #[cfg(target_os = "linux")]
 mod vu;
-#[cfg(target_os = "linux")]
 mod vunet;
 
 use std::fs::File;
@@ -253,7 +254,6 @@ fn spawn_acceptor(name: String, listener: OwnedFd, aliases: Arc<Vec<IpAddr>>, vs
     });
 }
 
-#[cfg(target_os = "linux")]
 fn bind_forwards(cfg: &Config, guest: usize) -> Vec<(TcpListener, u16)> {
     cfg.forwards
         .iter()
@@ -270,7 +270,6 @@ fn bind_forwards(cfg: &Config, guest: usize) -> Vec<(TcpListener, u16)> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
 fn run_vhost_user_net(cfg: &Config) -> ! {
     let guests = cfg
         .vhost_user_net
@@ -318,10 +317,7 @@ fn main() {
         die(&format!("--vhost-user {path} is only supported on Linux"));
     }
     if !cfg.vhost_user_net.is_empty() {
-        #[cfg(target_os = "linux")]
         run_vhost_user_net(&cfg);
-        #[cfg(not(target_os = "linux"))]
-        die("--vhost-user-net is only supported on Linux");
     }
     let aliases = Arc::new(cfg.aliases.clone());
 
