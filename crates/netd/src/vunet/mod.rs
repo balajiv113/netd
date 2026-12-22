@@ -167,6 +167,18 @@ pub struct Guest {
 /// Receive window offered to the guest.
 static WINDOW: LazyLock<u32> = LazyLock::new(|| knob("NETD_WINDOW", DEFAULT_WINDOW as usize) as u32);
 
+/// Buffer sizes of host sockets; 0 leaves them to the system.
+static RCVBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_RCVBUF", 0));
+static SNDBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_SNDBUF", 0));
+
+fn set_buffers(fd: RawFd) {
+    for (which, size) in [(libc::SO_RCVBUF, *RCVBUF), (libc::SO_SNDBUF, *SNDBUF)] {
+        if size > 0 {
+            os::set_buffer(fd, which, size);
+        }
+    }
+}
+
 fn knob(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -1472,6 +1484,7 @@ impl Dev {
             }
             let fd: OwnedFd = s.into();
             set_nodelay(fd.as_raw_fd());
+            set_buffers(fd.as_raw_fd());
             // Spread over the queue pairs that the guest uses.
             let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
             self.last_pair = to;
@@ -1518,6 +1531,7 @@ impl Dev {
             self.refuse(key, s, 1);
             return;
         };
+        set_buffers(fd.as_raw_fd());
         let iss = self.next_isn();
         let mut c = Tcp::new(key, self.guest_mac, fd, State::Connecting, iss, self.now);
         c.syn(s);

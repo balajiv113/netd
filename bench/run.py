@@ -384,6 +384,7 @@ class NetdNet(Contender):
     host_ip = "192.168.5.2"
     mtu_note = "65520 (agentless, vhost-user-net, unprivileged)"
     queues = None  # one queue pair per vCPU
+    ring = 1024
 
     def start_backend(self):
         socks = [W / "netd-net.sock", W / "netd-net-peer.sock"]
@@ -399,7 +400,7 @@ class NetdNet(Contender):
         n = self.queues or ARGS_VCPUS
         mq = f",mq=on,vectors={2 * n + 2}" if n > 1 else ""
         return ["-chardev", f"socket,id=c0,path={W}/{sock}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={n}",
-                "-device", f"virtio-net-pci,netdev=n0,mac={mac},rx_queue_size=1024,tx_queue_size=1024{mq}"]
+                "-device", f"virtio-net-pci,netdev=n0,mac={mac},rx_queue_size={self.ring},tx_queue_size=1024{mq}"]
 
     def qemu_net(self):
         return self.net("netd-net.sock", MAC)

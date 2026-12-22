@@ -214,6 +214,15 @@ pub(crate) fn set_nodelay(fd: RawFd) {
     }
 }
 
+/// Fixes the size of a socket's buffer (SO_RCVBUF or SO_SNDBUF); the system
+/// may limit it.
+pub(crate) fn set_buffer(fd: RawFd, which: libc::c_int, size: usize) {
+    let v = size.min(i32::MAX as usize) as libc::c_int;
+    unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, which, (&v as *const libc::c_int).cast(), 4);
+    }
+}
+
 /// Makes closing the socket reset the connection.
 pub(crate) fn linger_reset(fd: RawFd) {
     let l = libc::linger { l_onoff: 1, l_linger: 0 };

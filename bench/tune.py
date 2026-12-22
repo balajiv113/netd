@@ -24,13 +24,18 @@ GUEST = {
 }
 # name: (queue pairs, environment of netd, options, guest settings, repeats)
 # Options: huge (guest memory in huge pages), noinit (guest does not zero
-# pages on allocation), profile (in the first round).
+# pages on allocation), profile (in the first round), ringN (receive ring size).
 NETD = {
-    "1q": (1, {}, "profile", list(GUEST), 2),
-    "1q-noreserve": (1, {"NETD_NO_RESERVE": "1"}, "", ["plain"], 2),
-    "1q-rx256k": (1, {"NETD_RX_BATCH": "261920"}, "", ["plain"], 2),
-    "1q-discard512k": (1, {"NETD_DISCARD": "524288"}, "", ["plain"], 2),
-    "2q": (2, {}, "", ["plain"], 2),
+    "1q": (1, {}, "profile", ["plain"], 2),
+    "rcv512k": (1, {"NETD_RCVBUF": "524288"}, "", ["plain"], 2),
+    "rcv1m": (1, {"NETD_RCVBUF": "1048576"}, "", ["plain"], 2),
+    "rcv2m": (1, {"NETD_RCVBUF": "2097152"}, "", ["plain"], 2),
+    "inflight512k": (1, {"NETD_MAX_INFLIGHT": "524288"}, "", ["plain"], 2),
+    "snd256k": (1, {"NETD_SNDBUF": "262144"}, "", ["plain"], 2),
+    "snd1m": (1, {"NETD_SNDBUF": "1048576"}, "", ["plain"], 2),
+    "ring256": (1, {}, "ring256", ["plain"], 2),
+    "ring256-rcv1m": (1, {"NETD_RCVBUF": "1048576"}, "ring256", ["plain"], 2),
+    "huge": (1, {}, "huge", ["plain"], 2),
 }
 ROUNDS = 2
 MEM = "memory-backend-memfd,id=mem,size=2048M,share=on"
@@ -119,7 +124,7 @@ def profile_one(g, tag, t, extra):
             for keys in ("comm", "comm,sym"):
                 f.write(subprocess.run(rep + ["--sort", keys], capture_output=True, text=True).stdout)
             f.write("\n== netd alone\n")
-            alone = [a if a != "0.3" else "0.05" for a in rep] + ["--comm", "vring_worker,netd-writer", "--sort", "sym"]
+            alone = [a if a != "0.3" else "0.05" for a in rep] + ["--comm", "netd-worker,netd-writer", "--sort", "sym"]
             f.write(subprocess.run(alone, capture_output=True, text=True).stdout)
             f.write("\n== guest\n")
             for keys in ("cpu,comm", "cpu,comm,sym"):
@@ -131,6 +136,9 @@ def profile_one(g, tag, t, extra):
 
 def main():
     copy_speed()
+    log(subprocess.run("sysctl net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem", shell=True, capture_output=True, text=True).stdout)
+    # The sizes to try must not hit the system's limit for fixed ones.
+    subprocess.run(["sudo", "sysctl", "-w", "net.core.rmem_max=8388608", "net.core.wmem_max=8388608"], check=True)
     server = subprocess.Popen(["iperf3", "-s", "-p", "5201"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     nb = subprocess.Popen([BIN / "nbench", "server", f"0.0.0.0:{NBENCH_PORT}"])
     args = type("Args", (), {"vcpus": 2, "secs": SECS})
@@ -150,6 +158,7 @@ def main():
             c = run.NetdNet(procs)
             c.name = "tune-" + name
             c.queues = queues
+            c.ring = next((int(o[4:]) for o in options.split() if o.startswith("ring")), 1024)
             spawn = functools.partial(run.NetdNet.spawn, c)
             c.spawn = lambda argv, log_name, env=None, spawn=spawn, extra=env, name=name, opts=options, rnd=rnd: spawn(
                 [MEM + ",hugetlb=on,hugetlbsize=2M" if a == MEM and "huge" in opts else a for a in argv],
