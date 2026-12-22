@@ -15,6 +15,11 @@ on:
         description: "iperf3 seconds per test"
         required: false
         default: "10"
+      tune:
+        description: "run bench/tune.py (settings sweep and profiles) instead of the benchmark"
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [main]
     paths: ["crates/**", "bench/**", ".github/workflows/bench.yml"]
@@ -97,7 +102,15 @@ jobs:
       - name: Provision guest image
         run: bench/provision.sh
 
+      - name: Tune
+        if: github.event.inputs.tune == 'true'
+        run: |
+          sudo apt-get install -y -qq linux-tools-$(uname -r) >/dev/null || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          python3 bench/tune.py
+
       - name: Run benchmark
+        if: github.event.inputs.tune != 'true'
         run: python3 bench/run.py ${{ github.event.inputs.contenders }} --secs ${{ github.event.inputs.secs || '10' }}
 
       - name: Upload results
@@ -109,3 +122,4 @@ jobs:
             bench/work/*.json
             bench/work/*.md
             bench/work/*.log
+            bench/work/*.txt

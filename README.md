@@ -26,7 +26,10 @@ qemu-system-x86_64 ... \
      -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a,rx_queue_size=1024,tx_queue_size=1024,mq=on,vectors=6
 ```
 
-Use one queue pair per vCPU (`queues=N,mq=on,vectors=2N+2`, up to 8).
+This uses two queue pairs (`queues=N,mq=on,vectors=2N+2`, up to 8). They shorten
+round trips, but have not made transfers faster on a 4-CPU host, and slow down
+some, above all between guests. Leave out `queues`, `mq` and `vectors` for a
+single pair if throughput matters more.
 
 Guests get 192.168.5.15, .16, ... over DHCP. 192.168.5.2 is the gateway and
 leads to the host's loopback; 192.168.5.3 answers DNS through the host's

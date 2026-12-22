@@ -122,11 +122,6 @@ const BALANCE: Duration = Duration::from_millis(20);
 const BUSY_BYTES: u32 = 96 << 10;
 /// A connection stays this long before it is moved to spread the load.
 const SETTLE: Duration = Duration::from_millis(200);
-/// While a stream arrives faster than this, wait for more after a short read
-/// instead of sending the guest many small packets. Reads below the size are
-/// taken for messages, which are never held back.
-const COALESCE: Duration = Duration::from_micros(30);
-const STREAM_READ: usize = 16 << 10;
 
 const YIELD_TOK: u64 = 0;
 const LISTENER_BIT: u64 = 1 << 63;
@@ -152,6 +147,11 @@ pub struct Guest {
     pub socket: String,
     pub ip: Ipv4Addr,
     pub forwards: Forwards,
+}
+
+/// A size that bench/tune.py varies through the environment.
+fn knob(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// First nameserver of the host, for guest DNS queries.
@@ -410,9 +410,6 @@ struct Tcp {
     /// Was moving much data then.
     busy: bool,
     settled_at: Instant,
-    /// When and how much was last read from the socket.
-    read_at: Instant,
-    read_len: usize,
 }
 
 impl Tcp {
@@ -464,8 +461,6 @@ impl Tcp {
             seen: (iss, 0),
             busy: false,
             settled_at: now,
-            read_at: now,
-            read_len: 0,
         }
     }
 
@@ -589,12 +584,12 @@ impl Tcp {
     }
 
     /// Writes the backlog to the host socket; collects finished descriptors.
-    fn flush(&mut self, iov: &mut Vec<libc::iovec>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
+    fn flush(&mut self, batch: usize, iov: &mut Vec<libc::iovec>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
         while self.writable && self.txq_bytes > 0 {
             iov.clear();
             let mut want = 0;
             for p in &self.txq {
-                if want >= TX_BATCH || iov.len() == 1024 {
+                if want >= batch || iov.len() == 1024 {
                     break;
                 }
                 iov.push(libc::iovec { iov_base: p.ptr as *mut _, iov_len: p.len });
@@ -862,6 +857,9 @@ struct Dev {
     tick: Option<Duration>,
     now: Instant,
     peek_off: bool,
+    tx_batch: usize,
+    rx_batch: usize,
+    max_inflight: usize,
     next_tok: u64,
     next_port: u16,
     /// Queue pair that got the last forwarded connection.
@@ -877,8 +875,6 @@ struct Dev {
     work: Vec<u64>,
     starved: Vec<u64>,
     later: Vec<u64>,
-    /// Streams that wait for more to read.
-    delayed: Vec<u64>,
     /// Descriptors of dropped connections, to be given back.
     orphans: Vec<(u16, u32)>,
 
@@ -952,6 +948,9 @@ impl Dev {
             tick: None,
             now: Instant::now(),
             peek_off: probe_peek_off(),
+            tx_batch: knob("NETD_TX_BATCH", TX_BATCH),
+            rx_batch: knob("NETD_RX_BATCH", RX_BATCH),
+            max_inflight: knob("NETD_MAX_INFLIGHT", usize::MAX),
             next_tok: 1,
             next_port: 0,
             last_pair: MAX_PAIRS - 1,
@@ -964,7 +963,6 @@ impl Dev {
             work: Vec::new(),
             starved: Vec::new(),
             later: Vec::new(),
-            delayed: Vec::new(),
             orphans: Vec::new(),
             segs: Vec::with_capacity(1024),
             iov: Vec::with_capacity(1100),
@@ -1019,7 +1017,6 @@ impl Dev {
             let before = self.stats.work();
             self.poll_epoll();
             self.receive();
-            self.resume_delayed();
             if txq.ready() {
                 self.process_tx(txq);
                 self.forward(txq, false);
@@ -1029,14 +1026,14 @@ impl Dev {
             if worked {
                 last_work = self.now;
             }
-            if self.now - start >= MAX_POLL && (worked || !self.work.is_empty() || !self.delayed.is_empty()) {
+            if self.now - start >= MAX_POLL && (worked || !self.work.is_empty()) {
                 // Let others have the locks and come back through the event loop.
                 unsafe { libc::eventfd_write(self.yield_fd.as_raw_fd(), 1) };
                 break;
             }
             // While polling, the guest has no reason to kick.
             let active = !self.tcp.is_empty() || self.fwd_at.is_some_and(|t| self.now - t < self.busy_poll);
-            if !self.work.is_empty() || !self.delayed.is_empty() || worked || (active && self.now - last_work < self.busy_poll) {
+            if !self.work.is_empty() || worked || (active && self.now - last_work < self.busy_poll) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1074,18 +1071,6 @@ impl Dev {
         if let Some(c) = self.tcp.get_mut(&tok) {
             mark(&mut self.work, tok, c);
         }
-    }
-
-    fn resume_delayed(&mut self) {
-        let (tcp, work, now) = (&mut self.tcp, &mut self.work, self.now);
-        self.delayed.retain(|&tok| {
-            let Some(c) = tcp.get_mut(&tok) else { return false };
-            let wait = !c.hup && now.saturating_duration_since(c.read_at) < COALESCE;
-            if !wait {
-                mark(work, tok, c);
-            }
-            wait
-        });
     }
 
     fn requeue_starved(&mut self) {
@@ -1138,7 +1123,6 @@ impl Dev {
         self.work.clear();
         self.starved.clear();
         self.later.clear();
-        self.delayed.clear();
     }
 
     // ---- timers ----
@@ -2031,7 +2015,7 @@ impl Dev {
             return;
         }
         if c.state != State::SynSent
-            && c.flush(&mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off)).is_err()
+            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off)).is_err()
         {
             self.abort(tok, true);
             return;
@@ -2189,20 +2173,14 @@ impl Dev {
             return Ok(true);
         }
         let inflight = c.inflight() as usize;
-        let room = (c.snd_wnd as usize).saturating_sub(inflight);
+        let room = (c.snd_wnd as usize).min(self.max_inflight).saturating_sub(inflight);
         if room == 0 || (room < c.mss && inflight > 0) {
             self.stats.window_full += 1;
             return Ok(true); // the next acknowledgment brings it back
         }
-        if (STREAM_READ..RX_BATCH).contains(&c.read_len) && !c.hup && self.now.saturating_duration_since(c.read_at) < COALESCE {
-            if !self.delayed.contains(&tok) {
-                self.delayed.push(tok);
-            }
-            return Ok(true);
-        }
         let mss = c.mss;
         let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
-        let mut want = room.min(RX_BATCH);
+        let mut want = room.min(self.rx_batch);
         if c.recover.is_some() {
             want = want.min(c.burst.saturating_mul(packet).saturating_sub(inflight));
             if want == 0 {
@@ -2285,9 +2263,6 @@ impl Dev {
                 c.readable = false;
             }
             self.stats.rx_bytes += left as u64;
-            c.read_at = self.now;
-            // Limited by the window or by buffers, there may be more.
-            c.read_len = if left == total { 0 } else { left };
             if left > 0 && c.snd_una == c.snd_max {
                 c.sent_at = self.now;
             }
