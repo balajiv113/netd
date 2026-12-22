@@ -43,6 +43,7 @@ const USAGE: &str = "usage: netd [options]
                            (QEMU: -netdev stream,id=n0,addr.type=unix,addr.path=PATH; Lima: socket: PATH)
   --net-dgram PATH         same over a Unix datagram socket, for Apple's Virtualization framework
                            (vfkit: --device virtio-net,unixSocketPath=PATH); macOS only
+  --net-vz PATH            same for programs with hooks/vz, which share the guest's memory; faster; macOS 27 only
   --dns ADDR:PORT          with --vhost-user-net: where guest DNS queries go (default: first
                            nameserver in /etc/resolv.conf)
   --guest-cid CID          guest CID for --vhost-user (default 3)
@@ -124,6 +125,8 @@ fn parse_args() -> Config {
             "--net-stream" => c.vhost_user_net.push((vunet::Attach::Stream, v)),
             // Elsewhere the end of such a peer goes unnoticed.
             "--net-dgram" if !cfg!(target_os = "macos") => die("--net-dgram is only supported on macOS"),
+            "--net-vz" if !cfg!(target_os = "macos") => die("--net-vz is only supported on macOS"),
+            "--net-vz" => c.vhost_user_net.push((vunet::Attach::Vz, v)),
             "--net-dgram" => c.vhost_user_net.push((vunet::Attach::Dgram, v)),
             "--dns" => c.dns = Some(parse(&v, "DNS server")),
             "--guest-cid" => c.guest_cid = parse(&v, "cid"),

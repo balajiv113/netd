@@ -5,6 +5,7 @@
 #   KERNEL=Image INITRD=initrd.gz bench/vmtest/vz.sh
 # With ROUNDS=n one guest measures speeds n times, and nothing else is tested.
 # NETD is another build to test.
+# LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
 # KERNEL is an uncompressed arm64 kernel with virtio-pci, -net and -console.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -17,7 +18,9 @@ cat > "$W/e.plist" <<'EOS'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>com.apple.security.virtualization</key><true/></dict></plist>
 EOS
-swiftc -O -o "$W/vzguest" "$ROOT/bench/vmtest/vzguest.swift"
+LINK=${LINK:-dgram}
+clang -O2 -Wall -fobjc-arc -c -o "$W/hook.o" "$ROOT/hooks/vz/netd_vz.m"
+swiftc -O -o "$W/vzguest" -import-objc-header "$ROOT/hooks/vz/netd_vz.h" "$ROOT/bench/vmtest/vzguest.swift" "$W/hook.o"
 codesign -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
 mkdir "$W/www"; echo small-file > "$W/www/small"
 head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5 -q "$W/www/blob")
@@ -34,12 +37,12 @@ if [ -z "${NO_HOST:-}" ]; then
   host "rr $("$N/nbench" rr 127.0.0.1:7000 2000)"
   host "crr $("$N/nbench" crr 127.0.0.1:7000 2)"
 fi
-NETD_STATS=1 "${NETD:-$N/netd}" --net-dgram "$W/a.sock" --net-dgram "$W/b.sock" --dns 127.0.0.1:7053 \
+NETD_STATS=1 "${NETD:-$N/netd}" $([ $LINK = hook ] && O=--net-vz || O=--net-dgram; echo $O "$W/a.sock" $O "$W/b.sock") --dns 127.0.0.1:7053 \
   --forward 127.0.0.1:15302=192.168.5.16:7000 >"$W/netd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 guest() { # role mac
   exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}" \
-    "$2" "$W/$1.sock" "$W/$1-vm.sock" >"$W/$1.log" 2>&1
+    "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" >"$W/$1.log" 2>&1
 }
 [ -n "${ROUNDS:-}" ] || { guest b 52:54:00:00:00:0b & PIDS+=($!); }
 guest a 52:54:00:00:00:0a & PIDS+=($!); A=$!

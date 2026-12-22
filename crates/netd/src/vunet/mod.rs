@@ -38,6 +38,8 @@ mod net;
 mod ring;
 mod vhost;
 mod virtio;
+#[cfg(target_os = "macos")]
+mod vz;
 mod wire;
 mod writer;
 
@@ -153,6 +155,8 @@ pub enum Attach {
     Stream,
     /// Frames over a datagram socket, for Apple's Virtualization framework.
     Dgram,
+    /// Shared memory with a hook in a program that uses that framework.
+    Vz,
 }
 
 /// A guest's socket, address and port forwards.
@@ -2716,6 +2720,7 @@ fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index:
         Attach::Vhost => "vhost-user-net",
         Attach::Stream => "net-stream",
         Attach::Dgram => "net-dgram",
+        Attach::Vz => "net-vz",
     };
     eprintln!("netd: {name} listening on {socket} (guest {ip}, gateway {}, dns {})", cfg.gateway, cfg.dns);
     // Only one frontend at a time; others are refused until it leaves.
@@ -2723,6 +2728,15 @@ fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index:
         let (qemu, _) = UnixListener::bind(socket)?.accept()?;
         let workers = &workers;
         Box::new(move || vhost::Session::new(workers).run(&qemu))
+    } else if attach == Attach::Vz {
+        #[cfg(not(target_os = "macos"))]
+        return Err(io::ErrorKind::Unsupported.into());
+        #[cfg(target_os = "macos")]
+        {
+            let (hook, _) = UnixListener::bind(socket)?.accept()?;
+            let worker = &workers[0];
+            Box::new(move || vz::run(&hook, worker))
+        }
     } else {
         let link = link::Link::accept(socket, attach == Attach::Dgram)?;
         let worker = &workers[0];

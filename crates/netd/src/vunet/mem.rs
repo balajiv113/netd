@@ -78,6 +78,16 @@ impl Mem {
         ranges.iter().map(region).collect::<io::Result<_>>().map(Mem)
     }
 
+    /// Adds memory that is mapped already.
+    ///
+    /// # Safety
+    /// `host` must be mapped for `len` bytes, and nobody else may unmap it.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn adopt(&mut self, start: u64, host: *mut u8, len: usize) {
+        self.0.push(Region { start, len: len as u64, host, user: start, base: host, mapped: len });
+        self.0.sort_by_key(|r| std::cmp::Reverse(r.len));
+    }
+
     /// Host address of a range that lies within one region.
     pub fn get(&self, addr: u64, len: u64) -> Option<*mut u8> {
         self.0.iter().find_map(|r| {

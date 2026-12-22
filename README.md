@@ -84,6 +84,7 @@ guests are on one network.
 |---|---|---|---|
 | Linux | QEMU | `--vhost-user-net` | tested, fastest |
 | Linux | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested |
+| macOS 27 | Virtualization framework (vz) with [`hooks/vz`](hooks/vz/netd_vz.h) | `--net-vz` | tested with Linux guests, fastest on macOS |
 | macOS | Virtualization framework (vz) | `--net-dgram` | tested with Linux guests |
 | macOS | QEMU 7.2+ `-netdev stream` | `--net-stream` | not tested with a real QEMU |
 | Windows | QEMU, Hyper-V | | not supported yet |
@@ -94,7 +95,15 @@ qemu-system-aarch64 ... -netdev stream,id=n0,addr.type=unix,addr.path=/tmp/a.soc
   -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a
 ```
 
-These links cost an extra copy in the hypervisor, and checksums. A vz
+`--net-vz` needs a small hook in the program that runs the VM: link
+`hooks/vz/netd_vz.m`, call `netd_vz_device_create(path, mac)` and add the result
+to the VM's `customVirtioDevices`. The hook shares the guest's memory with netd,
+which stays a separate process and can be restarted under a running guest
+(connections break). Uploads are written to host sockets straight from the
+guest's memory; downloads are copied by the hook, as the framework does not
+tell where the guest's receive buffers are.
+
+The other links cost an extra copy in the hypervisor, and checksums. A vz
 attachment should set `maximumTransmissionUnit` to 65535: the guest learns its
 MTU over DHCP. `bench/vmtest/vz.sh` shows and tests a complete setup.
 

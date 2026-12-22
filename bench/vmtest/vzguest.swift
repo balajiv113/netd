@@ -1,6 +1,7 @@
 // Boots a Linux guest with Apple's Virtualization framework, its network card
 // connected to `netd --net-dgram`:
 //   vzguest KERNEL INITRD CMDLINE MAC NETD_SOCKET OWN_SOCKET
+// or, if OWN_SOCKET is "hook", to `netd --net-vz` through hooks/vz.
 // The guest's console goes to standard output. See vz.sh.
 import Foundation
 import Virtualization
@@ -29,15 +30,6 @@ func call(_ f: (Int32, UnsafePointer<sockaddr>, socklen_t) -> Int32, _ s: Int32,
 let a = CommandLine.arguments
 guard a.count == 7 else { fail("wrong arguments") }
 
-let s = socket(AF_UNIX, SOCK_DGRAM, 0)
-var size: Int32 = 4 << 20
-setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size, 4)
-setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, 4)
-unlink(a[6])
-call(bind, s, a[6])
-call(connect, s, a[5])
-_ = "VFKT".withCString { send(s, $0, 4, 0) }
-
 let c = VZVirtualMachineConfiguration()
 let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: a[1]))
 boot.initialRamdiskURL = URL(fileURLWithPath: a[2])
@@ -45,13 +37,29 @@ boot.commandLine = a[3]
 c.bootLoader = boot
 c.cpuCount = 2
 c.memorySize = 1 << 30
-let net = VZVirtioNetworkDeviceConfiguration()
-let link = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: s))
-link.maximumTransmissionUnit = 65535
-net.attachment = link
-guard let mac = VZMACAddress(string: a[4]) else { fail("bad MAC address") }
-net.macAddress = mac
-c.networkDevices = [net]
+if a[6] == "hook" {
+    let mac = a[4].split(separator: ":").compactMap { UInt8($0, radix: 16) }
+    guard mac.count == 6 else { fail("bad MAC address") }
+    guard #available(macOS 27.0, *), let p = netd_vz_device_create(a[5], mac) else { fail("the hook needs macOS 27") }
+    c.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(p).takeRetainedValue()]
+} else {
+    let s = socket(AF_UNIX, SOCK_DGRAM, 0)
+    var size: Int32 = 4 << 20
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size, 4)
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, 4)
+    unlink(a[6])
+    call(bind, s, a[6])
+    call(connect, s, a[5])
+    _ = "VFKT".withCString { send(s, $0, 4, 0) }
+
+    let net = VZVirtioNetworkDeviceConfiguration()
+    let link = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: s))
+    link.maximumTransmissionUnit = 65535
+    net.attachment = link
+    guard let mac = VZMACAddress(string: a[4]) else { fail("bad MAC address") }
+    net.macAddress = mac
+    c.networkDevices = [net]
+}
 let con = VZVirtioConsoleDeviceSerialPortConfiguration()
 con.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: .standardOutput)
 c.serialPorts = [con]
