@@ -24,6 +24,10 @@ on:
         description: "only repeat this many short downloads on a minimal guest"
         required: false
         default: ""
+      stress_env:
+        description: "for the stress job: settings to compare, such as NETD_NO_RESERVE=1"
+        required: false
+        default: ""
   push:
     branches: [main]
     paths: ["crates/**", "bench/**", ".github/workflows/bench.yml"]
@@ -47,7 +51,7 @@ jobs:
           sudo apt-get install -y -qq qemu-system-x86 iperf3 cpio zstd python3 >/dev/null
           lscpu | grep "Model name"
           bench/vmtest/vmtest.sh >/dev/null
-          STRESS=${{ inputs.stress }} bench/vmtest/netvm.sh
+          for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress }} "$e" bench/vmtest/netvm.sh; done
 
   linux-kvm:
     if: ${{ !inputs.stress }}

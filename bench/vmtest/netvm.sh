@@ -135,6 +135,7 @@ wait $Q || true
 if [ -n "${STRESS:-}" ]; then
   grep -a NETVM "$W/a.log" | tr -d '\r'
   ! grep -aq FAIL "$W/a.log" || { grep -E '192.168.5.15|netd: queue' "$W/netd.log" | tail -60; exit 1; }
+  grep -E 'stats 192.168.5.15/|netd: conn .192.168.5.15' "$W/netd.log" | tail -12
   exit
 fi
 { grep -h -a 'NETVM: b lease' "$W/b.log"; grep -a NETVM "$W/a.log"; cat "$W/fwd.txt" 2>/dev/null; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt" || true
