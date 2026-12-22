@@ -31,8 +31,8 @@ const FEATURES: u64 = 1 << virtio::F_CSUM
     | 1 << virtio::F_GUEST_TSO4
     | 1 << virtio::F_HOST_TSO4
     | 1 << virtio::F_VERSION_1;
-/// Buffers for packets to the guest.
-const RX_SLOTS: usize = 128;
+/// Buffers for packets to the guest; few, so that they stay in the caches.
+const RX_SLOTS: usize = 24;
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("vz hook: {what}"))
@@ -167,7 +167,8 @@ fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
 pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
     // Buffers for both directions; those from the guest are only used if its
     // memory cannot be shared.
-    let size = (SLOTS + (RX_SLOTS as u64 + u64::from(QUEUE)) * SLOT).next_multiple_of(1 << 14);
+    let slots = super::knob("NETD_VZ_SLOTS", RX_SLOTS).clamp(1, usize::from(QUEUE));
+    let size = (SLOTS + (slots as u64 + u64::from(QUEUE)) * SLOT).next_multiple_of(1 << 14);
     let fd = shared_memory(size)?;
     let service = mach::Service::new()?;
     let (rx_kicked, rx_kick) = os::signal()?;
@@ -178,7 +179,7 @@ pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
     hello.extend(MAGIC);
     hello.extend(FEATURES.to_le_bytes());
     hello.extend(size.to_le_bytes());
-    hello.extend((RX_SLOTS as u32).to_le_bytes());
+    hello.extend((slots as u32).to_le_bytes());
     hello.extend([0; 4]);
     hello.extend(service.name.as_bytes());
     assert!(hello.len() < 96);

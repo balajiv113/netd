@@ -14,10 +14,12 @@
 #include "netd_vz.h"
 
 enum { RXQ = 0, TXQ = 1, NEXT = 1, WRITE = 2, INDIRECT = 4, HEADER = 12 };
-// How long to look for more work before sleeping, and how long to keep the
-// framework from calling us at most.
-static const uint64_t SPIN_NS = 50 * 1000, TURN_NS = 5 * 1000 * 1000;
-static const size_t BATCH = 8;
+// How long to look for more work before sleeping: long enough for the next
+// request, but only briefly for BULK_NS after a large packet, as it takes a
+// fast core that the guest then needs. And how long to keep the framework from
+// calling us at most.
+static const uint64_t SPIN_NS = 50 * 1000, BULK_SPIN_NS = 5 * 1000, BULK_NS = 1000 * 1000, TURN_NS = 5 * 1000 * 1000;
+static const size_t BATCH = 8, LARGE = 16 << 10;
 
 struct desc {
     uint64_t addr;
@@ -93,8 +95,13 @@ API_AVAILABLE(macos(27.0))
     VZVirtioQueueElement *_held[NETD_VZ_QUEUE]; // packets that netd works on
     uint16_t _free[NETD_VZ_QUEUE];
     size_t _nfree;
-    VZVirtioQueueElement *_buffer; // the guest's next one
-    bool _turning;
+    // The guest's receive buffers. It offers up to 16 MB, so in their order
+    // each would have left the caches when its turn comes: 2 to 3 times slower
+    // here and for the guest. Its latest are those it has just worked with.
+    VZVirtioQueueElement *_buffers[NETD_VZ_QUEUE];
+    size_t _nbuffers;
+    uint64_t _bulk; // when the last large packet came by
+    bool _turning, _large; // there was a large packet in this round
 }
 
 static void warn(const char *what) { fprintf(stderr, "netd_vz: %s\n", what); }
@@ -294,7 +301,7 @@ static bool receive(int s, struct netd_vz_hello *h, int fds[4]) {
         if (_up) [_held[i] returnToQueue];
         _held[i] = nil;
     }
-    if (!_up) _buffer = nil;
+    while (!_up && _nbuffers > 0) _buffers[--_nbuffers] = nil;
     [self unmap];
 }
 
@@ -305,6 +312,7 @@ static bool receive(int s, struct netd_vz_hello *h, int fds[4]) {
     struct desc *table = (struct desc *)(void *)(_shared + NETD_VZ_TABLES) + (size_t)id * NETD_VZ_PARTS;
     size_t total = e.readBuffersByteCount, n = 0;
     if (total <= HEADER || total > NETD_VZ_SLOT) return false;
+    _large |= total >= LARGE;
     NSArray<NSData *> *parts = [e readBuffers];
     const uint8_t *ram = _ram.mutableBytes;
     bool named = ram && parts.count <= NETD_VZ_PARTS;
@@ -370,18 +378,24 @@ static bool receive(int s, struct netd_vz_hello *h, int fds[4]) {
     bool any = false;
     *full = false;
     for (size_t n = 1; ring_used(r, &id, &len); n++) {
-        if (!_buffer) _buffer = [_guest[RXQ] nextElement];
-        if (!_buffer) {
+        while (_nbuffers < NETD_VZ_QUEUE) {
+            VZVirtioQueueElement *e = [_guest[RXQ] nextElement];
+            if (!e) break;
+            _buffers[_nbuffers++] = e;
+        }
+        if (_nbuffers == 0) {
             *full = true;
             break;
         }
         ring_done(r);
         any = true;
         if (id >= _rxSlots) continue;
-        if (len > 0 && len <= NETD_VZ_SLOT && len <= _buffer.writeBuffersByteCount) {
-            [_buffer writeBuffer:_shared + NETD_VZ_SLOTS + (size_t)id * NETD_VZ_SLOT exactLength:len error:nil];
-            [_buffer returnToQueue];
-            _buffer = nil;
+        VZVirtioQueueElement *e = _buffers[_nbuffers - 1];
+        if (len > 0 && len <= NETD_VZ_SLOT && len <= e.writeBuffersByteCount) {
+            _large |= len >= LARGE;
+            [e writeBuffer:_shared + NETD_VZ_SLOTS + (size_t)id * NETD_VZ_SLOT exactLength:len error:nil];
+            [e returnToQueue];
+            _buffers[--_nbuffers] = nil;
         }
         ring_offer(r, (uint16_t)id);
         if (n % BATCH == 0) ring_publish(r);
@@ -405,12 +419,13 @@ static bool receive(int s, struct netd_vz_hello *h, int fds[4]) {
             any |= [self toGuest:&full];
             t = now();
             if (any) last = t;
+            if (_large) _bulk = t, _large = false;
             if (t - start > TURN_NS) {
                 // Lets the framework have its say.
                 dispatch_async(_queue, ^{ [self turn]; });
                 break;
             }
-            if (t - last > SPIN_NS) {
+            if (t - last > (t - _bulk < BULK_NS ? BULK_SPIN_NS : SPIN_NS)) {
                 // The guest notifies of new buffers and packets by itself.
                 more = ring_ask(&_ring[TXQ]);
                 more |= ring_ask(&_ring[RXQ]) && !full;
@@ -428,7 +443,8 @@ void *netd_vz_device_create(const char *path, const uint8_t mac[6]) {
         NetdVzCard *card = [NetdVzCard new];
         card->_path = @(path);
         card->_sock = -1;
-        card->_queue = dispatch_queue_create("netd_vz", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        // Any higher, and the guest's processors are moved to the slow cores.
+        card->_queue = dispatch_queue_create("netd_vz", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_DEFAULT, 0));
         // The framework does not keep its delegates.
         static NSMutableArray *cards;
         static dispatch_once_t once;
