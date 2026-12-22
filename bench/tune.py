@@ -26,16 +26,12 @@ GUEST = {
 # Options: huge (guest memory in huge pages), noinit (guest does not zero
 # pages on allocation), profile (in the first round), ringN (receive ring size).
 NETD = {
-    "1q": (1, {}, "profile", ["plain"], 2),
-    "rcv512k": (1, {"NETD_RCVBUF": "524288"}, "", ["plain"], 2),
-    "rcv1m": (1, {"NETD_RCVBUF": "1048576"}, "", ["plain"], 2),
-    "rcv2m": (1, {"NETD_RCVBUF": "2097152"}, "", ["plain"], 2),
-    "inflight512k": (1, {"NETD_MAX_INFLIGHT": "524288"}, "", ["plain"], 2),
-    "snd256k": (1, {"NETD_SNDBUF": "262144"}, "", ["plain"], 2),
-    "snd1m": (1, {"NETD_SNDBUF": "1048576"}, "", ["plain"], 2),
-    "ring256": (1, {}, "ring256", ["plain"], 2),
-    "ring256-rcv1m": (1, {"NETD_RCVBUF": "1048576"}, "ring256", ["plain"], 2),
+    "1q": (1, {}, "", ["plain"], 2),
     "huge": (1, {}, "huge", ["plain"], 2),
+    "noinit": (1, {}, "noinit", ["plain"], 2),
+    "huge-noinit": (1, {}, "huge noinit profile", ["plain"], 2),
+    "2q": (2, {}, "", ["plain"], 2),
+    "2q-huge-noinit": (2, {}, "huge noinit profile", ["plain"], 2),
 }
 ROUNDS = 2
 MEM = "memory-backend-memfd,id=mem,size=2048M,share=on"
