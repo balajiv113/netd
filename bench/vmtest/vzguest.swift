@@ -35,7 +35,7 @@ let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: a[1]))
 boot.initialRamdiskURL = URL(fileURLWithPath: a[2])
 boot.commandLine = a[3]
 c.bootLoader = boot
-c.cpuCount = 2
+c.cpuCount = Int(ProcessInfo.processInfo.environment["VCPUS"] ?? "") ?? 2
 c.memorySize = 1 << 30
 if a[6] == "hook" {
     let mac = a[4].split(separator: ":").compactMap { UInt8($0, radix: 16) }

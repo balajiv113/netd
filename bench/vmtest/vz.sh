@@ -6,6 +6,7 @@
 # With ROUNDS=n one guest measures speeds n times, and nothing else is tested.
 # NETD is another build to test.
 # LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
+# VCPUS (2) is the size of the guests, APPEND goes to their command line.
 # KERNEL is an uncompressed arm64 kernel with virtio-pci, -net and -console.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -41,7 +42,7 @@ NETD_STATS=1 "${NETD:-$N/netd}" $([ $LINK = hook ] && O=--net-vz || O=--net-dgra
   --forward 127.0.0.1:15302=192.168.5.16:7000 >"$W/netd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 guest() { # role mac
-  exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}" \
+  exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}" \
     "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" >"$W/$1.log" 2>&1
 }
 [ -n "${ROUNDS:-}" ] || { guest b 52:54:00:00:00:0b & PIDS+=($!); }
