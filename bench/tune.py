@@ -26,14 +26,13 @@ GUEST = {
 # Options: huge (guest memory in huge pages), noinit (guest does not zero
 # pages on allocation), profile (in the first round), ringN (receive ring size).
 NETD = {
-    "1q": (1, {}, "", ["plain"], 2),
-    "huge": (1, {}, "huge", ["plain"], 2),
-    "noinit": (1, {}, "noinit", ["plain"], 2),
-    "huge-noinit": (1, {}, "huge noinit profile", ["plain"], 2),
-    "2q": (2, {}, "", ["plain"], 2),
-    "2q-huge-noinit": (2, {}, "huge noinit profile", ["plain"], 2),
+    "1q": (1, {}, "", ["plain"], 4),
+    "rcv1m": (1, {"NETD_RCVBUF": "1048576"}, "", ["plain"], 4),
+    "huge": (1, {}, "huge", ["plain"], 4),
+    "huge-rcv1m": (1, {"NETD_RCVBUF": "1048576"}, "huge", ["plain"], 4),
 }
 ROUNDS = 2
+PIN = ["taskset", "-c", "0,1"]
 MEM = "memory-backend-memfd,id=mem,size=2048M,share=on"
 
 
@@ -136,6 +135,8 @@ def main():
     # The sizes to try must not hit the system's limit for fixed ones.
     subprocess.run(["sudo", "sysctl", "-w", "net.core.rmem_max=8388608", "net.core.wmem_max=8388608"], check=True)
     server = subprocess.Popen(["iperf3", "-s", "-p", "5201"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Both ends on as many CPUs as the guest has.
+    pinned = subprocess.Popen(PIN + ["iperf3", "-s", "-p", "5203"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     nb = subprocess.Popen([BIN / "nbench", "server", f"0.0.0.0:{NBENCH_PORT}"])
     args = type("Args", (), {"vcpus": 2, "secs": SECS})
     results = {}
@@ -147,8 +148,9 @@ def main():
     try:
         for t, extra in TESTS.items():
             for _ in range(2):
-                out = subprocess.run(["taskset", "-c", "0,1"] + run.iperf_args("127.0.0.1", 5201, extra, SECS), capture_output=True, text=True)
-                note("host loopback", t, run.iperf_gbps(out.stdout))
+                for name, port, pin in (("host", 5201, []), ("host, 2 CPUs", 5203, PIN)):
+                    out = subprocess.run(pin + run.iperf_args("127.0.0.1", port, extra, SECS), capture_output=True, text=True)
+                    note(name, t, run.iperf_gbps(out.stdout))
         for rnd, (name, (queues, env, options, settings, repeats)) in [(r, x) for r in range(ROUNDS) for x in NETD.items()]:
             procs = []
             c = run.NetdNet(procs)
@@ -201,6 +203,7 @@ def main():
                     overlay.unlink(missing_ok=True)
     finally:
         server.terminate()
+        pinned.terminate()
         nb.terminate()
     for name, r in results.items():
         print(name.ljust(26), *(f"{k}={'/'.join(map(str, v))}" for k, v in r.items()))
