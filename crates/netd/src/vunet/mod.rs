@@ -87,9 +87,12 @@ const DISCARD_BYTES: usize = 128 << 10;
 const DISCARD_ACKS: u32 = 16;
 /// Delay before the first acknowledgment-less retransmission.
 const RTO: Duration = Duration::from_millis(300);
+/// The same once connected: the guest is microseconds away, and what is sent
+/// again too early is a single packet.
+const DATA_RTO: Duration = Duration::from_millis(20);
 const MAX_RTO: Duration = Duration::from_secs(5);
 const SYN_TRIES: u32 = 6;
-const FAST_TICK: Duration = Duration::from_millis(100);
+const FAST_TICK: Duration = Duration::from_millis(10);
 const SLOW_TICK: Duration = Duration::from_secs(5);
 const UDP_IDLE: Duration = Duration::from_secs(90);
 const MAX_TCP: usize = 16384;
@@ -361,6 +364,8 @@ struct Tcp {
     /// The socket's peek offset does not match snd_nxt.
     peek_fix: bool,
     dupacks: u32,
+    /// The guest has dropped data that was within its window.
+    refused: bool,
     /// Retransmitting until this is acknowledged, with this many packets in
     /// flight at most.
     recover: Option<u32>,
@@ -406,6 +411,7 @@ impl Tcp {
             discard_acks: 0,
             peek_fix: true, // off until it is set once
             dupacks: 0,
+            refused: false,
             recover: None,
             burst: 1,
             sent_at: now,
@@ -457,14 +463,16 @@ impl Tcp {
         self.readable = true;
         self.peek_fix = true;
         self.dupacks = 0;
+        self.refused = false;
     }
 
-    /// Handles acknowledgment number and window of a segment.
-    fn on_ack(&mut self, s: &wire::Seg, len: usize, now: Instant) {
+    /// Handles acknowledgment number and window of a segment. Returns true if
+    /// it reveals that the guest has refused data.
+    fn on_ack(&mut self, s: &wire::Seg, len: usize, now: Instant) -> bool {
         let acked = s.ack.wrapping_sub(self.snd_una);
         if acked > self.snd_max.wrapping_sub(self.snd_una) {
             self.need |= NEED_ACK;
-            return;
+            return false;
         }
         let wnd = u32::from(s.wnd) << if s.flags & SYN != 0 { 0 } else { self.scale };
         if acked > 0 {
@@ -490,7 +498,7 @@ impl Tcp {
             self.discard += data;
             self.discard_acks += 1;
             self.dupacks = 0;
-            self.rto = RTO;
+            self.rto = DATA_RTO;
             self.tries = 0;
             self.sent_at = now;
         } else if len == 0 && s.flags & (SYN | FIN) == 0 && wnd == self.snd_wnd && self.inflight() > 0 {
@@ -502,6 +510,24 @@ impl Tcp {
             }
         }
         self.snd_wnd = wnd;
+        // Linux drops what exceeds its receive buffer even within the window,
+        // and then closes the window without acknowledging the data. Nothing
+        // else tells: the window is used up, so no later packets would cause
+        // duplicate acknowledgments. (Rounding may take back less than a unit.)
+        let inflight = self.inflight();
+        if inflight == 0 {
+            self.refused = false;
+            return false;
+        }
+        if wnd == 0 {
+            return !std::mem::replace(&mut self.refused, true);
+        }
+        let shrunk = self.recover.is_none() && wnd.saturating_add(1 << self.scale) <= inflight;
+        let news = shrunk && !self.refused;
+        if shrunk || self.refused {
+            self.rewind();
+        }
+        news
     }
 
     /// Writes the backlog to the host socket; collects finished descriptors.
@@ -654,6 +680,8 @@ struct Stats {
     rx_irqs: u64,
     window_full: u64,
     retransmits: u64,
+    /// Times the guest had no room for data within its window.
+    refused: u64,
     /// Packets copied to other guests, and those dropped for lack of buffers.
     fwd_pkts: u64,
     fwd_bytes: u64,
@@ -1487,7 +1515,9 @@ impl Dev {
             }
             _ => {}
         }
-        c.on_ack(s, len, now);
+        if c.on_ack(s, len, now) {
+            self.stats.refused += 1;
+        }
         mark(&mut self.work, tok, c);
         if len == 0 && !fin {
             // Keepalives sit just below the window and want an answer.

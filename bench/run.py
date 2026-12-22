@@ -542,9 +542,10 @@ def guest_to_guest(c, tag, g, args, res):
         _, out, _ = g.run(["timeout", "60", "/usr/local/bin/nbench", "rr", f"{PEER_IP}:{NBENCH_PORT}", "20000"], timeout=80)
         res["g2g_rr"] = json.loads(out)
         log(f"[{tag}] g2g_rr: {res['g2g_rr']}")
-        peer.cmd("guest-shutdown", timeout=5)
-    except TimeoutError:
-        pass  # guest-shutdown does not always answer
+        try:
+            peer.cmd("guest-shutdown", timeout=5)
+        except (TimeoutError, ConnectionError):
+            pass  # does not always answer before it is gone
     finally:
         overlay.unlink(missing_ok=True)
 

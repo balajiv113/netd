@@ -432,6 +432,68 @@ fn zero_window_is_probed_and_resumes() {
     });
 }
 
+/// Sends more than the guest's window, of which it drops everything after the
+/// first packet; returns the guest once netd has filled the window.
+fn dropped_tail() -> (Guest, Peer, TcpStream, Vec<u8>) {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    p.wnd = 800; // 102400 bytes, less than the host socket's buffer
+    p.send(&mut g, ACK, &[], &[]);
+    g.run();
+    let data = pattern(400_000);
+    s.write_all(&data).unwrap();
+    let mut seen = 0;
+    g.until(|g| {
+        for q in g.recv() {
+            let (t, d) = q.tcp();
+            if t.seq == p.ack && p.data.is_empty() {
+                p.data.extend_from_slice(d);
+                p.ack = p.ack.wrapping_add(d.len() as u32);
+            }
+            seen += d.len();
+        }
+        (seen == 102_400).then_some(())
+    });
+    (g, p, s, data)
+}
+
+fn finish(mut g: Guest, mut p: Peer, data: &[u8]) -> Guest {
+    g.until(|g| {
+        p.receive(g, || false);
+        (p.data.len() >= data.len()).then_some(())
+    });
+    assert!(p.data == data);
+    g
+}
+
+#[test]
+fn refused_data_is_resent_when_the_window_reopens() {
+    let (mut g, mut p, _s, data) = dropped_tail();
+    // No room for the rest, reported along with what was taken.
+    p.wnd = 0;
+    p.send(&mut g, ACK, &[], &[]);
+    g.run();
+    assert_eq!(g.dev.stats.refused, 1);
+    // Smaller than what is in flight by netd's count.
+    p.wnd = 250;
+    p.send(&mut g, ACK, &[], &[]);
+    g.run();
+    let first = g.recv().first().map(|q| q.tcp().0.seq);
+    assert_eq!(first, Some(p.ack), "must not wait for the timer");
+    let g = finish(g, p, &data);
+    assert_eq!(g.dev.stats.refused, 1);
+}
+
+#[test]
+fn silent_loss_of_the_tail_is_repaired_quickly() {
+    let (mut g, mut p, _s, data) = dropped_tail();
+    let start = Instant::now();
+    p.send(&mut g, ACK, &[], &[]);
+    let g = finish(g, p, &data);
+    assert!(g.dev.stats.retransmits > 0);
+    assert!(start.elapsed() < RTO, "{:?}", start.elapsed());
+}
+
 #[test]
 fn refuses_closed_ports_and_host_loopback() {
     let mut g = Guest::new(ALL, vec![]);
