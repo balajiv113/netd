@@ -619,6 +619,20 @@ fn refused_data_is_resent_when_the_window_reopens() {
     assert_eq!(g.dev.stats.refused, 1);
 }
 
+/// The guest refuses data and opens its window again, but that report comes
+/// first, on another queue: netd has to ask.
+#[test]
+fn asks_about_a_window_closed_on_unacknowledged_data() {
+    let (mut g, mut p, _s, data) = dropped_tail();
+    p.wnd = 0;
+    p.send(&mut g, ACK, &[], &[]);
+    p.wnd = 800;
+    let probe = p.ack.wrapping_sub(1);
+    g.until(|g| g.recv().iter().any(|q| q.tcp().0.seq == probe).then_some(()));
+    p.send(&mut g, ACK, &[], &[]);
+    finish(g, p, &data);
+}
+
 /// The guest once offered far more than it does after refusing data, so the
 /// reserve is larger than its window.
 #[test]

@@ -1367,6 +1367,11 @@ impl Dev {
             } else if c.snd_una != c.snd_max {
                 self.stats.retransmits += 1;
                 c.rewind();
+                if c.snd_wnd == 0 {
+                    // Nothing can be sent. The guest may have opened the
+                    // window and the report been overtaken by an older one.
+                    c.need |= NEED_PROBE;
+                }
             } else if c.snd_wnd == 0 && c.readable {
                 c.need |= NEED_PROBE;
             } else {
