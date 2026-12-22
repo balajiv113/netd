@@ -573,6 +573,61 @@ fn refused_data_is_resent_when_the_window_reopens() {
     assert_eq!(g.dev.stats.refused, 1);
 }
 
+/// Downloads `total` bytes to a guest that offers more room than it has;
+/// returns how often it had to refuse data.
+fn overcommitted(no_reserve: bool, total: usize) -> usize {
+    const WINDOW: usize = 4000 << 7;
+    const ROOM: usize = 400_000;
+    let mut g = Guest::new(ALL, vec![]);
+    g.dev.no_reserve = no_reserve;
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    p.wnd = 4000;
+    p.send(&mut g, ACK, &[], &[]);
+    let data = pattern(total);
+    let d = data.clone();
+    let writer = std::thread::spawn(move || {
+        s.write_all(&d).unwrap();
+        s
+    });
+    let (mut unread, mut refusals, mut closed) = (0usize, 0, false);
+    g.until(|g| {
+        for q in g.recv() {
+            let (t, d) = q.tcp();
+            if d.is_empty() || t.seq != p.ack {
+                continue;
+            }
+            if unread + d.len() > ROOM {
+                refusals += usize::from(!closed);
+                closed = true;
+                p.wnd = 0;
+            } else if !closed {
+                unread += d.len();
+                p.data.extend_from_slice(d);
+                p.ack = p.ack.wrapping_add(d.len() as u32);
+                p.wnd = ((WINDOW - unread) >> 7) as u16;
+            }
+            p.send(g, ACK, &[], &[]);
+        }
+        // The application reads a little, slower than the data comes.
+        unread = unread.saturating_sub(50_000);
+        if !closed || unread < ROOM / 2 {
+            closed = false;
+            p.wnd = ((WINDOW - unread) >> 7) as u16;
+            p.send(g, ACK, &[], &[]);
+        }
+        (p.data.len() == total).then_some(())
+    });
+    assert!(p.data == data);
+    drop(writer.join().unwrap());
+    refusals
+}
+
+#[test]
+fn part_of_the_window_stays_unused_after_refusals() {
+    let (without, with) = (overcommitted(true, 20_000_000), overcommitted(false, 20_000_000));
+    assert!(with <= 10 && with * 3 < without, "{with} refusals, {without} without a reserve");
+}
+
 #[test]
 fn silent_loss_of_the_tail_is_repaired_quickly() {
     let (mut g, mut p, _s, data) = dropped_tail();

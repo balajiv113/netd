@@ -27,11 +27,9 @@ GUEST = {
 # pages on allocation), profile (in the first round).
 NETD = {
     "1q": (1, {}, "profile", list(GUEST), 2),
-    "1q-writers0": (1, {"NETD_WRITERS": "0"}, "", ["plain"], 2),
+    "1q-noreserve": (1, {"NETD_NO_RESERVE": "1"}, "", ["plain"], 2),
     "1q-writers2": (1, {"NETD_WRITERS": "2"}, "", ["plain"], 2),
-    "1q-quiet0": (1, {"NETD_QUIET": "0"}, "", ["plain"], 2),
-    "1q-lateirq": (1, {"NETD_LATE_IRQ": "1"}, "", ["plain"], 2),
-    "1q-huge": (1, {}, "huge", ["plain"], 2),
+    "1q-rx1m": (1, {"NETD_RX_BATCH": "1047680"}, "", ["plain"], 2),
     "2q": (2, {}, "", ["plain"], 2),
 }
 ROUNDS = 2
@@ -87,6 +85,9 @@ def profile_one(g, tag, t, extra):
             rep = ["sudo", "perf", "report", "-i", "/tmp/perf.data", "--stdio", "--no-children", "-g", "none", "--percent-limit", "0.3"]
             for keys in ("comm", "comm,sym"):
                 f.write(subprocess.run(rep + ["--sort", keys], capture_output=True, text=True).stdout)
+            f.write("\n== netd alone\n")
+            alone = [a if a != "0.3" else "0.05" for a in rep] + ["--comm", "vring_worker,netd-writer", "--sort", "sym"]
+            f.write(subprocess.run(alone, capture_output=True, text=True).stdout)
             f.write("\n== guest\n")
             for keys in ("cpu,comm", "cpu,comm,sym"):
                 f.write(g.run(f"perf report -i /tmp/p.data --stdio --no-children -g none --percent-limit 0.7 --sort {keys} 2>/dev/null",

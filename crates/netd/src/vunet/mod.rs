@@ -107,6 +107,8 @@ const RTO: Duration = Duration::from_millis(300);
 /// The same once connected: the guest is microseconds away, and what is sent
 /// again too early is a single packet.
 const DATA_RTO: Duration = Duration::from_millis(20);
+/// How often the unused part of a guest's window gets smaller again.
+const RESERVE_DECAY: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(5);
 const SYN_TRIES: u32 = 6;
 const FAST_TICK: Duration = Duration::from_millis(10);
@@ -408,6 +410,11 @@ struct Tcp {
     dupacks: u32,
     /// The guest has dropped data that was within its window.
     refused: bool,
+    /// Largest window seen, the part of it that stays unused since the guest
+    /// has refused data, and when that last changed.
+    max_wnd: u32,
+    reserve: u32,
+    reserved_at: Instant,
     /// Retransmitting until this is acknowledged, with this many packets in
     /// flight at most.
     recover: Option<u32>,
@@ -468,6 +475,9 @@ impl Tcp {
             peek_fix: true, // off until it is set once
             dupacks: 0,
             refused: false,
+            max_wnd: 0,
+            reserve: 0,
+            reserved_at: now,
             recover: None,
             burst: 1,
             sent_at: now,
@@ -582,6 +592,11 @@ impl Tcp {
             wnd = wnd.max(edge.wrapping_sub(self.snd_una).min(1 << 30));
         }
         self.snd_wnd = wnd;
+        self.max_wnd = self.max_wnd.max(wnd);
+        if self.reserve > 0 && now.saturating_duration_since(self.reserved_at) >= RESERVE_DECAY {
+            self.reserve -= self.reserve.div_ceil(8);
+            self.reserved_at = now;
+        }
         // Linux drops what exceeds its receive buffer even within the window,
         // and then closes the window without acknowledging the data. Nothing
         // else tells: the window is used up, so no later packets would cause
@@ -592,14 +607,28 @@ impl Tcp {
             return false;
         }
         if wnd == 0 {
-            return !std::mem::replace(&mut self.refused, true);
+            let news = !std::mem::replace(&mut self.refused, true);
+            if news {
+                self.keep_reserve(now);
+            }
+            return news;
         }
         let shrunk = self.recover.is_none() && !self.mixed && wnd.saturating_add(1 << self.scale) <= inflight;
         let news = shrunk && !self.refused;
+        if news {
+            self.keep_reserve(now);
+        }
         if shrunk || self.refused {
             self.rewind();
         }
         news
+    }
+
+    /// Leaves more of the window unused: the guest needs more memory for the
+    /// data than it has allowed for, and every refusal interrupts the stream.
+    fn keep_reserve(&mut self, now: Instant) {
+        self.reserve = (2 * self.reserve).max(self.max_wnd / 16).min(self.max_wnd / 8 * 3);
+        self.reserved_at = now;
     }
 
     /// Writes the backlog to the host socket; collects finished descriptors.
@@ -905,6 +934,7 @@ struct Dev {
     max_inflight: usize,
     ack_bytes: usize,
     late_irq: bool,
+    no_reserve: bool,
     next_tok: u64,
     next_port: u16,
     /// Queue pair that got the last forwarded connection.
@@ -1002,6 +1032,7 @@ impl Dev {
             rx_batch: knob("NETD_RX_BATCH", RX_BATCH),
             max_inflight: knob("NETD_MAX_INFLIGHT", usize::MAX),
             ack_bytes: knob("NETD_ACK_BYTES", 0),
+            no_reserve: knob("NETD_NO_RESERVE", 0) != 0,
             late_irq: knob("NETD_LATE_IRQ", 0) != 0,
             next_tok: 1,
             next_port: 0,
@@ -1869,6 +1900,9 @@ impl Dev {
         }
         if c.on_ack(s, len, now) {
             self.stats.refused += 1;
+            if self.no_reserve {
+                c.reserve = 0;
+            }
         }
         mark(&mut self.work, tok, c);
         if len == 0 && !fin {
@@ -2303,13 +2337,18 @@ impl Dev {
             return Ok(true);
         }
         let inflight = c.inflight() as usize;
-        let room = (c.snd_wnd as usize).min(self.max_inflight).saturating_sub(inflight);
+        let mss = c.mss;
+        let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
+        let wnd = c.snd_wnd as usize;
+        let mut room = wnd.saturating_sub(c.reserve as usize).min(self.max_inflight).saturating_sub(inflight);
+        if inflight == 0 {
+            // Its acknowledgment brings the next look at the window.
+            room = room.max(wnd.min(packet));
+        }
         if room == 0 || (room < c.mss && inflight > 0) {
             self.stats.window_full += 1;
             return Ok(true); // the next acknowledgment brings it back
         }
-        let mss = c.mss;
-        let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
         let mut want = room.min(self.rx_batch);
         if c.recover.is_some() {
             want = want.min(c.burst.saturating_mul(packet).saturating_sub(inflight));
