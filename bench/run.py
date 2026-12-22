@@ -9,6 +9,9 @@ identical QEMU settings except networking, then runs:
   fwd1          iperf3 host -> guest service through the port forward
   rr            nbench 64-byte request/response latency (guest -> host)
   crr           nbench connections per second (guest -> host)
+  g2g1 / g2g4   iperf3 guest -> second guest, 1 / 4 streams (contenders with a
+                guest-to-guest path only; the second guest is up only for these)
+  g2g_rr        nbench latency between the guests
 
 "native" runs the same clients on the host against host loopback;
 "native-cpu" does the same with clients and servers pinned to as many host
@@ -34,6 +37,8 @@ ROOT = Path(__file__).resolve().parent.parent
 W = ROOT / "bench" / "work"
 BIN = ROOT / "target" / "release"
 MAC = "52:54:00:12:34:56"
+PEER_MAC = "52:54:00:12:34:57"
+PEER_IP = "192.168.5.16"
 FWD_HOST_PORT = 15301
 GUEST_IPERF_PORT = 5301
 NBENCH_PORT = 7000
@@ -42,8 +47,8 @@ TAP = "nbtap0"
 ARGS_VCPUS = 2
 NATIVE_CPU_IPERF_PORT = 5202
 NATIVE_CPU_NBENCH_PORT = 7001
-ALL = ["native", "native-cpu", "guest-lo", "tap-vhost", "slirp", "gvproxy", "passt", "passt-vu", "netd"]
-NETD = ["netd"]
+ALL = ["native", "native-cpu", "guest-lo", "tap-vhost", "slirp", "gvproxy", "passt", "passt-vu", "netd", "netd-net"]
+NETD = ["netd", "netd-net"]
 BASELINE = Path(__file__).resolve().parent / "baseline" / "linux-kvm.json"
 
 
@@ -187,6 +192,10 @@ class Contender:
 
     def qemu_net(self):
         return []
+
+    def peer_net(self):
+        """QEMU arguments for a second guest at PEER_IP on the same network, if supported."""
+        return None
 
     def guest_setup(self, g):
         pass
@@ -367,6 +376,43 @@ class Netd(Contender):
         return "127.0.0.1", FWD_HOST_PORT
 
 
+class NetdNet(Contender):
+    """netd is the guest's network card (vhost-user-net); no guest agent.
+    netd-net@SYSCTLS@NETD_ARGS: guest sysctls to set, and netd arguments."""
+    name = "netd-net"
+    bin = BIN
+    host_ip = "192.168.5.2"
+    mtu_note = "65520 (agentless, vhost-user-net, unprivileged)"
+
+    def start_backend(self):
+        socks = [W / "netd-net.sock", W / "netd-net-peer.sock"]
+        argv = [self.bin / "netd", "--forward", f"127.0.0.1:{FWD_HOST_PORT}={GUEST_IPERF_PORT}"]
+        for s in socks:
+            s.unlink(missing_ok=True)
+            argv += ["--vhost-user-net", s]
+        self.spawn(argv + variant_args(self.variant, 1), "netd", env={"NETD_STATS": "1"})
+        for s in socks:
+            wait_path(s)
+
+    def net(self, sock, mac):
+        return ["-chardev", f"socket,id=c0,path={W}/{sock}", "-netdev", "vhost-user,id=n0,chardev=c0",
+                "-device", f"virtio-net-pci,netdev=n0,mac={mac},rx_queue_size=1024,tx_queue_size=1024"]
+
+    def qemu_net(self):
+        return self.net("netd-net.sock", MAC)
+
+    def peer_net(self):
+        return self.net("netd-net-peer.sock", PEER_MAC)
+
+    def guest_setup(self, g):
+        guest_wait_ipv4(g)
+        for a in variant_args(self.variant, 0):
+            g.run(["sysctl", "-w", a])
+
+    def setup_forward(self, g):
+        return "127.0.0.1", FWD_HOST_PORT
+
+
 class NetdBase(Netd):
     """netd built from the workflow's base_ref (target/base), for A/B runs."""
     name = "netd-base"
@@ -390,7 +436,7 @@ class GuestLo(Contender):
         raise RuntimeError("not applicable")
 
 
-CLASSES = {c.name: c for c in [TapVhost, Slirp, Gvproxy, Passt, PasstVU, Netd, NetdBase, GuestLo]}
+CLASSES = {c.name: c for c in [TapVhost, Slirp, Gvproxy, Passt, PasstVU, Netd, NetdNet, NetdBase, GuestLo]}
 
 
 def iperf_gbps(js):
@@ -460,6 +506,49 @@ def run_native(args, pin=None):
     return res
 
 
+def boot(c, tag, net, args):
+    """Starts a guest from the base image; returns (process, guest agent, overlay)."""
+    overlay = W / f"{tag}.qcow2"
+    overlay.unlink(missing_ok=True)
+    sh(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", "base.qcow2", overlay])
+    qga_path = W / f"{tag}-qga.sock"
+    qga_path.unlink(missing_ok=True)
+    qp = c.spawn([
+        "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", str(args.vcpus),
+        "-m", "2048", "-nodefaults", "-display", "none",
+        "-object", "memory-backend-memfd,id=mem,size=2048M,share=on", "-numa", "node,memdev=mem",
+        "-drive", f"file={overlay},if=virtio,cache=unsafe",
+        "-chardev", f"socket,id=qga0,path={qga_path},server=on,wait=off",
+        "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+        "-serial", f"file:{W}/{tag}-console.log",
+    ] + net, f"{tag}-qemu")
+    wait_path(qga_path)
+    g = QGA(qga_path)
+    g.wait(proc=qp, console=W / f"{tag}-console.log")
+    return qp, g, overlay
+
+
+def guest_to_guest(c, tag, g, args, res):
+    _, peer, overlay = boot(c, f"{tag}-peer", c.peer_net(), args)
+    try:
+        c.guest_setup(peer)
+        peer.run(f"iperf3 -s -D -p 5201 && (nohup /usr/local/bin/nbench server 0.0.0.0:{NBENCH_PORT} >/dev/null 2>&1 &)")
+        time.sleep(0.5)
+        for t, extra in {"g2g1": [], "g2g4": ["-P", "4"]}.items():
+            _, out, err = g.run(["timeout", "-k", "5", str(args.secs + 20)] + iperf_args(PEER_IP, 5201, extra, args.secs),
+                                timeout=args.secs + 40, check=False)
+            res[t] = iperf_gbps(out or err)
+            log(f"[{tag}] {t}: {res[t]}")
+        _, out, _ = g.run(["timeout", "60", "/usr/local/bin/nbench", "rr", f"{PEER_IP}:{NBENCH_PORT}", "20000"], timeout=80)
+        res["g2g_rr"] = json.loads(out)
+        log(f"[{tag}] g2g_rr: {res['g2g_rr']}")
+        peer.cmd("guest-shutdown", timeout=5)
+    except TimeoutError:
+        pass  # guest-shutdown does not always answer
+    finally:
+        overlay.unlink(missing_ok=True)
+
+
 def run_contender(name, args):
     procs = []
     # "netd@--spin-us,0@--busy-poll-us,0" adds (comma-separated) netd-agent
@@ -468,27 +557,11 @@ def run_contender(name, args):
     c = CLASSES[base](procs, variant)
     tag = re.sub(r"[^A-Za-z0-9_.-]", "_", name)  # QEMU options split on commas
     c.name = tag
-    overlay = W / f"{tag}.qcow2"
-    overlay.unlink(missing_ok=True)
-    sh(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", "base.qcow2", overlay])
-    qga_path = W / f"{tag}-qga.sock"
-    qga_path.unlink(missing_ok=True)
+    overlay = None
     res = {"mtu": c.mtu_note}
     try:
         c.start_backend()
-        qemu = [
-            "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", str(args.vcpus),
-            "-m", "2048", "-nodefaults", "-display", "none",
-            "-object", "memory-backend-memfd,id=mem,size=2048M,share=on", "-numa", "node,memdev=mem",
-            "-drive", f"file={overlay},if=virtio,cache=unsafe",
-            "-chardev", f"socket,id=qga0,path={qga_path},server=on,wait=off",
-            "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
-            "-serial", f"file:{W}/{tag}-console.log",
-        ] + c.qemu_net()
-        qp = c.spawn(qemu, f"{tag}-qemu")
-        wait_path(qga_path)
-        g = QGA(qga_path)
-        g.wait(proc=qp, console=W / f"{tag}-console.log")
+        qp, g, overlay = boot(c, tag, c.qemu_net(), args)
         log(f"[{name}] guest up")
         c.guest_setup(g)
         pids = {"qemu": qp.pid}
@@ -534,6 +607,12 @@ def run_contender(name, args):
             res["fwd1"] = None
             res["fwd1_error"] = str(e)[:300]
         log(f"[{name}] fwd1: {res['fwd1']}")
+        if c.peer_net():
+            try:
+                guest_to_guest(c, tag, g, args, res)
+            except Exception as e:
+                res["g2g_error"] = str(e)[:300]
+                log(f"[{name}] guest-to-guest FAILED: {e}")
         try:
             _, out, _ = g.run("cat /var/log/netd-agent.log 2>/dev/null; echo ---; dmesg | tail -50", timeout=20, check=False)
             (W / f"{tag}-guest.log").write_text(out)
@@ -556,7 +635,8 @@ def run_contender(name, args):
                 p.kill()
         if hasattr(c, "cleanup"):
             c.cleanup()
-        overlay.unlink(missing_ok=True)
+        if overlay:
+            overlay.unlink(missing_ok=True)
     return res
 
 
@@ -573,8 +653,8 @@ def report(results):
     pin = results.get("native-cpu", {})
     lines = [
         ("Percentages: of native" + (" / of native-cpu" if pin else "") + "\n"),
-        "| contender | up1 Gbps | down1 Gbps | up4 Gbps | down4 Gbps | fwd1 Gbps | rr p50 µs | crr conn/s | host helper CPU (up1) | guest busy cores up1 / down1 | link MTU |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| contender | up1 Gbps | down1 Gbps | up4 Gbps | down4 Gbps | fwd1 Gbps | rr p50 µs | crr conn/s | g2g1 / g2g4 Gbps | g2g rr p50 µs | host helper CPU (up1) | guest busy cores up1 / down1 | link MTU |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, r in results.items():
         cells = [name]
@@ -584,6 +664,9 @@ def report(results):
         rr, crr = r.get("rr") or {}, r.get("crr") or {}
         cells.append(str(rr.get("p50_us", "fail" if not name.startswith("native") or not rr else "")))
         cells.append(str(crr.get("conn_per_sec", "fail")))
+        g2g = [fmt(r.get(t), nat.get(n), pin.get(n)) for t, n in (("g2g1", "up1"), ("g2g4", "up4")) if t in r]
+        cells.append(" / ".join(g2g) or ("fail" if "g2g_error" in r else ""))
+        cells.append(str((r.get("g2g_rr") or {}).get("p50_us", "")))
         cpu = r.get("up1_cpu") or {}
         helpers = {k: v for k, v in cpu.items() if k != "qemu"}
         cells.append(", ".join(f"{k} {v}" for k, v in helpers.items()) + (f"; qemu {cpu['qemu']}" if "qemu" in cpu else ""))
@@ -599,6 +682,7 @@ def main():
                     help="default: native and netd, so percentages compare against the same runner; other contenders "
                          "come from the frozen baseline ('all' = rerun everything); "
                          "netd@AGENT_ARGS@NETD_ARGS (comma-separated) adds netd-agent / netd arguments; "
+                         "netd-net@SYSCTLS@NETD_ARGS sets guest sysctls / adds netd arguments; "
                          "netd-base runs the build in target/base (the workflow's base_ref)")
     ap.add_argument("--baseline", default=str(BASELINE), help="frozen results merged into the report ('' = none)")
     ap.add_argument("--secs", type=int, default=10)

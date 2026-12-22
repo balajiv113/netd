@@ -1,0 +1,654 @@
+//! Drives the device through real virtqueues with a scripted guest.
+
+use super::*;
+use std::io::{Read, Write};
+use std::net::{TcpStream, UdpSocket};
+use vhost_user_backend::VringT;
+
+const QSIZE: u16 = 256;
+const BUF: u64 = 4096;
+const RX_BUFS: u64 = 0x10_0000;
+const TX_BUFS: u64 = 0x100_0000;
+const TX_SLOT: u64 = 0x1_0000 + 256;
+const GUEST_MAC: Mac = [0x52, 0x54, 0, 1, 2, 3];
+const HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 2);
+const GUEST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 15);
+const ALL: u32 = 1 << vn::VIRTIO_NET_F_CSUM
+    | 1 << vn::VIRTIO_NET_F_GUEST_CSUM
+    | 1 << vn::VIRTIO_NET_F_GUEST_TSO4
+    | 1 << vn::VIRTIO_NET_F_HOST_TSO4
+    | 1 << vn::VIRTIO_NET_F_MRG_RXBUF;
+
+struct Guest {
+    dev: Dev,
+    mem: GuestMemoryAtomic<GuestMemoryMmap>,
+    vrings: Vec<VringRwLock>,
+    avail: [u16; 2],
+    used: [u16; 2],
+    /// TX descriptors given back so far.
+    tx_done: usize,
+}
+
+struct Packet {
+    vnet: [u8; VNET],
+    frame: Vec<u8>,
+}
+
+impl Packet {
+    fn tcp(&self) -> (wire::Seg, &[u8]) {
+        let ip = wire::parse_ip4(&self.frame[ETH..]).unwrap();
+        assert_eq!(ip.total + ETH, self.frame.len());
+        let t = &self.frame[ETH + ip.hlen..];
+        let s = wire::parse_tcp(t).unwrap();
+        // The checksum is complete, or the pseudo header's for NEEDS_CSUM.
+        let pseudo = wire::pseudo(ip.src, ip.dst, wire::PROTO_TCP, t.len());
+        if self.vnet[0] == 1 {
+            assert_eq!(wire::be16(t, 16), wire::fold(pseudo));
+        } else {
+            assert_eq!(wire::fold(wire::sum(pseudo, t)), 0xffff);
+        }
+        let hlen = s.hlen;
+        (s, &t[hlen..])
+    }
+}
+
+// Queue q: descriptors at q * 0x10000, avail ring at +0x4000, used at +0x8000.
+fn ring(q: usize) -> u64 {
+    0x1_0000 * (q as u64 + 1)
+}
+
+impl Guest {
+    fn new(features: u32, forwards: Forwards) -> Self {
+        Self::on(Net::new([GUEST]), 0, features, forwards)
+    }
+
+    fn on(net: Arc<Net>, index: usize, features: u32, forwards: Forwards) -> Self {
+        let cfg = Config {
+            gateway: HOST,
+            dns: Ipv4Addr::new(192, 168, 5, 3),
+            resolver: "127.0.0.1:53".parse().unwrap(),
+            aliases: vec![IpAddr::V4(HOST)],
+            busy_poll: Duration::ZERO,
+        };
+        let mut dev = Dev::new(&cfg, net, index, Arc::new(forwards)).unwrap();
+        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 64 << 20)]).unwrap());
+        dev.mem = Some(mem.clone());
+        dev.features = u64::from(features);
+        let vrings: Vec<_> = (0..2)
+            .map(|q| {
+                let v = VringRwLock::new(mem.clone(), 1024).unwrap();
+                v.set_queue_size(QSIZE);
+                v.set_queue_info(ring(q), ring(q) + 0x4000, ring(q) + 0x8000).unwrap();
+                v.set_queue_event_idx(true);
+                v.set_queue_ready(true);
+                v
+            })
+            .collect();
+        let mut g = Guest { dev, mem, vrings, avail: [0; 2], used: [0; 2], tx_done: 0 };
+        for i in 0..QSIZE {
+            g.post(RXQ, i, RX_BUFS + u64::from(i) * BUF, BUF as u32, 2);
+        }
+        g
+    }
+
+    fn post(&mut self, q: usize, id: u16, addr: u64, len: u32, flags: u16) {
+        let m = self.mem.memory();
+        let d = ring(q) + 16 * u64::from(id);
+        m.write_obj(addr, GuestAddress(d)).unwrap();
+        m.write_obj(len, GuestAddress(d + 8)).unwrap();
+        m.write_obj(flags, GuestAddress(d + 12)).unwrap();
+        let a = ring(q) + 0x4000;
+        m.write_obj(id, GuestAddress(a + 4 + 2 * u64::from(self.avail[q] % QSIZE))).unwrap();
+        self.avail[q] = self.avail[q].wrapping_add(1);
+        m.write_obj(self.avail[q], GuestAddress(a + 2)).unwrap();
+    }
+
+    fn used(&mut self, q: usize) -> Option<(u16, u32)> {
+        let m = self.mem.memory();
+        let u = ring(q) + 0x8000;
+        if m.read_obj::<u16>(GuestAddress(u + 2)).unwrap() == self.used[q] {
+            return None;
+        }
+        let e: u64 = m.read_obj(GuestAddress(u + 4 + 8 * u64::from(self.used[q] % QSIZE))).unwrap();
+        self.used[q] = self.used[q].wrapping_add(1);
+        Some((e as u16, (e >> 32) as u32))
+    }
+
+    fn run(&mut self) {
+        let v = self.vrings.clone();
+        self.dev.run(&v);
+        while self.used(TXQ).is_some() {
+            self.tx_done += 1;
+        }
+    }
+
+    /// Sends a raw frame, in a TX buffer that must be free again.
+    fn send_raw(&mut self, frame: &[u8]) {
+        assert!(usize::from(self.avail[TXQ]) - self.tx_done < usize::from(QSIZE), "TX ring full");
+        let id = self.avail[TXQ] % QSIZE;
+        let at = TX_BUFS + u64::from(id) * TX_SLOT;
+        let m = self.mem.memory();
+        m.write_slice(&[0u8; VNET], GuestAddress(at)).unwrap();
+        m.write_slice(frame, GuestAddress(at + VNET as u64)).unwrap();
+        drop(m);
+        self.post(TXQ, id, at, (VNET + frame.len()) as u32, 0);
+    }
+
+    fn recv(&mut self) -> Vec<Packet> {
+        let mut out = Vec::new();
+        while let Some((id, len)) = self.used(RXQ) {
+            let mut b = Vec::new();
+            let mut take = |g: &mut Guest, id: u16, len: u32| {
+                let at = b.len();
+                b.resize(at + len as usize, 0);
+                g.mem.memory().read_slice(&mut b[at..], GuestAddress(RX_BUFS + u64::from(id) * BUF)).unwrap();
+                g.post(RXQ, id, RX_BUFS + u64::from(id) * BUF, BUF as u32, 2);
+                u16::from_le_bytes([b[10], b[11]])
+            };
+            for _ in 1..take(self, id, len) {
+                let (id, len) = self.used(RXQ).expect("a packet must be published as a whole");
+                take(self, id, len);
+            }
+            out.push(Packet { vnet: b[..VNET].try_into().unwrap(), frame: b[VNET..].to_vec() });
+        }
+        out
+    }
+
+    /// Runs the device until `f` returns something.
+    fn until<T>(&mut self, mut f: impl FnMut(&mut Guest) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            self.run();
+            if let Some(v) = f(self) {
+                return v;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        panic!("timed out; {:?}", self.dev.stats);
+    }
+}
+
+/// The guest's side of one connection.
+struct Peer {
+    sport: u16,
+    dst: (Ipv4Addr, u16),
+    seq: u32,
+    ack: u32,
+    wnd: u16,
+    data: Vec<u8>,
+    fin: bool,
+    reset: bool,
+    scale: bool,
+}
+
+impl Peer {
+    fn new(sport: u16, port: u16) -> Self {
+        // Close to wrapping, to cover sequence arithmetic.
+        Peer { sport, dst: (HOST, port), seq: u32::MAX - 5000, ack: 0, wnd: 0x4000, data: vec![], fin: false, reset: false, scale: true }
+    }
+
+    fn send(&mut self, g: &mut Guest, flags: u8, opts: &[u8], data: &[u8]) {
+        let l4 = TCP + opts.len() + data.len();
+        let mut f = vec![0u8; ETH + IP4 + l4];
+        wire::eth(&mut f, OUR_MAC, GUEST_MAC, wire::ETHERTYPE_IP4);
+        wire::ip4(&mut f[ETH..], GUEST, self.dst.0, wire::PROTO_TCP, IP4 + l4);
+        let t = &mut f[ETH + IP4..];
+        wire::tcp(t, self.sport, self.dst.1, self.seq, self.ack, flags, self.wnd);
+        t[12] = (((TCP + opts.len()) / 4) as u8) << 4;
+        t[TCP..TCP + opts.len()].copy_from_slice(opts);
+        t[TCP + opts.len()..].copy_from_slice(data);
+        g.send_raw(&f);
+        self.seq = self.seq.wrapping_add(data.len() as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0));
+    }
+
+    fn connect(&mut self, g: &mut Guest, mss: u16) {
+        let opts = wire::syn_options(mss, self.scale.then_some(7));
+        self.send(g, SYN, &opts, &[]);
+        let s = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+        if s.flags & RST != 0 {
+            self.reset = true;
+            assert_eq!(s.ack, self.seq);
+            return;
+        }
+        assert_eq!((s.flags, s.ack), (SYN | ACK, self.seq));
+        assert_eq!(s.wscale, self.scale.then_some(WSCALE));
+        assert_eq!(s.mss, Some(OUR_MSS));
+        self.ack = s.seq.wrapping_add(1);
+        self.send(g, ACK, &[], &[]);
+    }
+
+    /// Takes in what netd sent, acknowledging every packet like a receiver
+    /// that has lost the ones `lose` picks.
+    fn receive(&mut self, g: &mut Guest, mut lose: impl FnMut() -> bool) {
+        for p in g.recv() {
+            let (s, d) = p.tcp();
+            if s.flags & RST != 0 {
+                self.reset = true;
+                continue;
+            }
+            if d.is_empty() && s.flags & FIN == 0 || lose() {
+                continue;
+            }
+            if s.seq == self.ack {
+                self.data.extend_from_slice(d);
+                self.ack = self.ack.wrapping_add(d.len() as u32);
+                if s.flags & FIN != 0 {
+                    self.fin = true;
+                    self.ack = self.ack.wrapping_add(1);
+                }
+            }
+            self.send(g, ACK, &[], &[]);
+            if usize::from(g.avail[TXQ]) - g.tx_done > usize::from(QSIZE) / 2 {
+                g.run();
+            }
+        }
+    }
+}
+
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 + i / 253) as u8).collect()
+}
+
+fn listener() -> (TcpListener, u16) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = l.local_addr().unwrap().port();
+    (l, p)
+}
+
+fn connected(g: &mut Guest, mss: u16) -> (Peer, TcpStream) {
+    let (l, port) = listener();
+    let mut p = Peer::new(40000, port);
+    p.connect(g, mss);
+    g.run();
+    (p, l.accept().unwrap().0)
+}
+
+#[test]
+fn upload_then_clean_close() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    let data = pattern(1_000_000);
+    let reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        s.read_to_end(&mut v).unwrap();
+        s.write_all(b"bye").unwrap();
+        v
+    });
+    for c in data.chunks(60_000) {
+        p.send(&mut g, ACK, &[], c);
+        g.run();
+    }
+    p.send(&mut g, FIN | ACK, &[], &[]);
+    g.until(|g| {
+        p.receive(g, || false);
+        p.fin.then_some(())
+    });
+    assert_eq!(reader.join().unwrap(), data);
+    assert_eq!(p.data, b"bye");
+    g.until(|g| g.dev.tcp.is_empty().then_some(()));
+    assert_eq!((g.dev.held, g.tx_done), (0, usize::from(g.avail[TXQ])));
+    assert!(g.dev.keys.is_empty());
+}
+
+fn download(features: u32, peek_off: bool, mss: u16, lose_every: usize) {
+    let mut g = Guest::new(features, vec![]);
+    g.dev.peek_off &= peek_off;
+    let (mut p, mut s) = connected(&mut g, mss);
+    let data = pattern(1_500_000);
+    let d2 = data.clone();
+    let writer = std::thread::spawn(move || {
+        s.write_all(&d2).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        s.read_to_end(&mut Vec::new()).unwrap();
+    });
+    let mut n = 0;
+    g.until(|g| {
+        p.receive(g, || {
+            n += 1;
+            lose_every > 0 && n % lose_every == 0
+        });
+        p.fin.then_some(())
+    });
+    assert_eq!(p.data.len(), data.len());
+    assert!(p.data == data);
+    let sent = g.dev.stats.rx_bytes as usize;
+    assert!(sent < 3 * data.len(), "{sent} bytes sent for {}", data.len());
+    p.send(&mut g, FIN | ACK, &[], &[]);
+    g.until(|g| g.dev.tcp.is_empty().then_some(()));
+    writer.join().unwrap();
+}
+
+#[test]
+fn download_large_segments() {
+    download(ALL, true, OUR_MSS, 0);
+    download(ALL, true, 1460, 0);
+}
+
+#[test]
+fn download_recovers_from_loss() {
+    download(ALL, true, OUR_MSS, 7);
+    download(ALL, true, 1460, 5);
+}
+
+#[test]
+fn download_without_peek_offset() {
+    download(ALL, false, OUR_MSS, 0);
+    download(ALL, false, OUR_MSS, 7);
+}
+
+#[test]
+fn download_without_offloads() {
+    download(0, true, 1460, 0);
+    download(1 << vn::VIRTIO_NET_F_MRG_RXBUF, true, OUR_MSS, 6);
+}
+
+#[test]
+fn full_socket_holds_packets_and_closes_the_window() {
+    for (scale, stop) in [(true, false), (true, true), (false, false)] {
+        let mut g = Guest::new(ALL, vec![]);
+        let (l, port) = listener();
+        let mut p = Peer::new(40000, port);
+        p.scale = scale;
+        p.connect(&mut g, OUR_MSS);
+        g.run();
+        let mut s = l.accept().unwrap().0;
+        // Send until the advertised window closes.
+        let mut right = p.seq.wrapping_add(65535);
+        let mut sent = Vec::new();
+        let mut quiet = 0;
+        while quiet < 50 {
+            for q in g.recv() {
+                let t = q.tcp().0;
+                assert_eq!(t.flags & RST, 0);
+                right = t.ack.wrapping_add(u32::from(t.wnd) << if scale { WSCALE } else { 0 });
+            }
+            let room = right.wrapping_sub(p.seq).min(60_000) as usize;
+            if room > 0 {
+                let d = pattern(room);
+                p.send(&mut g, ACK, &[], &d);
+                sent.extend(d);
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+            g.run();
+            assert!(sent.len() < 64 << 20);
+        }
+        assert!(g.dev.held > 0 && g.dev.held <= usize::from(QSIZE) / 2);
+        if stop {
+            // All descriptors return with the queue; the data must survive.
+            g.dev.stop_vring(TXQ);
+            g.run();
+            assert_eq!((g.dev.held, g.tx_done), (0, usize::from(g.avail[TXQ])));
+        }
+        let want = sent.len();
+        let reader = std::thread::spawn(move || {
+            let mut v = vec![0; want];
+            s.read_exact(&mut v).unwrap();
+            (v, s)
+        });
+        // The window must reopen without the guest doing anything.
+        g.until(|g| {
+            for q in g.recv() {
+                let t = q.tcp().0;
+                right = t.ack.wrapping_add(u32::from(t.wnd) << if scale { WSCALE } else { 0 });
+            }
+            (right.wrapping_sub(p.seq) > 20_000).then_some(())
+        });
+        g.until(|_| reader.is_finished().then_some(()));
+        assert!(reader.join().unwrap().0 == sent);
+    }
+}
+
+#[test]
+fn data_and_fin_in_one_event() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    s.write_all(b"k").unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    g.until(|g| {
+        p.receive(g, || false);
+        p.fin.then_some(())
+    });
+    assert_eq!(p.data, b"k");
+}
+
+#[test]
+fn zero_window_is_probed_and_resumes() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    p.wnd = 0;
+    p.send(&mut g, ACK, &[], &[]);
+    g.run();
+    s.write_all(b"late").unwrap();
+    let probe = g.until(|g| g.recv().iter().map(|q| q.tcp().0).find(|t| t.seq == p.ack.wrapping_sub(1)));
+    assert_eq!(probe.flags, ACK);
+    p.wnd = 100;
+    p.send(&mut g, ACK, &[], &[]);
+    g.until(|g| {
+        p.receive(g, || false);
+        (p.data == b"late").then_some(())
+    });
+}
+
+#[test]
+fn refuses_closed_ports_and_host_loopback() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (l, port) = listener();
+    let mut p = Peer::new(1, port);
+    p.dst.0 = Ipv4Addr::LOCALHOST;
+    p.connect(&mut g, 1460);
+    assert!(p.reset);
+    p = Peer::new(2, port);
+    p.dst.0 = Ipv4Addr::UNSPECIFIED;
+    p.connect(&mut g, 1460);
+    assert!(p.reset);
+    drop(l);
+    p = Peer::new(3, port);
+    p.connect(&mut g, 1460);
+    assert!(p.reset);
+    assert!(g.dev.tcp.is_empty());
+}
+
+#[test]
+fn resets_travel_both_ways() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (mut p, mut s) = connected(&mut g, OUR_MSS);
+    p.send(&mut g, RST, &[], &[]);
+    g.run();
+    assert_eq!(s.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert!(g.dev.tcp.is_empty());
+
+    let (mut p, s) = connected(&mut g, OUR_MSS);
+    let l = libc::linger { l_onoff: 1, l_linger: 0 };
+    unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&l as *const libc::linger).cast(), 8) };
+    drop(s);
+    g.until(|g| {
+        p.receive(g, || false);
+        p.reset.then_some(())
+    });
+    assert!(g.dev.tcp.is_empty());
+}
+
+#[test]
+fn port_reuse_replaces_the_old_connection() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (l, port) = listener();
+    let mut p = Peer::new(40000, port);
+    p.connect(&mut g, OUR_MSS);
+    let mut q = Peer::new(40000, port);
+    q.seq = 77;
+    q.connect(&mut g, OUR_MSS);
+    assert!(!q.reset);
+    assert_eq!(g.dev.tcp.len(), 1);
+    drop(l);
+}
+
+#[test]
+fn forwards_reach_the_guest() {
+    let (l, port) = listener();
+    l.set_nonblocking(true).unwrap();
+    let mut g = Guest::new(ALL, vec![(l, 80)]);
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"hello").unwrap();
+    let syn = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+    assert_eq!((syn.flags, syn.dport), (SYN, 80));
+    let mut p = Peer::new(80, syn.sport);
+    p.ack = syn.seq.wrapping_add(1);
+    p.send(&mut g, SYN | ACK, &wire::syn_options(OUR_MSS, Some(7)), &[]);
+    g.until(|g| {
+        p.receive(g, || false);
+        (p.data == b"hello").then_some(())
+    });
+    p.send(&mut g, ACK, &[], b"world");
+    g.run();
+    let mut b = [0; 5];
+    s.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"world");
+}
+
+#[test]
+fn udp_round_trip_and_expiry() {
+    let mut g = Guest::new(ALL, vec![]);
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    let f = wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST, 5000), (HOST, port), b"ping");
+    g.send_raw(&f);
+    g.run();
+    let mut b = [0; 16];
+    let (n, from) = s.recv_from(&mut b).unwrap();
+    assert_eq!(&b[..n], b"ping");
+    s.send_to(b"pong", from).unwrap();
+    let r = g.until(|g| g.recv().pop());
+    assert_eq!(r.frame, wire::udp_frame((GUEST_MAC, OUR_MAC), (HOST, port), (GUEST, 5000), b"pong"));
+    g.dev.now += UDP_IDLE + Duration::from_secs(1);
+    g.dev.on_tick();
+    assert!(g.dev.udp.is_empty() && g.dev.udp_keys.is_empty());
+}
+
+#[test]
+fn garbage_is_ignored() {
+    let mut g = Guest::new(ALL, vec![]);
+    let (_l, port) = listener();
+    let good = {
+        let mut p = Peer::new(9, port);
+        p.send(&mut g, SYN, &wire::syn_options(1460, Some(7)), &[]);
+        let at = GuestAddress(TX_BUFS + VNET as u64);
+        let mut f = vec![0; ETH + IP4 + TCP + 8];
+        g.mem.memory().read_slice(&mut f, at).unwrap();
+        f
+    };
+    g.run();
+    let mut x = 12345u32;
+    for i in 0..20_000 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut f = good.clone();
+        f[(x >> 8) as usize % good.len()] = x as u8;
+        f[ETH + (x >> 16) as usize % 40] ^= (x >> 24) as u8;
+        f.truncate(good.len() - if i % 3 == 0 { (x >> 5) as usize % good.len() } else { 0 });
+        // Mutated addresses must not lead anywhere real.
+        if f.len() >= ETH + 20 {
+            f[ETH + 16..ETH + 20].copy_from_slice(&[127, 0, 0, 1]);
+        }
+        g.send_raw(&f);
+        g.run();
+        g.recv();
+    }
+    assert_eq!(g.tx_done, usize::from(g.avail[TXQ]));
+}
+
+const PEER_MAC: Mac = [0x52, 0x54, 0, 9, 9, 9];
+const PEER_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 16);
+
+fn pair(features: u32) -> (Guest, Guest) {
+    let net = Net::new([GUEST, PEER_IP]);
+    let mut a = Guest::on(net.clone(), 0, ALL, vec![]);
+    let mut b = Guest::on(net, 1, features, vec![]);
+    a.run();
+    // The peer announces itself.
+    b.run();
+    b.send_raw(&wire::udp_frame(([0xff; 6], PEER_MAC), (PEER_IP, 1), (Ipv4Addr::BROADCAST, 9), b"hi"));
+    b.run();
+    let got = a.recv();
+    assert_eq!((got.len(), got[0].frame.ends_with(b"hi")), (1, true));
+    (a, b)
+}
+
+fn to_peer(n: usize) -> Vec<u8> {
+    wire::udp_frame((PEER_MAC, GUEST_MAC), (GUEST, 1), (PEER_IP, 2), &pattern(n))
+}
+
+#[test]
+fn guests_exchange_packets() {
+    let (mut a, mut b) = pair(ALL);
+    let sent: Vec<_> = [1, 1000, 5000, 60_000].map(to_peer).into();
+    for f in &sent {
+        a.send_raw(f);
+    }
+    a.run();
+    assert_eq!(b.recv().into_iter().map(|p| p.frame).collect::<Vec<_>>(), sent);
+    assert_eq!((a.dev.held, a.tx_done), (0, sent.len()));
+    // Nothing for the host side, and nothing comes back.
+    assert!(a.recv().is_empty() && a.dev.udp.is_empty());
+}
+
+#[test]
+fn packets_wait_for_a_guest_without_buffers() {
+    let (mut a, mut b) = pair(ALL);
+    // 256 buffers of 4 KiB take 16 of these; the others have to wait.
+    let f = to_peer(60_000);
+    for _ in 0..40 {
+        a.send_raw(&f);
+    }
+    a.run();
+    assert_eq!((a.dev.held, a.dev.stats.fwd_dropped), (40 - a.tx_done, 0));
+    assert!(a.dev.held > 0);
+    assert!(a.dev.stats.passes < 20, "must sleep instead of spinning");
+    let mut got = 0;
+    a.until(|_| {
+        got += b.recv().iter().filter(|p| p.frame == f).count();
+        (got == 40).then_some(())
+    });
+    assert_eq!(a.dev.held, 0);
+
+    // A guest that never comes back only delays the sender for a while.
+    for _ in 0..40 {
+        a.send_raw(&f);
+    }
+    a.until(|g| (g.tx_done == 80).then_some(()));
+    assert_eq!(a.dev.held, 0);
+
+    // One that is gone does not hold anything up.
+    a.dev.net.detach(1);
+    a.send_raw(&f);
+    a.run();
+    assert_eq!((a.dev.held, a.tx_done), (0, 81));
+}
+
+#[test]
+fn stop_returns_waiting_packets() {
+    let (mut a, _b) = pair(ALL);
+    for _ in 0..40 {
+        a.send_raw(&to_peer(60_000));
+    }
+    a.run();
+    a.dev.stop_vring(TXQ);
+    a.run();
+    assert_eq!((a.dev.held, a.tx_done), (0, 40));
+}
+
+#[test]
+fn guests_cannot_take_over_addresses() {
+    let (mut a, mut b) = pair(ALL);
+    a.send_raw(&to_peer(10));
+    a.run();
+    b.recv();
+    // The peer pretends to be the first guest, then to be the gateway.
+    for mac in [GUEST_MAC, OUR_MAC] {
+        b.send_raw(&wire::udp_frame((OUR_MAC, mac), (PEER_IP, 1), (HOST, 9), b"x"));
+        b.run();
+    }
+    assert!(b.dev.udp.is_empty());
+    assert_eq!(b.dev.net.find(&GUEST_MAC), Some(0));
+}

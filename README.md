@@ -1,11 +1,67 @@
 # netd
 
 Unprivileged, cross-platform VM networking. This repository currently holds
-the **Linux prototype of the socket-offload data path** and a benchmark
-harness comparing it with native, passt, gvisor-tap-vsock, slirp and
-tap+vhost-net.
+Linux prototypes of two data paths, and a benchmark harness comparing them
+with native, passt, gvisor-tap-vsock, slirp and tap+vhost-net:
 
-## How the offload path works
+* **`--vhost-user-net`**: netd is the guest's network card. No guest agent,
+  works with any guest OS that has virtio-net, and connects several guests
+  with each other.
+* **`--vhost-user`** (socket offload): an agent in the guest hands its TCP
+  connections to netd over vsock and shared memory.
+
+## Agentless networking (`--vhost-user-net`)
+
+```
+guest app ──TCP──▶ guest kernel ──virtio-net──▶ netd ──TCP──▶ host / internet
+                                                 └──────────▶ other guests
+```
+
+```sh
+netd --vhost-user-net /tmp/a.sock --vhost-user-net /tmp/b.sock \
+     --forward 127.0.0.1:8080=80 --forward 127.0.0.1:8081=192.168.5.16:80
+qemu-system-x86_64 ... \
+     -object memory-backend-memfd,id=mem,size=2G,share=on -numa node,memdev=mem \
+     -chardev socket,id=c0,path=/tmp/a.sock -netdev vhost-user,id=n0,chardev=c0 \
+     -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a,rx_queue_size=1024,tx_queue_size=1024
+```
+
+Guests get 192.168.5.15, .16, ... over DHCP. 192.168.5.2 is the gateway and
+leads to the host's loopback; 192.168.5.3 answers DNS through the host's
+resolver (`--dns` to change it). Every guest needs its own MAC address.
+
+netd ends the guest's TCP connections itself and maps all guest memory, so
+payload moves between guest packet buffers and host sockets in one copy:
+
+* **Guest to host**: packets of up to 64 KiB are written to the socket straight
+  from the guest's buffers. While the socket is full they stay in the TX ring,
+  and the TCP window tells the guest to slow down.
+* **Host to guest**: data is received into the guest's RX buffers with
+  `MSG_PEEK` and leaves the socket's queue only when the guest has
+  acknowledged it. The socket is the retransmission buffer, so nothing is
+  copied for that purpose. Needs `SO_PEEK_OFF` for TCP (host Linux 6.9) for
+  full speed; older hosts work, with extra copies.
+* **Guest to guest**: packets are copied once, from one guest's buffers to the
+  other's, offload metadata included. If the receiver has no buffers, they wait
+  up to 100 ms in the sender's ring instead of being dropped.
+
+A transfer to the host is copied three times in all (application to guest
+kernel, guest to host socket, socket to application) against two on the host's
+loopback and four with the agent. Each guest has its own worker thread, which
+polls for `--busy-poll-us` after the last work before it sleeps.
+
+`net.core.busy_read=50` in the guest lets blocking reads poll the network card,
+which can shorten round trips at the cost of guest CPU time.
+
+Limitations: IPv4 only between guest and host (guests can use IPv6 among
+themselves); no ICMP beyond the gateway; one queue pair per guest. Guests on
+the same netd can reach each other. MAC addresses cannot be taken over from a
+running guest, but IP addresses are not policed.
+
+`bench/vmtest/netvm.sh` tests all of this with two small guests, with or
+without KVM.
+
+## How the offload path works (`--vhost-user`)
 
 ```
 guest app ──TCP──▶ iptables REDIRECT ──▶ netd-agent ──AF_VSOCK──▶ netd (vhost-user-vsock device) ──TCP──▶ host / internet
@@ -62,7 +118,7 @@ per-connection vsock streams.
 | crate | purpose |
 |---|---|
 | `netd-common` | offload wire protocol, splice relay, vsock helpers |
-| `netd` | host daemon |
+| `netd` | host daemon: `vunet` (vhost-user-net), `vu` (vhost-user-vsock) |
 | `netd-agent` | guest agent |
 | `nbench` | latency / connection-rate microbenchmark |
 
@@ -85,7 +141,7 @@ Percentages are given against `native` (host loopback, unrestricted) and
 `native-cpu` (host loopback pinned to as many CPUs as the guest has vCPUs),
 the fairer bound when the runner has few cores.
 
-## Prototype limitations
+## Prototype limitations of the offload path
 
 * TCP only (no UDP/ICMP/DNS yet); IPv4 destinations exercised by the benchmark.
 * One thread pair per connection; no per-core sharding yet.

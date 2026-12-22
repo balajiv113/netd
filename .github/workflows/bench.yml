@@ -84,8 +84,9 @@ jobs:
 
       - name: Smoke test (netd, minimal guest)
         run: |
-          sudo apt-get install -y -q cpio zstd >/dev/null
+          sudo apt-get install -y -q cpio zstd python3 >/dev/null
           bench/vmtest/vmtest.sh
+          bench/vmtest/netvm.sh
 
       - name: Cache cloud image
         uses: actions/cache@v4

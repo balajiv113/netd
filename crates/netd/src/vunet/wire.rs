@@ -1,0 +1,416 @@
+//! Packet formats for the vhost-user-net device: parsing and building of
+//! Ethernet, ARP, IPv4, TCP, UDP, ICMP and DHCP. No I/O and no state.
+
+use std::net::Ipv4Addr;
+
+pub type Mac = [u8; 6];
+
+pub const ETH: usize = 14;
+pub const IP4: usize = 20;
+pub const TCP: usize = 20;
+pub const UDP: usize = 8;
+pub const ETHERTYPE_IP4: u16 = 0x0800;
+pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
+
+pub const FIN: u8 = 1;
+pub const SYN: u8 = 2;
+pub const RST: u8 = 4;
+pub const PSH: u8 = 8;
+pub const ACK: u8 = 16;
+
+pub fn be16(b: &[u8], o: usize) -> u16 {
+    u16::from_be_bytes([b[o], b[o + 1]])
+}
+
+pub fn be32(b: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// Adds `b` to a ones'-complement sum. Only the last piece of a sum may have
+/// an odd length.
+pub fn sum(mut acc: u64, b: &[u8]) -> u64 {
+    let (words, rest) = b.as_chunks::<2>();
+    for w in words {
+        acc += u64::from(u16::from_be_bytes(*w));
+    }
+    if let [x] = rest {
+        acc += u64::from(*x) << 8;
+    }
+    acc
+}
+
+pub fn fold(mut acc: u64) -> u16 {
+    while acc >> 16 != 0 {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
+/// Unfolded sum of the pseudo header; folded, it is what a checksum field
+/// holds when the checksum is left to the receiver (virtio NEEDS_CSUM).
+pub fn pseudo(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4_len: usize) -> u64 {
+    sum(sum(0, &src.octets()), &dst.octets()) + u64::from(proto) + l4_len as u64
+}
+
+pub fn eth(b: &mut [u8], dst: Mac, src: Mac, ethertype: u16) {
+    b[..6].copy_from_slice(&dst);
+    b[6..12].copy_from_slice(&src);
+    b[12..14].copy_from_slice(&ethertype.to_be_bytes());
+}
+
+pub fn ip4(b: &mut [u8], src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: usize) {
+    b[..IP4].fill(0);
+    b[0] = 0x45;
+    b[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    b[6] = 0x40; // don't fragment
+    b[8] = 64;
+    b[9] = proto;
+    b[12..16].copy_from_slice(&src.octets());
+    b[16..20].copy_from_slice(&dst.octets());
+    let c = !fold(sum(0, &b[..IP4]));
+    b[10..12].copy_from_slice(&c.to_be_bytes());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ip {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub proto: u8,
+    pub hlen: usize,
+    pub total: usize,
+}
+
+/// Parses an IPv4 header; None for anything malformed or fragmented.
+pub fn parse_ip4(b: &[u8]) -> Option<Ip> {
+    if b.len() < IP4 || b[0] >> 4 != 4 {
+        return None;
+    }
+    let hlen = usize::from(b[0] & 15) * 4;
+    let total = usize::from(be16(b, 2));
+    if hlen < IP4 || total < hlen || be16(b, 6) & 0x3fff != 0 {
+        return None;
+    }
+    let ip = |o: usize| Ipv4Addr::new(b[o], b[o + 1], b[o + 2], b[o + 3]);
+    Some(Ip { src: ip(12), dst: ip(16), proto: b[9], hlen, total })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seg {
+    pub sport: u16,
+    pub dport: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub hlen: usize,
+    pub flags: u8,
+    pub wnd: u16,
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+}
+
+/// Parses a TCP header; options are only looked at on SYN segments.
+pub fn parse_tcp(b: &[u8]) -> Option<Seg> {
+    if b.len() < TCP {
+        return None;
+    }
+    let hlen = usize::from(b[12] >> 4) * 4;
+    if hlen < TCP || hlen > b.len() {
+        return None;
+    }
+    let mut s = Seg {
+        sport: be16(b, 0),
+        dport: be16(b, 2),
+        seq: be32(b, 4),
+        ack: be32(b, 8),
+        hlen,
+        flags: b[13],
+        wnd: be16(b, 14),
+        ..Default::default()
+    };
+    if s.flags & SYN != 0 {
+        let mut o = &b[TCP..hlen];
+        while let [kind, rest @ ..] = o {
+            match kind {
+                0 => break,
+                1 => o = rest,
+                _ => {
+                    let len = usize::from(*rest.first()?);
+                    if len < 2 || len > o.len() {
+                        break;
+                    }
+                    match (kind, len) {
+                        (2, 4) => s.mss = Some(be16(o, 2)),
+                        (3, 3) => s.wscale = Some(o[2].min(14)),
+                        _ => {}
+                    }
+                    o = &o[len..];
+                }
+            }
+        }
+    }
+    Some(s)
+}
+
+/// Writes a TCP header without options and a zero checksum.
+pub fn tcp(b: &mut [u8], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16) {
+    b[..TCP].fill(0);
+    b[..2].copy_from_slice(&sport.to_be_bytes());
+    b[2..4].copy_from_slice(&dport.to_be_bytes());
+    b[4..8].copy_from_slice(&seq.to_be_bytes());
+    b[8..12].copy_from_slice(&ack.to_be_bytes());
+    b[12] = 5 << 4;
+    b[13] = flags;
+    b[14..16].copy_from_slice(&wnd.to_be_bytes());
+}
+
+/// SYN options: MSS and, if `wscale`, a window scale.
+pub fn syn_options(mss: u16, wscale: Option<u8>) -> Vec<u8> {
+    let mut o = vec![2, 4];
+    o.extend_from_slice(&mss.to_be_bytes());
+    if let Some(w) = wscale {
+        o.extend_from_slice(&[1, 3, 3, w]);
+    }
+    o
+}
+
+/// Builds a UDP frame with a complete checksum.
+pub fn udp_frame(macs: (Mac, Mac), src: (Ipv4Addr, u16), dst: (Ipv4Addr, u16), data: &[u8]) -> Vec<u8> {
+    let l4 = UDP + data.len();
+    let mut b = vec![0u8; ETH + IP4 + l4];
+    eth(&mut b, macs.0, macs.1, ETHERTYPE_IP4);
+    ip4(&mut b[ETH..], src.0, dst.0, PROTO_UDP, IP4 + l4);
+    let u = &mut b[ETH + IP4..];
+    u[..2].copy_from_slice(&src.1.to_be_bytes());
+    u[2..4].copy_from_slice(&dst.1.to_be_bytes());
+    u[4..6].copy_from_slice(&(l4 as u16).to_be_bytes());
+    u[UDP..].copy_from_slice(data);
+    let c = match !fold(sum(pseudo(src.0, dst.0, PROTO_UDP, l4), u)) {
+        0 => 0xffff, // zero means "no checksum"
+        c => c,
+    };
+    u[6..8].copy_from_slice(&c.to_be_bytes());
+    b
+}
+
+/// Answers an ARP request for an address that is `ours`.
+pub fn arp_reply(p: &[u8], us: Mac, ours: impl Fn(Ipv4Addr) -> bool) -> Option<Vec<u8>> {
+    if p.len() < 28 || p[..8] != [0, 1, 8, 0, 6, 4, 0, 1] {
+        return None;
+    }
+    let target = Ipv4Addr::new(p[24], p[25], p[26], p[27]);
+    if !ours(target) {
+        return None;
+    }
+    let sender: Mac = p[8..14].try_into().unwrap();
+    let mut b = vec![0u8; ETH + 28];
+    eth(&mut b, sender, us, ETHERTYPE_ARP);
+    let a = &mut b[ETH..];
+    a[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+    a[8..14].copy_from_slice(&us);
+    a[14..18].copy_from_slice(&p[24..28]);
+    a[18..28].copy_from_slice(&p[8..18]);
+    Some(b)
+}
+
+/// Answers an ICMP echo request.
+pub fn echo_reply(macs: (Mac, Mac), ip: &Ip, icmp: &[u8]) -> Option<Vec<u8>> {
+    if icmp.len() < 8 || icmp[0] != 8 {
+        return None;
+    }
+    let mut b = vec![0u8; ETH + IP4 + icmp.len()];
+    eth(&mut b, macs.0, macs.1, ETHERTYPE_IP4);
+    ip4(&mut b[ETH..], ip.dst, ip.src, PROTO_ICMP, IP4 + icmp.len());
+    let p = &mut b[ETH + IP4..];
+    p.copy_from_slice(icmp);
+    p[0] = 0;
+    p[2..4].fill(0);
+    let c = !fold(sum(0, p));
+    p[2..4].copy_from_slice(&c.to_be_bytes());
+    Some(b)
+}
+
+/// Whether an Ethernet frame is for a DHCP server.
+pub fn is_dhcp(f: &[u8]) -> bool {
+    if be16(f, 12) != ETHERTYPE_IP4 {
+        return false;
+    }
+    let Some(ip) = parse_ip4(&f[ETH..]) else { return false };
+    ip.proto == PROTO_UDP && f.len() >= ETH + ip.hlen + 4 && be16(f, ETH + ip.hlen + 2) == 67
+}
+
+/// What the DHCP server hands out.
+#[derive(Clone, Copy, Debug)]
+pub struct Lease {
+    pub guest: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+    pub dns: Ipv4Addr,
+    pub prefix: u8,
+    pub mtu: u16,
+}
+
+/// Answers DISCOVER with OFFER and REQUEST with ACK (NAK for another address).
+pub fn dhcp_reply(q: &[u8], us: Mac, l: &Lease) -> Option<Vec<u8>> {
+    const COOKIE: [u8; 4] = [99, 130, 83, 99];
+    if q.len() < 240 || q[0] != 1 || q[236..240] != COOKIE {
+        return None;
+    }
+    let (mut kind, mut wanted, mut server) = (0, None, None);
+    let mut o = &q[240..];
+    while let [code, rest @ ..] = o {
+        match code {
+            0 => o = rest,
+            255 => break,
+            _ => {
+                let len = usize::from(*rest.first()?);
+                let v = rest.get(1..1 + len)?;
+                let addr = || <[u8; 4]>::try_from(v).ok().map(Ipv4Addr::from);
+                match code {
+                    53 => kind = *v.first()?,
+                    50 => wanted = addr(),
+                    54 => server = addr(),
+                    _ => {}
+                }
+                o = &rest[1 + len..];
+            }
+        }
+    }
+    if server.is_some_and(|s| s != l.gateway) {
+        return None; // the client chose another server
+    }
+    let ciaddr = Ipv4Addr::new(q[12], q[13], q[14], q[15]);
+    let reply = match kind {
+        1 => 2,
+        3 if wanted.unwrap_or(ciaddr) == l.guest => 5,
+        3 => 6,
+        _ => return None,
+    };
+    let mut r = vec![0u8; 240];
+    r[0] = 2;
+    r[1..3].copy_from_slice(&q[1..3]);
+    r[4..8].copy_from_slice(&q[4..8]);
+    r[10..12].copy_from_slice(&q[10..12]);
+    r[28..44].copy_from_slice(&q[28..44]);
+    r[236..240].copy_from_slice(&COOKIE);
+    r.extend_from_slice(&[53, 1, reply, 54, 4]);
+    r.extend_from_slice(&l.gateway.octets());
+    if reply != 6 {
+        r[16..20].copy_from_slice(&l.guest.octets());
+        r[20..24].copy_from_slice(&l.gateway.octets());
+        let mask = u32::MAX.checked_shl(32 - u32::from(l.prefix)).unwrap_or(0);
+        let mut opt = |code: u8, v: &[u8]| {
+            r.extend_from_slice(&[code, v.len() as u8]);
+            r.extend_from_slice(v);
+        };
+        opt(51, &86400u32.to_be_bytes());
+        opt(1, &mask.to_be_bytes());
+        opt(3, &l.gateway.octets());
+        opt(6, &l.dns.octets());
+        opt(26, &l.mtu.to_be_bytes());
+    }
+    r.push(255);
+    r.resize(r.len().max(300), 0);
+    let mac: Mac = q[28..34].try_into().unwrap();
+    Some(udp_frame((mac, us), (l.gateway, 67), (Ipv4Addr::BROADCAST, 68), &r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const US: Mac = [2, 0, 0, 0, 0, 1];
+    const GUEST: Mac = [2, 0, 0, 0, 0, 2];
+
+    fn lease() -> Lease {
+        Lease {
+            guest: Ipv4Addr::new(192, 168, 5, 15),
+            gateway: Ipv4Addr::new(192, 168, 5, 2),
+            dns: Ipv4Addr::new(192, 168, 5, 3),
+            prefix: 24,
+            mtu: 65520,
+        }
+    }
+
+    #[test]
+    fn ip_header_roundtrip_and_checksum() {
+        let (s, d) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let mut b = [0u8; IP4];
+        ip4(&mut b, s, d, PROTO_TCP, 1234);
+        assert_eq!(fold(sum(0, &b)), 0xffff);
+        assert_eq!(parse_ip4(&b), Some(Ip { src: s, dst: d, proto: PROTO_TCP, hlen: IP4, total: 1234 }));
+        b[7] = 1; // a fragment
+        assert_eq!(parse_ip4(&b), None);
+    }
+
+    #[test]
+    fn tcp_header_roundtrip_with_options() {
+        let mut b = vec![0u8; TCP];
+        tcp(&mut b, 1, 2, 3, 4, SYN | ACK, 5);
+        b.extend(syn_options(1460, Some(7)));
+        b[12] = ((b.len() / 4) as u8) << 4;
+        let s = parse_tcp(&b).unwrap();
+        assert_eq!((s.sport, s.dport, s.seq, s.ack, s.flags, s.wnd), (1, 2, 3, 4, SYN | ACK, 5));
+        assert_eq!((s.mss, s.wscale), (Some(1460), Some(7)));
+        // A truncated or zero-length option ends parsing instead of looping.
+        b[TCP + 1] = 0;
+        assert_eq!(parse_tcp(&b).unwrap().mss, None);
+    }
+
+    #[test]
+    fn udp_checksum_verifies() {
+        for data in [&b"odd"[..], b"even"] {
+            let (s, d) = (Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8));
+            let f = udp_frame((GUEST, US), (s, 53), (d, 9), data);
+            let u = &f[ETH + IP4..];
+            assert_eq!(fold(sum(pseudo(s, d, PROTO_UDP, u.len()), u)), 0xffff);
+        }
+    }
+
+    #[test]
+    fn arp_answers_for_our_addresses_only() {
+        let mut p = vec![0, 1, 8, 0, 6, 4, 0, 1];
+        p.extend(GUEST);
+        p.extend([192, 168, 5, 15]);
+        p.extend([0; 6]);
+        p.extend([192, 168, 5, 2]);
+        let r = arp_reply(&p, US, |ip| ip == lease().gateway).unwrap();
+        assert_eq!(&r[ETH + 8..ETH + 18], &[2, 0, 0, 0, 0, 1, 192, 168, 5, 2]);
+        p[27] = 15;
+        assert!(arp_reply(&p, US, |ip| ip == lease().gateway).is_none());
+    }
+
+    fn dhcp(kind: u8, wanted: Option<[u8; 4]>) -> Vec<u8> {
+        let mut q = vec![0u8; 240];
+        q[0] = 1;
+        q[4..8].copy_from_slice(b"xid!");
+        q[28..34].copy_from_slice(&GUEST);
+        q[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        q.extend([53, 1, kind]);
+        if let Some(w) = wanted {
+            q.extend([50, 4]);
+            q.extend(w);
+        }
+        q.push(255);
+        q
+    }
+
+    #[test]
+    fn dhcp_offers_acks_and_naks() {
+        let kind = |f: &[u8]| f[ETH + IP4 + UDP + 242];
+        let offer = dhcp_reply(&dhcp(1, None), US, &lease()).unwrap();
+        assert_eq!(kind(&offer), 2);
+        let body = &offer[ETH + IP4 + UDP..];
+        assert_eq!(&body[4..8], b"xid!");
+        assert_eq!(&body[16..20], &[192, 168, 5, 15]);
+        assert!(body.windows(6).any(|w| w == [1, 4, 255, 255, 255, 0]));
+        assert_eq!(kind(&dhcp_reply(&dhcp(3, Some([192, 168, 5, 15])), US, &lease()).unwrap()), 5);
+        assert_eq!(kind(&dhcp_reply(&dhcp(3, Some([10, 0, 0, 1])), US, &lease()).unwrap()), 6);
+        assert!(dhcp_reply(&dhcp(7, None), US, &lease()).is_none());
+        // Truncated options must not panic.
+        let q = dhcp(1, Some([1, 2, 3, 4]));
+        for n in 0..q.len() {
+            let _ = dhcp_reply(&q[..n], US, &lease());
+        }
+    }
+}

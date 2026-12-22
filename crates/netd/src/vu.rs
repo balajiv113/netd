@@ -66,7 +66,7 @@ const LISTENER_BIT: u64 = 1 << 63;
 const YIELD_TOK: u64 = 0;
 /// Longest stretch the worker busy-polls before letting other users of the
 /// device lock (e.g. the vhost-user frontend thread) in.
-const MAX_POLL: Duration = Duration::from_millis(1);
+pub(crate) const MAX_POLL: Duration = Duration::from_millis(1);
 /// Host-side vsock ports for forwarded connections are allocated from here.
 const FIRST_HOST_PORT: u32 = 0x4000_0000;
 
@@ -135,17 +135,17 @@ impl Hdr {
 
 /// A contiguous piece of guest memory mapped into netd.
 #[derive(Clone, Copy)]
-struct Seg {
-    ptr: *mut u8,
-    len: usize,
+pub(crate) struct Seg {
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
 }
 
-fn segs_len(segs: &[Seg]) -> usize {
+pub(crate) fn segs_len(segs: &[Seg]) -> usize {
     segs.iter().map(|s| s.len).sum()
 }
 
 /// Calls `f(ptr, len)` for every piece of `segs` in the byte range `off..off+len`.
-fn segs_range(segs: &[Seg], mut off: usize, mut len: usize, mut f: impl FnMut(*mut u8, usize)) {
+pub(crate) fn segs_range(segs: &[Seg], mut off: usize, mut len: usize, mut f: impl FnMut(*mut u8, usize)) {
     for s in segs {
         if len == 0 {
             break;
@@ -162,7 +162,7 @@ fn segs_range(segs: &[Seg], mut off: usize, mut len: usize, mut f: impl FnMut(*m
     }
 }
 
-fn segs_read(segs: &[Seg], off: usize, out: &mut [u8]) {
+pub(crate) fn segs_read(segs: &[Seg], off: usize, out: &mut [u8]) {
     let mut o = 0;
     segs_range(segs, off, out.len(), |p, n| {
         // SAFETY: p..p+n is guest memory mapped for the lifetime of the memory guard.
@@ -171,7 +171,7 @@ fn segs_read(segs: &[Seg], off: usize, out: &mut [u8]) {
     });
 }
 
-fn segs_write(segs: &[Seg], off: usize, data: &[u8]) {
+pub(crate) fn segs_write(segs: &[Seg], off: usize, data: &[u8]) {
     let mut o = 0;
     segs_range(segs, off, data.len(), |p, n| {
         // SAFETY: as in segs_read; the descriptor is device-writable.
@@ -180,7 +180,7 @@ fn segs_write(segs: &[Seg], off: usize, data: &[u8]) {
     });
 }
 
-fn segs_iov(segs: &[Seg], off: usize, len: usize, iov: &mut Vec<libc::iovec>) {
+pub(crate) fn segs_iov(segs: &[Seg], off: usize, len: usize, iov: &mut Vec<libc::iovec>) {
     segs_range(segs, off, len, |p, n| iov.push(libc::iovec { iov_base: p.cast(), iov_len: n }));
 }
 
@@ -245,6 +245,9 @@ struct Conn {
     peer_fwd_cnt: u32,
     readable: bool,
     writable: bool,
+    /// The peer has shut down or failed. No further event will report the
+    /// end of the stream, so a short read does not mean there is nothing left.
+    hup: bool,
     sock_eof: bool,
     wr_shut: bool,
     guest_shut_send: bool,
@@ -279,6 +282,7 @@ impl Conn {
             peer_fwd_cnt: 0,
             readable: false,
             writable: false,
+            hup: false,
             sock_eof: false,
             wr_shut: false,
             guest_shut_send: false,
@@ -292,6 +296,14 @@ impl Conn {
         }
     }
 
+    /// Records what an edge-triggered event says about the host socket.
+    fn on_events(&mut self, ev: u32) {
+        let hup = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+        self.readable |= ev & (libc::EPOLLIN as u32 | libc::EPOLLRDHUP as u32 | hup) != 0;
+        self.writable |= ev & (libc::EPOLLOUT as u32 | hup) != 0;
+        self.hup |= ev & (libc::EPOLLRDHUP as u32 | hup) != 0;
+    }
+
     /// Forgets the host connection of a slot stream, keeping the stream.
     fn clear_conn(&mut self) {
         self.sock = None;
@@ -299,6 +311,7 @@ impl Conn {
         self.txq.clear();
         self.readable = false;
         self.writable = false;
+        self.hup = false;
         self.sock_eof = false;
         self.wr_shut = false;
         self.guest_done = false;
@@ -376,7 +389,7 @@ impl Conn {
                 stats.shm_rx_bytes += r as u64;
                 stats.shm_rx_reads += 1;
                 if (r as usize) < n {
-                    self.readable = false;
+                    self.readable = self.hup;
                 }
                 if s.rx.commit(r as usize) {
                     return Ok(true);
@@ -489,11 +502,11 @@ struct Dev {
 // processing pass and are never shared; Dev is always used behind a Mutex.
 unsafe impl Send for Dev {}
 
-fn errno() -> i32 {
+pub(crate) fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
 
-fn epoll_add(ep: RawFd, fd: RawFd, events: u32, tok: u64) -> io::Result<()> {
+pub(crate) fn epoll_add(ep: RawFd, fd: RawFd, events: u32, tok: u64) -> io::Result<()> {
     let mut ev = libc::epoll_event { events, u64: tok };
     if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
         return Err(io::Error::last_os_error());
@@ -501,9 +514,9 @@ fn epoll_add(ep: RawFd, fd: RawFd, events: u32, tok: u64) -> io::Result<()> {
     Ok(())
 }
 
-const SOCK_EVENTS: u32 = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+pub(crate) const SOCK_EVENTS: u32 = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
 
-fn set_nodelay(fd: RawFd) {
+pub(crate) fn set_nodelay(fd: RawFd) {
     let one: libc::c_int = 1;
     unsafe {
         libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&one as *const libc::c_int).cast(), 4);
@@ -512,7 +525,7 @@ fn set_nodelay(fd: RawFd) {
 
 /// Starts a non-blocking TCP connect. Returns the socket and whether the
 /// connect is still in progress.
-fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
+pub(crate) fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
     let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let (dom, len) = match dst {
         SocketAddr::V4(a) => {
@@ -551,7 +564,7 @@ fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
     }
 }
 
-fn so_error(fd: RawFd) -> i32 {
+pub(crate) fn so_error(fd: RawFd) -> i32 {
     let mut e: libc::c_int = 0;
     let mut l = size_of::<libc::c_int>() as libc::socklen_t;
     if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut libc::c_int).cast(), &mut l) } < 0 {
@@ -560,7 +573,7 @@ fn so_error(fd: RawFd) -> i32 {
     e
 }
 
-type Mem = GuestMemoryMmap;
+pub(crate) type Mem = GuestMemoryMmap;
 
 /// Maps the descriptors of one chain. `writable` selects RX (device-writable)
 /// or TX (device-readable) chains; mismatching descriptors invalidate it.
@@ -583,10 +596,10 @@ where
     true
 }
 
-type VState<'a> = std::sync::RwLockWriteGuard<'a, VringState<GuestMemoryAtomic<Mem>>>;
+pub(crate) type VState<'a> = std::sync::RwLockWriteGuard<'a, VringState<GuestMemoryAtomic<Mem>>>;
 
 /// Pops the next available chain, appending its segments to `segs`.
-fn pop_chain(st: &mut VState, mem: &Mem, writable: bool, segs: &mut Vec<Seg>) -> Option<u16> {
+pub(crate) fn pop_chain(st: &mut VState, mem: &Mem, writable: bool, segs: &mut Vec<Seg>) -> Option<u16> {
     loop {
         let chain = match st.get_queue_mut().iter(mem) {
             Ok(mut it) => it.next()?,
@@ -743,17 +756,12 @@ impl Dev {
                     self.finish_connect(tok);
                     continue;
                 }
-                if ev & (libc::EPOLLIN as u32 | libc::EPOLLRDHUP as u32 | hup) != 0 {
-                    c.readable = true;
-                    if c.shm.is_none() {
-                        self.rx_ready.insert(tok);
-                    }
+                c.on_events(ev);
+                if c.shm.is_none() && ev & (libc::EPOLLIN as u32 | libc::EPOLLRDHUP as u32 | hup) != 0 {
+                    self.rx_ready.insert(tok);
                 }
-                if ev & (libc::EPOLLOUT as u32 | hup) != 0 {
-                    c.writable = true;
-                    if c.shm.is_none() {
-                        self.tx_ready.insert(tok);
-                    }
+                if c.shm.is_none() && ev & (libc::EPOLLOUT as u32 | hup) != 0 {
+                    self.tx_ready.insert(tok);
                 }
                 if c.shm.is_some() {
                     self.shm_ready.insert(tok);
@@ -1553,7 +1561,7 @@ impl Dev {
             c.tx_cnt = c.tx_cnt.wrapping_add(got as u32);
             c.last_fwd_sent = c.fwd_cnt;
             if got < total {
-                c.readable = false; // edge-triggered: a short read drained the socket
+                c.readable = c.hup; // edge-triggered: a short read drained the socket
             }
             return Rx::Sent;
         }
@@ -1720,5 +1728,34 @@ mod tests {
         assert_eq!(stats.shm_tx_bytes, SHM_TX_BATCH as u64);
         assert_eq!(stats.shm_tx_writes, 1);
         assert_eq!(c.shm.as_ref().unwrap().tx.avail().unwrap(), 0);
+    }
+
+    #[test]
+    fn data_and_eof_from_one_event_are_both_relayed() {
+        use std::io::Write;
+        let ctl: Box<SlotCtl> = Box::new(unsafe { std::mem::zeroed() });
+        ctl.claim();
+        let (mut g2h, mut h2g) = (vec![0u8; RING_SIZE], vec![0u8; RING_SIZE]);
+        let g2h = unsafe { Ring::new(&ctl.g2h, g2h.as_mut_ptr()) };
+        let h2g = unsafe { Ring::new(&ctl.h2g, h2g.as_mut_ptr()) };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fd, _) = connect_nb(l.local_addr().unwrap()).unwrap();
+        let mut peer = l.accept().unwrap().0;
+        peer.write_all(b"k").unwrap();
+        drop(peer);
+        std::thread::sleep(Duration::from_millis(20));
+
+        // One edge-triggered event reports both the data and the hang-up.
+        let ep = unsafe { OwnedFd::from_raw_fd(libc::epoll_create1(libc::EPOLL_CLOEXEC)) };
+        epoll_add(ep.as_raw_fd(), fd.as_raw_fd(), SOCK_EVENTS, 1).unwrap();
+        let mut ev = [libc::epoll_event { events: 0, u64: 0 }; 4];
+        assert_eq!(unsafe { libc::epoll_wait(ep.as_raw_fd(), ev.as_mut_ptr(), 4, 1000) }, 1);
+        let events = ev[0].events;
+        let mut c = Conn::new(1, 2, State::Relay);
+        c.sock = Some(fd);
+        c.shm = Some(ShmConn { slot: 0, ctl: &*ctl, tx: Consumer::new(g2h), rx: Producer::new(h2g) });
+        c.on_events(events);
+        c.pump_shm(&mut Stats::default(), false).unwrap();
+        assert!(c.sock_eof, "no further event will report the end of the stream");
     }
 }

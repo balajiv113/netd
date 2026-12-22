@@ -7,9 +7,14 @@
 //!
 //! With `--vhost-user` netd is itself the guest's vhost-user-vsock device and
 //! moves payload directly between guest memory and host sockets (see `vu`).
+//!
+//! With `--vhost-user-net` netd is the guest's network card instead and ends
+//! its TCP connections itself, which needs no agent in the guest (see `vunet`).
 
 #[cfg(target_os = "linux")]
 mod vu;
+#[cfg(target_os = "linux")]
+mod vunet;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -27,17 +32,25 @@ use netd_common::{relay, sock};
 const USAGE: &str = "usage: netd [options]
   --vhost-user PATH        be the guest's vhost-user-vsock device on socket PATH (fastest;
                            QEMU: -chardev socket,path=PATH -device vhost-user-vsock-pci)
+  --vhost-user-net PATH    be the guest's vhost-user-net device on socket PATH; needs no guest agent
+                           (QEMU: -chardev socket,id=c0,path=PATH -netdev vhost-user,id=n0,chardev=c0
+                           -device virtio-net-pci,netdev=n0,mac=...,rx_queue_size=1024,tx_queue_size=1024).
+                           Repeat it for more guests: they get 192.168.5.15, .16, ... over DHCP and
+                           reach each other directly; every guest needs its own MAC address
+  --dns ADDR:PORT          with --vhost-user-net: where guest DNS queries go (default: first
+                           nameserver in /etc/resolv.conf)
   --guest-cid CID          guest CID for --vhost-user (default 3)
   --listen-uds PATH        accept guest connections on a Unix socket (vhost-device-vsock: <uds-path>_<port>)
   --listen-vsock PORT      accept guest connections on AF_VSOCK (kernel vhost-vsock)
   --guest-uds PATH         reach the guest agent through vhost-device-vsock's <uds-path>
   --guest-vsock CID        reach the guest agent through AF_VSOCK
   --guest-port PORT        vsock port of the guest agent's inbound listener (default 1025)
-  --forward ADDR=PORT      forward host TCP ADDR (e.g. 127.0.0.1:8080) to guest port PORT
+  --forward ADDR=[IP:]PORT forward host TCP ADDR (e.g. 127.0.0.1:8080) to guest port PORT, with
+                           --vhost-user-net of the guest at IP (default: the first)
   --host-alias IP          guest-visible address that maps to host loopback (repeatable;
                            default 192.168.5.2 and fd00:5::2)
   --vsock-buf BYTES        vsock credit window for AF_VSOCK sockets (default 4194304)
-  --busy-poll-us US        with --vhost-user: keep polling active shared rings this long
+  --busy-poll-us US        with --vhost-user[-net]: keep polling active connections this long
                            before sleeping (default 50, 0 = event driven only)";
 
 enum GuestPath {
@@ -47,15 +60,24 @@ enum GuestPath {
 
 struct Config {
     vhost_user: Option<String>,
+    vhost_user_net: Vec<String>,
+    dns: Option<SocketAddr>,
     guest_cid: u64,
     listen_uds: Vec<String>,
     listen_vsock: Vec<u32>,
     guest: Option<GuestPath>,
     guest_port: u32,
-    forwards: Vec<(SocketAddr, u16)>,
+    forwards: Vec<(SocketAddr, Option<Ipv4Addr>, u16)>,
     aliases: Vec<IpAddr>,
     vsock_buf: u64,
     busy_poll_us: u64,
+}
+
+/// Address of the first --vhost-user-net guest; the others follow it.
+const FIRST_GUEST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 15);
+
+fn guest_index(ip: Ipv4Addr) -> usize {
+    u32::from(ip).wrapping_sub(u32::from(FIRST_GUEST)) as usize
 }
 
 fn die(m: &str) -> ! {
@@ -70,6 +92,8 @@ fn parse<T: std::str::FromStr>(v: &str, what: &str) -> T {
 fn parse_args() -> Config {
     let mut c = Config {
         vhost_user: None,
+        vhost_user_net: vec![],
+        dns: None,
         guest_cid: 3,
         listen_uds: vec![],
         listen_vsock: vec![],
@@ -89,6 +113,8 @@ fn parse_args() -> Config {
         let v = args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
             "--vhost-user" => c.vhost_user = Some(v),
+            "--vhost-user-net" => c.vhost_user_net.push(v),
+            "--dns" => c.dns = Some(parse(&v, "DNS server")),
             "--guest-cid" => c.guest_cid = parse(&v, "cid"),
             "--listen-uds" => c.listen_uds.push(v),
             "--listen-vsock" => c.listen_vsock.push(parse(&v, "port")),
@@ -97,7 +123,11 @@ fn parse_args() -> Config {
             "--guest-port" => c.guest_port = parse(&v, "port"),
             "--forward" => {
                 let (h, g) = v.split_once('=').unwrap_or_else(|| die("--forward wants ADDR=PORT"));
-                c.forwards.push((parse(h, "forward address"), parse(g, "forward port")));
+                let (ip, port) = match g.split_once(':') {
+                    Some((ip, port)) => (Some(parse(ip, "guest address")), port),
+                    None => (None, g),
+                };
+                c.forwards.push((parse(h, "forward address"), ip, parse(port, "forward port")));
             }
             "--host-alias" => c.aliases.push(parse(&v, "alias")),
             "--vsock-buf" => c.vsock_buf = parse(&v, "size"),
@@ -108,9 +138,18 @@ fn parse_args() -> Config {
     if c.aliases.is_empty() {
         c.aliases = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 5, 2)), IpAddr::V6("fd00:5::2".parse().unwrap())];
     }
-    if c.vhost_user.is_some() {
+    if c.vhost_user.is_some() && !c.vhost_user_net.is_empty() {
+        die("--vhost-user and --vhost-user-net are separate modes");
+    }
+    if c.vhost_user_net.len() > 200 {
+        die("too many --vhost-user-net guests");
+    }
+    if let Some((_, Some(ip), _)) = c.forwards.iter().find(|f| f.1.is_some_and(|ip| guest_index(ip) >= c.vhost_user_net.len())) {
+        die(&format!("--forward: no guest at {ip}"));
+    }
+    if c.vhost_user.is_some() || !c.vhost_user_net.is_empty() {
         if !c.listen_uds.is_empty() || !c.listen_vsock.is_empty() || c.guest.is_some() {
-            die("--vhost-user cannot be combined with --listen-*/--guest-uds/--guest-vsock");
+            die("--vhost-user[-net] cannot be combined with --listen-*/--guest-uds/--guest-vsock");
         }
         return c;
     }
@@ -214,11 +253,11 @@ fn spawn_acceptor(name: String, listener: OwnedFd, aliases: Arc<Vec<IpAddr>>, vs
 }
 
 #[cfg(target_os = "linux")]
-fn run_vhost_user(path: &str, cfg: &Config) -> ! {
-    let forwards = cfg
-        .forwards
+fn bind_forwards(cfg: &Config, guest: usize) -> Vec<(TcpListener, u16)> {
+    cfg.forwards
         .iter()
-        .map(|&(addr, gport)| {
+        .filter(|f| f.1.map_or(0, guest_index) == guest)
+        .map(|&(addr, _, gport)| {
             let l = TcpListener::bind(addr).unwrap_or_else(|e| {
                 eprintln!("netd: forward bind {addr}: {e}");
                 exit(1)
@@ -227,7 +266,35 @@ fn run_vhost_user(path: &str, cfg: &Config) -> ! {
             eprintln!("netd: forwarding {addr} -> guest port {gport}");
             (l, gport)
         })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn run_vhost_user_net(cfg: &Config) -> ! {
+    let guests = cfg
+        .vhost_user_net
+        .iter()
+        .enumerate()
+        .map(|(i, socket)| vunet::Guest {
+            socket: socket.clone(),
+            ip: Ipv4Addr::from(u32::from(FIRST_GUEST) + i as u32),
+            forwards: bind_forwards(cfg, i),
+        })
         .collect();
+    vunet::serve(
+        guests,
+        vunet::Config {
+            gateway: Ipv4Addr::new(192, 168, 5, 2),
+            dns: Ipv4Addr::new(192, 168, 5, 3),
+            resolver: cfg.dns.unwrap_or_else(vunet::host_resolver),
+            aliases: cfg.aliases.clone(),
+            busy_poll: std::time::Duration::from_micros(cfg.busy_poll_us),
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_vhost_user(path: &str, cfg: &Config) -> ! {
     vu::serve(
         path,
         vu::Config {
@@ -235,7 +302,7 @@ fn run_vhost_user(path: &str, cfg: &Config) -> ! {
             aliases: cfg.aliases.clone(),
             listen_port: 1024,
             guest_port: cfg.guest_port,
-            forwards,
+            forwards: bind_forwards(cfg, 0),
             busy_poll: std::time::Duration::from_micros(cfg.busy_poll_us),
         },
     )
@@ -248,6 +315,12 @@ fn main() {
         run_vhost_user(path, &cfg);
         #[cfg(not(target_os = "linux"))]
         die(&format!("--vhost-user {path} is only supported on Linux"));
+    }
+    if !cfg.vhost_user_net.is_empty() {
+        #[cfg(target_os = "linux")]
+        run_vhost_user_net(&cfg);
+        #[cfg(not(target_os = "linux"))]
+        die("--vhost-user-net is only supported on Linux");
     }
     let aliases = Arc::new(cfg.aliases.clone());
 
@@ -268,7 +341,7 @@ fn main() {
         eprintln!("netd: listening for guest connections on vsock port {port}");
         spawn_acceptor(format!("vsock:{port}"), l, aliases.clone(), Some(cfg.vsock_buf));
     }
-    for &(addr, gport) in &cfg.forwards {
+    for &(addr, _, gport) in &cfg.forwards {
         let l = TcpListener::bind(addr).unwrap_or_else(|e| {
             eprintln!("netd: forward bind {addr}: {e}");
             exit(1)
