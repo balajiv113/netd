@@ -264,7 +264,8 @@ impl Link {
         Ok(Some(len))
     }
 
-    fn send(&self, frames: &[libc::iovec]) -> io::Result<()> {
+    /// Gives up once `quit` is set.
+    fn send(&self, frames: &[libc::iovec], quit: &AtomicBool) -> io::Result<()> {
         if let Link::Dgram(s) = self {
             for f in frames {
                 match retry(|| unsafe { libc::send(s.as_raw_fd(), f.iov_base, f.iov_len, 0) }) {
@@ -280,14 +281,22 @@ impl Link {
             lens.iter_mut().zip(frames).flat_map(|(l, f)| [libc::iovec { iov_base: l.as_mut_ptr().cast(), iov_len: 4 }, *f]).collect();
         let mut rest = &mut iov[..];
         while !rest.is_empty() {
-            let n = retry(|| unsafe { libc::writev(self.fd(), rest.as_ptr(), rest.len() as i32) })?;
-            rest = advance(rest, n);
+            match retry(|| unsafe { libc::writev(self.fd(), rest.as_ptr(), rest.len() as i32) }) {
+                Ok(n) => rest = advance(rest, n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !quit.load(Ordering::SeqCst) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
 
     /// Serves the guest until the hypervisor leaves.
     pub fn run(&self, w: &Worker) -> io::Result<()> {
+        if let Link::Stream(s) = self {
+            // macOS does not end a write that waits when the socket is shut
+            // down, from neither side.
+            s.set_write_timeout(Some(Duration::from_secs(1)))?;
+        }
         let mem = Arc::new(Mem::anonymous(&[(0, 2 * Driver::LEN)])?);
         let mut queues = [Driver::new(&mem, 0), Driver::new(&mem, 1)];
         let (mut kicks, mut calls) = (Vec::new(), Vec::new());
@@ -318,6 +327,7 @@ impl Link {
             })?;
             let r = self.pump_tx(tx, &kicks[TXQ], &calls[TXQ], &quit);
             let first = !quit.swap(true, Ordering::SeqCst);
+            self.shutdown();
             w.lock().vring(RXQ).interrupt();
             let sent = sender.join().expect("link thread");
             match if first { r } else { sent } {
@@ -382,7 +392,7 @@ impl Link {
                 }
                 continue;
             }
-            self.send(&frames)?;
+            self.send(&frames, quit)?;
             ids.iter().for_each(|&id| q.offer(id, SLOT));
             if q.publish() {
                 os::notify(kick.as_raw_fd());

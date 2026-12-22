@@ -68,6 +68,30 @@ running guest, but IP addresses are not policed.
 `bench/vmtest/netvm.sh` tests all of this with two small guests, with or
 without KVM.
 
+### Other hosts and hypervisors
+
+The same engine serves guests that do not share their memory, over a Unix
+socket that carries Ethernet frames. Options can be mixed and repeated; all
+guests are on one network.
+
+| Host | Hypervisor | Option | State |
+|---|---|---|---|
+| Linux | QEMU | `--vhost-user-net` | tested, fastest |
+| Linux | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested |
+| macOS | Virtualization framework (vz) | `--net-dgram` | tested with Linux guests |
+| macOS | QEMU 7.2+ `-netdev stream` | `--net-stream` | not tested with a real QEMU |
+| Windows | QEMU, Hyper-V | | not supported yet |
+
+```sh
+netd --net-stream /tmp/a.sock
+qemu-system-aarch64 ... -netdev stream,id=n0,addr.type=unix,addr.path=/tmp/a.sock \
+  -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a
+```
+
+These links cost an extra copy in the hypervisor, and checksums. A vz
+attachment should set `maximumTransmissionUnit` to 65535: the guest learns its
+MTU over DHCP. `bench/vmtest/vz.sh` shows and tests a complete setup.
+
 ## How the offload path works (`--vhost-user`)
 
 ```

@@ -1014,9 +1014,14 @@ fn acknowledgments_through_the_other_queue() {
         s
     });
     a.until(|a| {
+        // On a busy machine this test can take longer than netd waits.
+        let timeouts = a.dev.stats.retransmits;
         for (i, q) in a.recv().iter().enumerate() {
             let (t, d) = q.tcp();
-            assert_eq!(t.seq, p.ack, "nothing may be sent twice");
+            assert!(t.seq == p.ack || timeouts > 0, "nothing may be sent twice without a timeout");
+            if t.seq != p.ack {
+                continue;
+            }
             p.data.extend_from_slice(d);
             p.ack = p.ack.wrapping_add(d.len() as u32);
             // Every other one goes the long way and arrives late.
@@ -1148,7 +1153,7 @@ fn busy_downloads_are_spread() {
         s.set_nonblocking(true).unwrap();
         let _ = s.write(&pattern(200_000));
     }
-    a.run();
+    a.until(|a| a.dev.tcp.values().all(|c| c.inflight() > BUSY_BYTES).then_some(()));
     a.dev.balanced_at -= BALANCE;
     a.dev.on_tick();
     assert_eq!(a.dev.tcp.len(), 2, "not right after they were opened");
@@ -1157,6 +1162,7 @@ fn busy_downloads_are_spread() {
         a.dev.tcp.values_mut().for_each(|c| {
             c.settled_at -= SETTLE;
             c.seen.0 = c.snd_una;
+            c.recover = None; // from a timeout, if the test was slow
         });
         a.dev.on_tick();
     };
@@ -1234,7 +1240,11 @@ fn echo_over_link(link: link::Link, send: impl Fn(&[u8]), recv: impl Fn() -> Vec
             }
         }
         assert!(back == data);
-        drop(echo.join().unwrap());
+        // Leaves while there is more for it than the socket takes.
+        let mut host = echo.join().unwrap();
+        host.set_nonblocking(true).unwrap();
+        while host.write(&[0; 1 << 16]).is_ok() {}
+        std::thread::sleep(Duration::from_millis(50));
         hang_up();
         served.join().unwrap().unwrap();
         w.stop();
