@@ -464,6 +464,9 @@ struct Tcp {
     /// Acknowledged bytes still at the head of the socket's receive queue.
     discard: usize,
     discard_acks: u32,
+    /// Without a peek offset: what has been sent from there on. The socket's
+    /// queue would have to be read again from its start every time.
+    kept: VecDeque<u8>,
     /// The socket's peek offset does not match snd_nxt.
     peek_fix: bool,
     dupacks: u32,
@@ -532,6 +535,7 @@ impl Tcp {
             fin_acked: false,
             discard: 0,
             discard_acks: 0,
+            kept: VecDeque::new(),
             peek_fix: true, // off until it is set once
             dupacks: 0,
             refused: false,
@@ -759,6 +763,16 @@ impl Tcp {
     /// Takes acknowledged data off the socket and repairs its peek offset.
     fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize, junk: &mut Vec<u8>) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
+        if !peek_off {
+            self.kept.drain(..self.discard.min(self.kept.len()));
+            self.discard = 0;
+            self.discard_acks = 0;
+            self.peek_fix = false;
+            if now && self.kept.is_empty() && self.kept.capacity() > 1 << 20 {
+                self.kept = VecDeque::new();
+            }
+            return Ok(());
+        }
         let due = now || self.peek_fix || self.discard >= batch || (batch == DISCARD_BYTES && self.discard_acks >= DISCARD_ACKS);
         while due && self.discard > 0 {
             let n = os::discard(fd, self.discard, junk);
@@ -776,10 +790,8 @@ impl Tcp {
         // Before that, inflight() still counts the SYN.
         if self.peek_fix && self.state == State::Open {
             self.peek_fix = false;
-            if peek_off {
-                let sent_fin = self.fin_sent && !self.fin_acked;
-                set_peek_off(fd, self.inflight() as i32 - i32::from(sent_fin))?;
-            }
+            let sent_fin = self.fin_sent && !self.fin_acked;
+            set_peek_off(fd, self.inflight() as i32 - i32::from(sent_fin))?;
         }
         Ok(())
     }
@@ -2472,17 +2484,11 @@ impl Dev {
         let mut iov = std::mem::take(&mut self.iov);
         segs.clear();
         iov.clear();
-        let mut skip = 0;
-        if !self.peek_off {
-            // Peeking always starts at the head of the queue there.
-            skip = c.discard + inflight;
-            self.junk.resize(self.junk.len().max(256 << 10), 0);
-            let mut left = skip;
-            while left > 0 {
-                let n = left.min(self.junk.len());
-                iov.push(libc::iovec { iov_base: self.junk.as_mut_ptr().cast(), iov_len: n });
-                left -= n;
-            }
+        // Sent before, and lost.
+        let at = c.discard + inflight;
+        let again = if self.peek_off { 0 } else { c.kept.len().saturating_sub(at) };
+        if again > 0 {
+            want = want.min(again);
         }
 
         // Lay out packets over the available buffers, then fill them all with
@@ -2516,8 +2522,13 @@ impl Dev {
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = iov.as_mut_ptr();
             msg.msg_iovlen = iov.len().min(1024) as _;
+            let peek = if self.peek_off { libc::MSG_PEEK } else { 0 };
             let n = loop {
-                let n = unsafe { libc::recvmsg(c.fd.as_raw_fd(), &mut msg, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+                if again > 0 {
+                    copy_kept(&c.kept, at, &iov);
+                    break total as isize;
+                }
+                let n = unsafe { libc::recvmsg(c.fd.as_raw_fd(), &mut msg, peek | libc::MSG_DONTWAIT) };
                 if n >= 0 || errno() != libc::EINTR {
                     break n;
                 }
@@ -2529,17 +2540,16 @@ impl Dev {
                     libc::EAGAIN => c.readable = false,
                     e => res = Err(io::Error::from_raw_os_error(e)),
                 }
-            } else if n as usize > skip {
-                left = n as usize - skip;
+            } else if n > 0 {
+                left = n as usize;
                 // Edge-triggered: a short read drained the socket, unless the
                 // end of the stream is still to be read.
                 c.readable = left == total || c.hup;
-            } else if c.hup {
-                c.eof = true;
+                if !self.peek_off && again == 0 {
+                    keep(&mut c.kept, &iov, left);
+                }
             } else {
-                // Without a peek offset, "nothing new" and the end of the
-                // stream look alike until the hang-up event arrives.
-                c.eof = self.peek_off;
+                c.eof = true;
                 c.readable = false;
             }
             self.stats.rx_bytes += left as u64;
@@ -2579,6 +2589,39 @@ impl Dev {
         self.segs = segs;
         self.iov = iov;
         res
+    }
+}
+
+/// Appends the first `len` bytes of the buffers.
+fn keep(kept: &mut VecDeque<u8>, iov: &[libc::iovec], mut len: usize) {
+    kept.reserve(len);
+    for v in iov {
+        let n = v.iov_len.min(len);
+        // SAFETY: just written by the caller, and not in the guest's hands.
+        kept.extend(unsafe { std::slice::from_raw_parts(v.iov_base.cast::<u8>(), n) });
+        len -= n;
+        if len == 0 {
+            break;
+        }
+    }
+}
+
+/// Fills the buffers from `at` on.
+fn copy_kept(kept: &VecDeque<u8>, at: usize, iov: &[libc::iovec]) {
+    let (a, b) = kept.as_slices();
+    let mut rest = [a.get(at..).unwrap_or_default(), &b[at.saturating_sub(a.len())..]];
+    for v in iov {
+        let (mut to, mut len) = (v.iov_base.cast::<u8>(), v.iov_len);
+        for r in &mut rest {
+            let n = r.len().min(len);
+            // SAFETY: the buffer has room for iov_len bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(r.as_ptr(), to, n);
+                to = to.add(n);
+            }
+            *r = &r[n..];
+            len -= n;
+        }
     }
 }
 
@@ -2642,7 +2685,7 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
     // One descriptor per guest connection.
     os::raise_file_limit();
     if !os::probe_peek_off() {
-        eprintln!("netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers will be slower");
+        eprintln!("netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers take an extra copy");
     }
     let net = Net::new(guests.iter().map(|g| g.ip));
     std::thread::scope(|s| {

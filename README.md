@@ -45,7 +45,7 @@ payload moves between guest packet buffers and host sockets in one copy:
   `MSG_PEEK` and leaves the socket's queue only when the guest has
   acknowledged it. The socket is the retransmission buffer, so nothing is
   copied for that purpose. Needs `SO_PEEK_OFF` for TCP (host Linux 6.9) for
-  full speed; older hosts work, with extra copies.
+  full speed; elsewhere netd keeps a copy of its own until then.
 * **Guest to guest**: packets are copied once, from one guest's buffers to the
   other's, offload metadata included. If the receiver has no buffers, they wait
   up to 100 ms in the sender's ring instead of being dropped.

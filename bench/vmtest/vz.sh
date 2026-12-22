@@ -3,6 +3,8 @@
 # `netd --net-dgram`. Make the guest's initrd on Linux first:
 #   INITRD_OUT=initrd.gz bench/vmtest/netvm.sh
 #   KERNEL=Image INITRD=initrd.gz bench/vmtest/vz.sh
+# With ROUNDS=n one guest measures speeds n times, and nothing else is tested.
+# NETD is another build to test.
 # KERNEL is an uncompressed arm64 kernel with virtio-pci, -net and -console.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -32,16 +34,17 @@ if [ -z "${NO_HOST:-}" ]; then
   host "rr $("$N/nbench" rr 127.0.0.1:7000 2000)"
   host "crr $("$N/nbench" crr 127.0.0.1:7000 2)"
 fi
-NETD_STATS=1 "$N/netd" --net-dgram "$W/a.sock" --net-dgram "$W/b.sock" --dns 127.0.0.1:7053 \
+NETD_STATS=1 "${NETD:-$N/netd}" --net-dgram "$W/a.sock" --net-dgram "$W/b.sock" --dns 127.0.0.1:7053 \
   --forward 127.0.0.1:15302=192.168.5.16:7000 >"$W/netd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 guest() { # role mac
-  exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM" \
+  exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}" \
     "$2" "$W/$1.sock" "$W/$1-vm.sock" >"$W/$1.log" 2>&1
 }
-guest b 52:54:00:00:00:0b & PIDS+=($!)
+[ -n "${ROUNDS:-}" ] || { guest b 52:54:00:00:00:0b & PIDS+=($!); }
 guest a 52:54:00:00:00:0a & PIDS+=($!); A=$!
 for _ in $(seq "${TIMEOUT:-90}"); do kill -0 $A 2>/dev/null || break; sleep 1; done
+[ -z "${ROUNDS:-}" ] || { tr -d '\r' < "$W/a.log" | grep perf; echo "logs: $W"; exit; }
 host "to guest b $("$N/nbench" up 127.0.0.1:15302 "$SECS")" > "$W/fwd.txt" 2>&1 || true
 { cat "$W/a.log" "$W/fwd.txt"; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt"
 echo "logs: $W"

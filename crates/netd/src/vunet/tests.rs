@@ -404,10 +404,7 @@ fn download(features: u32, peek_off: bool, mss: u16, lose_every: usize) {
     assert_eq!(p.data.len(), data.len());
     assert!(p.data == data);
     let sent = g.dev.stats.rx_bytes as usize;
-    // Where reads cannot start past the data in flight, more is in flight at
-    // each loss, and sent again.
-    let limit = if cfg!(target_os = "linux") { 3 } else { 5 };
-    assert!(sent < limit * data.len(), "{sent} bytes sent for {}", data.len());
+    assert!(sent < 3 * data.len(), "{sent} bytes sent for {}", data.len());
     p.send(&mut g, FIN | ACK, &[], &[]);
     g.until(|g| g.dev.tcp.is_empty().then_some(()));
     writer.join().unwrap();
@@ -1324,4 +1321,25 @@ fn fixes_receive_buffers_for_local_peers_only() {
     let (before, after) = size("127.0.0.1");
     // Linux reports twice what was asked for.
     assert_eq!(after, if *super::RCVBUF > 0 { 2 * *super::RCVBUF } else { before });
+}
+
+#[test]
+fn keeps_data_for_resending() {
+    let mut data = pattern(10_000);
+    let iov = |d: &mut [u8], n: usize| -> Vec<libc::iovec> {
+        d.chunks_mut(n).map(|c| libc::iovec { iov_base: c.as_mut_ptr().cast(), iov_len: c.len() }).collect()
+    };
+    let mut kept = std::collections::VecDeque::with_capacity(12_000);
+    // Wrapped around the end of its memory.
+    kept.extend(vec![0; 8_000]);
+    kept.drain(..7_999);
+    super::keep(&mut kept, &iov(&mut data, 700), 9_999);
+    kept.pop_front();
+    assert_eq!(kept.len(), 9_999);
+    assert!(kept.iter().eq(&data[..9_999]) && !kept.as_slices().1.is_empty());
+    for at in [0, 1, 3_999, 4_000, 4_001, 9_000] {
+        let mut out = vec![0; 999];
+        super::copy_kept(&kept, at, &iov(&mut out, 100));
+        assert!(out == data[at..at + 999], "from {at}");
+    }
 }

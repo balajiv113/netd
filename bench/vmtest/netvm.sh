@@ -57,6 +57,15 @@ if grep -q stress= /proc/cmdline; then
   done
   poweroff -f
 fi
+if grep -q rounds= /proc/cmdline; then
+  # Speeds only.
+  for i in $(seq $(grep -o 'rounds=[^ ]*' /proc/cmdline | cut -d= -f2)); do
+    for t in up1 down1 up4 down4; do
+      say "start $t"; say "perf $t $(nbench ${t%?} $G:7000 $S ${t#${t%?}} 2>&1)"
+    done
+  done
+  poweroff -f
+fi
 ping -c1 -W5 $G >/dev/null && say "ok ping gateway" || say "FAIL ping gateway"
 nslookup test.netd 2>/dev/null | grep -q 10.9.8.7 && say "ok dns" || say "FAIL dns"
 sum=$(wget -q -O - http://$G:7080/blob | md5sum | cut -d' ' -f1)
