@@ -30,10 +30,11 @@
 //! TX ring for a moment instead of being lost.
 //!
 //! Everything in guest memory is untrusted: descriptors are bounds-checked by
-//! `vu::pop_chain`, and headers are copied out before they are looked at.
+//! `ring`, and headers are copied out before they are looked at.
 
 mod filter;
 mod net;
+mod ring;
 mod wire;
 mod writer;
 
@@ -58,10 +59,11 @@ use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{EventConsumer, EventFlag, EventNotifier, new_event_consumer_and_notifier};
 
 use crate::vu::{
-    MAX_POLL, Mem, SOCK_EVENTS, Seg, VState, connect_nb, epoll_add, errno, pop_chain, segs_iov, segs_len, segs_range, segs_read,
+    MAX_POLL, Mem, SOCK_EVENTS, Seg, VState, connect_nb, epoll_add, errno, segs_iov, segs_len, segs_range, segs_read,
     segs_write, set_nodelay, so_error,
 };
 use net::{Msg, Net, Pair, Port};
+use ring::{Map, Popped, Ring};
 use wire::{ACK, ETH, FIN, IP4, Lease, Mac, PSH, RST, SYN, TCP, UDP};
 use writer::Writer;
 
@@ -90,7 +92,7 @@ const WSCALE: u8 = 7;
 /// Guest payload submitted in one socket write.
 const TX_BATCH: usize = 512 << 10;
 /// Host payload received with one call, across several packets.
-const RX_BATCH: usize = 4 * OUR_MSS as usize;
+const RX_BATCH: usize = 16 * OUR_MSS as usize;
 /// Guest TX packets handled before the host sockets are written.
 const TX_BUDGET: usize = 64;
 /// Threads that help a worker with several uploads, and the backlog from which
@@ -190,6 +192,9 @@ fn mark(work: &mut Vec<u64>, tok: u64, c: &mut Tcp) {
 struct Queue<'a> {
     st: VState<'a>,
     mem: &'a Mem,
+    map: &'a Map,
+    /// Set when first needed.
+    ring: Option<Ring>,
     /// Used index when the guest was last considered for an interrupt.
     signalled: &'a mut Option<u16>,
     /// Available index at which the last packet ran out of buffers.
@@ -201,26 +206,50 @@ impl Queue<'_> {
         self.st.get_queue().ready()
     }
 
+    fn ring(&mut self) -> Option<Ring> {
+        if self.ring.is_none() {
+            let q = self.st.get_queue();
+            self.ring = Ring::new(self.map, q.size(), q.desc_table(), q.avail_ring(), q.used_ring());
+            if self.ring.is_none() {
+                eprintln!("netd: vhost-user-net: queue is not in guest memory");
+            }
+        }
+        self.ring
+    }
+
+    /// Takes the next chain, appending its buffers to `segs`.
+    fn pop(&mut self, writable: bool, segs: &mut Vec<Seg>) -> Option<u16> {
+        self.ring()?;
+        let ring = self.ring.as_mut()?;
+        let q = self.st.get_queue_mut();
+        loop {
+            let next = q.next_avail();
+            let popped = ring.pop(self.map, next, writable, segs);
+            if let Popped::Empty = popped {
+                return None;
+            }
+            q.set_next_avail(next.wrapping_add(1));
+            match popped {
+                Popped::Chain(head) => return Some(head),
+                Popped::Malformed(head) => {
+                    eprintln!("netd: vhost-user-net: dropping malformed descriptor chain");
+                    if let Some(head) = head {
+                        let idx = ring.publish(q.next_used(), &[(head, 0)]);
+                        q.set_next_used(idx);
+                    }
+                }
+                Popped::Empty => unreachable!(),
+            }
+        }
+    }
+
     fn publish(&mut self, used: &[(u16, u32)]) {
         if used.is_empty() {
             return;
         }
+        let Some(ring) = self.ring() else { return };
         let q = self.st.get_queue_mut();
-        let (base, size) = (q.used_ring(), q.size());
-        let mut idx = q.next_used();
-        for &(head, len) in used {
-            let at = GuestAddress(base + 4 + 8 * u64::from(idx % size));
-            let elem = (u64::from(head) | u64::from(len) << 32).to_le();
-            if let Err(e) = self.mem.write_obj(elem, at) {
-                eprintln!("netd: vhost-user-net: used ring: {e}");
-                return;
-            }
-            idx = idx.wrapping_add(1);
-        }
-        if let Err(e) = self.mem.store(idx.to_le(), GuestAddress(base + 2), Ordering::Release) {
-            eprintln!("netd: vhost-user-net: used ring: {e}");
-            return;
-        }
+        let idx = ring.publish(q.next_used(), used);
         q.set_next_used(idx);
     }
 
@@ -276,7 +305,7 @@ impl Queue<'_> {
         let mut got = 0;
         while got < need {
             let s0 = segs.len();
-            let Some(head) = pop_chain(&mut self.st, self.mem, true, segs) else {
+            let Some(head) = self.pop(true, segs) else {
                 self.dry = Some(self.st.get_queue().next_avail());
                 break;
             };
@@ -697,9 +726,9 @@ impl Tcp {
     }
 
     /// Takes acknowledged data off the socket and repairs its peek offset.
-    fn sync_socket(&mut self, now: bool, peek_off: bool) -> io::Result<()> {
+    fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
-        let due = now || self.peek_fix || self.discard >= DISCARD_BYTES || self.discard_acks >= DISCARD_ACKS;
+        let due = now || self.peek_fix || self.discard >= batch || (batch == DISCARD_BYTES && self.discard_acks >= DISCARD_ACKS);
         while due && self.discard > 0 {
             let n = unsafe { libc::recv(fd, std::ptr::null_mut(), self.discard, libc::MSG_TRUNC | libc::MSG_DONTWAIT) };
             match n {
@@ -913,6 +942,8 @@ struct Dev {
     mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
     /// Memory that the backlog's pieces point into.
     held_mem: Option<Arc<Mem>>,
+    /// Where it is mapped.
+    map: Arc<Map>,
     /// Guest packets held by the backlogs.
     held: usize,
     vrings: Vec<VringRwLock>,
@@ -931,6 +962,7 @@ struct Dev {
     peek_off: bool,
     tx_batch: usize,
     rx_batch: usize,
+    discard: usize,
     max_inflight: usize,
     ack_bytes: usize,
     late_irq: bool,
@@ -1010,6 +1042,7 @@ impl Dev {
             fwd_at: None,
             mem: None,
             held_mem: None,
+            map: Arc::new(Map::new(&Mem::new())),
             held: 0,
             vrings: Vec::new(),
             tx_signalled: None,
@@ -1029,6 +1062,7 @@ impl Dev {
             quiet: 0,
             max_quiet: knob("NETD_QUIET", MAX_QUIET as usize) as u16,
             tx_batch: knob("NETD_TX_BATCH", TX_BATCH),
+            discard: knob("NETD_DISCARD", DISCARD_BYTES),
             rx_batch: knob("NETD_RX_BATCH", RX_BATCH),
             max_inflight: knob("NETD_MAX_INFLIGHT", usize::MAX),
             ack_bytes: knob("NETD_ACK_BYTES", 0),
@@ -1074,10 +1108,12 @@ impl Dev {
         if self.held_mem.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &mem)) {
             self.release_held();
             self.held_mem = Some(mem.clone());
+            self.map = Arc::new(Map::new(&mem));
         }
+        let map = self.map.clone();
         let mut sig = self.tx_signalled;
         {
-            let mut txq = Queue { st: vrings[TXQ].get_mut(), mem: &mem, signalled: &mut sig, dry: None };
+            let mut txq = Queue { st: vrings[TXQ].get_mut(), mem: &mem, map: &map, ring: None, signalled: &mut sig, dry: None };
             // The driver only starts over at zero after a guest reset, which
             // ended all of its connections.
             if std::mem::take(&mut self.stopped) && txq.st.get_queue().next_avail() == 0 {
@@ -1177,7 +1213,7 @@ impl Dev {
         done.extend(self.fwd.drain(..).map(|f| (f.head, 0)));
         self.held = 0;
         if let (false, Some(v), Some(mem)) = (done.is_empty(), self.vrings.get(TXQ), &self.held_mem) {
-            let mut q = Queue { st: v.get_mut(), mem, signalled: &mut self.tx_signalled, dry: None };
+            let mut q = Queue { st: v.get_mut(), mem, map: &self.map, ring: None, signalled: &mut self.tx_signalled, dry: None };
             q.publish(&done);
             q.signal();
         }
@@ -1515,7 +1551,7 @@ impl Dev {
         let mut done = Vec::new();
         for _ in 0..TX_BUDGET {
             segs.clear();
-            let Some(head) = pop_chain(&mut txq.st, txq.mem, false, &mut segs) else { break };
+            let Some(head) = txq.pop(false, &mut segs) else { break };
             self.stats.tx_pkts += 1;
             if self.on_packet(&segs, head, self.held < hold) {
                 self.held += 1;
@@ -1637,7 +1673,8 @@ impl Dev {
             if i > 0 && !(st.is_enabled() && net::in_use(st.get_queue(), &mem)) {
                 continue;
             }
-            let mut q = Queue { st, mem: &mem, signalled: &mut side.signalled, dry: None };
+            let map = Map::new(&mem);
+            let mut q = Queue { st, mem: &mem, map: &map, ring: None, signalled: &mut side.signalled, dry: None };
             return q.ready().then(|| f(self, &mut q, side.features, pair));
         }
         None
@@ -2065,7 +2102,7 @@ impl Dev {
         }
         let port = self.port.clone();
         let mut side = port.pairs[self.pair].rx.lock().unwrap();
-        let rxq = &mut Queue { st: rx.get_mut(), mem: txq.mem, signalled: &mut side.signalled, dry: None };
+        let rxq = &mut Queue { st: rx.get_mut(), mem: txq.mem, map: txq.map, ring: None, signalled: &mut side.signalled, dry: None };
         if rxq.ready() {
             self.requeue_starved();
         }
@@ -2179,7 +2216,7 @@ impl Dev {
             return;
         }
         if c.state != State::SynSent
-            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off)).is_err()
+            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard)).is_err()
         {
             self.abort(tok, true);
             return;
@@ -2196,7 +2233,7 @@ impl Dev {
         let Some(c) = self.tcp.get_mut(&tok) else { return };
         if c.fin_acked && c.wr_shut && c.acked == c.rcv_nxt {
             // Closing a socket with unread data would reset the peer.
-            let _ = c.sync_socket(true, self.peek_off);
+            let _ = c.sync_socket(true, self.peek_off, 0);
             self.remove(tok);
         } else if !c.later && (c.acked != c.rcv_nxt || c.discard > 0) {
             c.later = true;

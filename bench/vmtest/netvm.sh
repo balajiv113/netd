@@ -65,8 +65,11 @@ i=0; until ping -c1 -W1 $B >/dev/null; do i=$((i+1)); [ $i -lt 90 ] || { say "FA
 perf g2g-up1 $B; perf g2g-down1 $B -R; perf g2g-up4 $B -P 4; perf g2g-bidir $B --bidir
 say "g2g-rr $(nbench rr $B:7000 2000 2>&1)"
 say "g2g-crr $(nbench crr $B:7000 2 2>&1)"
-iperf3 -s -1 -p 5301 >/dev/null 2>&1 & say fwd-ready
-wait $!
+iperf3 -s -1 -p 5301 >/dev/null 2>&1 & fwd=$!
+# Port 5301 in state LISTEN.
+until cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -q ':14B5 .* 0A '; do sleep 0.1; done
+say fwd-ready
+wait $fwd
 say DONE; poweroff -f
 EOS
 chmod +x "$R/init" "$R/dhcp.sh"

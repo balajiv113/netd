@@ -28,12 +28,45 @@ GUEST = {
 NETD = {
     "1q": (1, {}, "profile", list(GUEST), 2),
     "1q-noreserve": (1, {"NETD_NO_RESERVE": "1"}, "", ["plain"], 2),
-    "1q-writers2": (1, {"NETD_WRITERS": "2"}, "", ["plain"], 2),
-    "1q-rx1m": (1, {"NETD_RX_BATCH": "1047680"}, "", ["plain"], 2),
+    "1q-rx256k": (1, {"NETD_RX_BATCH": "261920"}, "", ["plain"], 2),
+    "1q-discard512k": (1, {"NETD_DISCARD": "524288"}, "", ["plain"], 2),
     "2q": (2, {}, "", ["plain"], 2),
 }
 ROUNDS = 2
 MEM = "memory-backend-memfd,id=mem,size=2048M,share=on"
+
+
+COPY = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+int main(void) {
+    int offs[] = {0, 1, 8, 16, 32, 63, 64, 128, 512, 2048, 4032, 4064, 4088, 4095};
+    char *a = aligned_alloc(4096, 1 << 21), *b = aligned_alloc(4096, 1 << 21);
+    memset(a, 1, 1 << 21); memset(b, 1, 1 << 21);
+    for (int k = 0; k < 2; k++) for (int i = 0; i < 14; i++) {
+        struct timespec t, u; long n = 0; double s;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        do {
+            for (int j = 0; j < 15; j++) {
+                char *src = a + j * 65536 + (k ? offs[i] : 0), *dst = b + j * 65536 + (k ? 0 : offs[i]); long c = 65536;
+                asm volatile("rep movsb" : "+S"(src), "+D"(dst), "+c"(c) : : "memory");
+                n += 65536;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &u); s = u.tv_sec - t.tv_sec + 1e-9 * (u.tv_nsec - t.tv_nsec);
+        } while (s < 0.05);
+        printf("%s+%d=%.1f ", k ? "src" : "dst", offs[i], n / s / 1e9);
+    }
+    puts("GB/s");
+}
+"""
+
+
+def copy_speed():
+    """Kernels copy with rep movsb, whose speed depends on the alignment."""
+    subprocess.run(["gcc", "-O2", "-x", "c", "-", "-o", "/tmp/copy"], input=COPY, text=True, check=True)
+    log("rep movsb:", subprocess.run(["/tmp/copy"], capture_output=True, text=True).stdout.strip())
 
 
 def host_huge(on):
@@ -97,6 +130,7 @@ def profile_one(g, tag, t, extra):
 
 
 def main():
+    copy_speed()
     server = subprocess.Popen(["iperf3", "-s", "-p", "5201"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     nb = subprocess.Popen([BIN / "nbench", "server", f"0.0.0.0:{NBENCH_PORT}"])
     args = type("Args", (), {"vcpus": 2, "secs": SECS})
