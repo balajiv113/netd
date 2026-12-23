@@ -82,11 +82,19 @@ const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
 
 /// Receive window per connection, and its scale.
 const DEFAULT_WINDOW: u32 = 2 << 20;
+/// With a pumped card, whose guest has more under way.
+const EMBEDDED_WINDOW: u32 = 8 << 20;
 const WSCALE: u8 = 7;
 /// Guest payload submitted in one socket write.
 const TX_BATCH: usize = 512 << 10;
 /// Host payload received with one call, across several packets.
 const RX_BATCH: usize = 16 * OUR_MSS as usize;
+/// With a pumped card: host payload read before the guest has buffers for it,
+/// at most and with one call, and passes with work at hand for each look for
+/// new events.
+const READ_AHEAD: usize = 512 << 10;
+const READ_AHEAD_ONCE: usize = 256 << 10;
+const PUMPED_PASSES: u64 = 64;
 /// Guest TX packets handled before the host sockets are written.
 const TX_BUDGET: usize = 64;
 /// Threads that help a worker with several uploads, and the backlog from which
@@ -162,6 +170,15 @@ pub enum Attach {
     Vz,
 }
 
+/// How a card in this program (hooks/vz) does its share of the work.
+#[derive(Clone, Copy)]
+struct Pump {
+    /// Returns whether there was work. With `true` for the last look before
+    /// this thread sleeps; the card then kicks when there is more.
+    run: extern "C" fn(*mut libc::c_void, bool) -> bool,
+    card: *mut libc::c_void,
+}
+
 /// A guest's socket, address and port forwards.
 pub struct Guest {
     pub attach: Attach,
@@ -170,9 +187,15 @@ pub struct Guest {
     pub forwards: Forwards,
 }
 
+/// Netd is a part of the program that runs the guests.
+pub static EMBEDDED: AtomicBool = AtomicBool::new(false);
+
 /// A size that bench/tune.py varies through the environment.
 /// Receive window offered to the guest.
-static WINDOW: LazyLock<u32> = LazyLock::new(|| knob("NETD_WINDOW", DEFAULT_WINDOW as usize) as u32);
+static WINDOW: LazyLock<u32> = LazyLock::new(|| {
+    let default = if EMBEDDED.load(Ordering::SeqCst) { EMBEDDED_WINDOW } else { DEFAULT_WINDOW };
+    knob("NETD_WINDOW", default as usize) as u32
+});
 
 /// Receive buffer of sockets to the host itself. In benchmarks on Linux,
 /// larger ones made single downloads erratic on AMD hosts, and smaller ones
@@ -1003,6 +1026,8 @@ struct Dev {
     peek_off: bool,
     /// Buffers are not the guest's own memory; someone copies from them next.
     bounce: bool,
+    /// Moves packets between the guest's queues and ours, on this thread.
+    pump: Option<Pump>,
     tx_batch: usize,
     rx_batch: usize,
     discard: usize,
@@ -1083,6 +1108,7 @@ impl Dev {
             now: Instant::now(),
             peek_off: os::probe_peek_off(),
             bounce: false,
+            pump: None,
             writers: Vec::new(),
             max_writers: knob("NETD_WRITERS", WRITERS),
             offload: OFFLOAD,
@@ -1218,7 +1244,11 @@ impl Dev {
             self.now = Instant::now();
             self.stats.passes += 1;
             let before = self.stats.work();
-            self.poll_sockets();
+            let mut pumped = self.pump(false);
+            // A look costs a system call, which work at hand can do without.
+            if self.pump.is_none() || self.work.is_empty() || self.stats.passes.is_multiple_of(PUMPED_PASSES) {
+                self.poll_sockets();
+            }
             if self.tick.is_some_and(|t| t.1 <= self.now) {
                 self.on_tick();
             }
@@ -1229,7 +1259,8 @@ impl Dev {
                 self.forward(txq, false);
             }
             self.service_all(rx, txq, false);
-            let worked = self.stats.work() != before;
+            pumped |= self.pump.is_some() && self.read_ahead();
+            let worked = self.stats.work() != before || pumped;
             if worked {
                 last_work = self.now;
             }
@@ -1254,6 +1285,7 @@ impl Dev {
             let mut more = self.service_all(rx, txq, true);
             more |= self.forward(txq, true);
             more |= txq.ready() && txq.arm();
+            more |= self.pump(true);
             if !more && self.work.is_empty() && self.me().inbox.sleep() {
                 break;
             }
@@ -1449,6 +1481,38 @@ impl Dev {
     }
 
     // ---- host sockets ----
+
+    fn pump(&self, sleep: bool) -> bool {
+        self.pump.is_some_and(|p| (p.run)(p.card, sleep))
+    }
+
+    /// While the guest has no buffers: reads what is to go into the next ones.
+    fn read_ahead(&mut self) -> bool {
+        if self.peek_off || self.bounce {
+            return false;
+        }
+        let mut any = false;
+        for tok in &self.starved {
+            let Some(c) = self.tcp.get_mut(tok) else { continue };
+            if !c.readable || c.eof || c.fin_acked || c.unsent() >= READ_AHEAD {
+                continue;
+            }
+            c.kept.room(READ_AHEAD_ONCE, &mut self.room, &mut self.spare);
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = self.room.as_mut_ptr();
+            msg.msg_iovlen = self.room.len() as _;
+            let n = unsafe { libc::recvmsg(c.fd.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
+            if n > 0 {
+                c.kept.add(n as usize);
+                c.readable = n as usize == READ_AHEAD_ONCE || c.hup;
+                any = true;
+            } else if n < 0 && errno() == libc::EAGAIN {
+                c.readable = false;
+            }
+            // Others, and the end, are for when it is sent.
+        }
+        any
+    }
 
     fn poll_sockets(&mut self) {
         let mut events = std::mem::take(&mut self.events);
@@ -2673,6 +2737,9 @@ impl Worker {
     }
 
     fn run(&self) {
+        if EMBEDDED.load(Ordering::Relaxed) {
+            os::prefer_fast_cores();
+        }
         let mut events = Vec::with_capacity(os::MAX_EVENTS);
         let mut timeout = None;
         loop {
@@ -2695,7 +2762,7 @@ impl Worker {
 
 /// Serves all guests forever; a new device is created for every frontend
 /// (QEMU) connection.
-pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
+pub fn serve(guests: Vec<Guest>, cfg: Config) -> std::convert::Infallible {
     // One descriptor per guest connection.
     os::raise_file_limit();
     if !os::probe_peek_off() {

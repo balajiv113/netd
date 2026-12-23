@@ -1,5 +1,6 @@
-// A network card for Apple's Virtualization framework that is served by a
-// separate netd process (`netd --net-vz PATH`). Needs macOS 27.
+// A network card for Apple's Virtualization framework that is served by netd
+// (`--net-vz PATH`), as a process of its own or inside this program. Needs
+// macOS 27.
 //
 // The program that runs the VM links this file's implementation, creates the
 // device's configuration, and adds it to `customVirtioDevices` of the VM's.
@@ -15,12 +16,16 @@ extern "C" {
 // NULL before macOS 27. `path` is netd's socket. Use it for one VM only.
 void *_Nullable netd_vz_device_create(const char *_Nonnull path, const uint8_t mac[_Nonnull 6]);
 
+// The same if netd runs in this program (see crates/netd/include/netd.h), which
+// is faster. It would work with a separate netd too, but slower.
+void *_Nullable netd_vz_device_create_local(const char *_Nonnull path, const uint8_t mac[_Nonnull 6]);
+
 #ifdef __cplusplus
 }
 #endif
 
 // What both processes have to agree on; see crates/netd/src/vunet/vz.rs.
-#define NETD_VZ_MAGIC "netdvz01"
+#define NETD_VZ_MAGIC "netdvz02"
 #define NETD_VZ_QUEUE 256   // descriptors per queue
 #define NETD_VZ_PARTS 64    // per packet
 #define NETD_VZ_SLOT 0x10100 // packet header and the largest frame
@@ -51,4 +56,6 @@ struct netd_vz_ready {
     uint64_t features; // that the guest has accepted
     uint64_t ram_start; // guest-physical
     uint64_t ram_size;  // 0 if it could not be shared
+    // If netd is in this program: bool pump(card, sleep), for its thread to call.
+    uint64_t pump, card;
 };

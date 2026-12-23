@@ -6,6 +6,7 @@
 # With ROUNDS=n one guest measures speeds n times, and nothing else is tested.
 # NETD is another build to test.
 # LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
+# LINK=local does so with both guests and netd in one program.
 # LINK=qemu and LINK=stream boot the guests with QEMU ($QEMU) on `--net-dgram`
 # and `--net-stream`.
 # VCPUS (2) is the size of the guests, APPEND goes to their command line.
@@ -23,9 +24,10 @@ cat > "$W/e.plist" <<'EOS'
 EOS
 LINK=${LINK:-dgram}
 QEMU=${QEMU:-qemu-system-aarch64}
-case $LINK in hook) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
+case $LINK in hook | local) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
 clang -O2 -Wall -fobjc-arc -c -o "$W/hook.o" "$ROOT/hooks/vz/netd_vz.m"
-swiftc -O -o "$W/vzguest" -import-objc-header "$ROOT/hooks/vz/netd_vz.h" "$ROOT/bench/vmtest/vzguest.swift" "$W/hook.o"
+cat "$ROOT/hooks/vz/netd_vz.h" "$ROOT/crates/netd/include/netd.h" > "$W/vzguest.h"
+swiftc -O -o "$W/vzguest" -import-objc-header "$W/vzguest.h" "$ROOT/bench/vmtest/vzguest.swift" "$W/hook.o" "$N/libnetd.a"
 codesign -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
 mkdir "$W/www"; echo small-file > "$W/www/small"
 head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5 -q "$W/www/blob")
@@ -42,11 +44,15 @@ if [ -z "${NO_HOST:-}" ]; then
   host "rr $("$N/nbench" rr 127.0.0.1:7000 2000)"
   host "crr $("$N/nbench" crr 127.0.0.1:7000 2)"
 fi
-NETD_STATS=1 "${NETD:-$N/netd}" $O "$W/a.sock" $O "$W/b.sock" --dns 127.0.0.1:7053 \
-  --forward 127.0.0.1:15302=192.168.5.16:7000 >"$W/netd.log" 2>&1 & PIDS+=($!)
-for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
+OPTIONS=($O "$W/a.sock" $O "$W/b.sock" --dns 127.0.0.1:7053 --forward 127.0.0.1:15302=192.168.5.16:7000)
+if [ $LINK != local ]; then
+  NETD_STATS=1 "${NETD:-$N/netd}" "${OPTIONS[@]}" >"$W/netd.log" 2>&1 & PIDS+=($!)
+  for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
+fi
+cmdline() { echo "rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}"; }
 guest() { # role mac
-  local args="rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}" dev=
+  local args dev=
+  args=$(cmdline "$1")
   case $LINK in
     qemu) dev="-netdev dgram,id=n0,local.type=fd,local.str={fd}" ;;
     stream) dev="-netdev stream,id=n0,addr.type=fd,addr.str={fd}" ;;
@@ -55,11 +61,21 @@ guest() { # role mac
     $dev -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,romfile=" \
     -kernel "$KERNEL" -initrd "$INITRD" -append "console=ttyAMA0 $args" >"$W/$1.log" 2>&1 </dev/null
   exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 $args" \
-    "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" >"$W/$1.log" 2>&1
+    "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" - >"$W/$1.log" 2>&1
 }
-[ -n "${ROUNDS:-}" ] || { guest b 52:54:00:00:00:0b & PIDS+=($!); }
-guest a 52:54:00:00:00:0a & PIDS+=($!); A=$!
-for _ in $(seq "${TIMEOUT:-90}"); do kill -0 $A 2>/dev/null || break; sleep 1; done
+if [ $LINK = local ]; then
+  VMS=("console=hvc0 $(cmdline a)" 52:54:00:00:00:0a "$W/a.sock" local "$W/a.log")
+  [ -n "${ROUNDS:-}" ] || VMS+=("console=hvc0 $(cmdline b)" 52:54:00:00:00:0b "$W/b.sock" local "$W/b.log")
+  NETD_STATS=1 NETD_OPTIONS=$(printf '%s %s\n' "${OPTIONS[@]}") \
+    "$W/vzguest" "$KERNEL" "$INITRD" "${VMS[@]}" >"$W/netd.log" 2>&1 & PIDS+=($!); A=$!
+else
+  [ -n "${ROUNDS:-}" ] || { guest b 52:54:00:00:00:0b & PIDS+=($!); }
+  guest a 52:54:00:00:00:0a & PIDS+=($!); A=$!
+fi
+for _ in $(seq "${TIMEOUT:-90}"); do
+  kill -0 $A 2>/dev/null && ! grep -qs "a DONE" "$W/a.log" || break
+  sleep 1
+done
 [ -z "${ROUNDS:-}" ] || { tr -d '\r' < "$W/a.log" | grep perf; echo "logs: $W"; exit; }
 { ! grep -q DONE "$W/a.log" || host "to guest b $("$N/nbench" up 127.0.0.1:15302 "$SECS")"; } > "$W/fwd.txt" 2>&1 || true
 { cat "$W/a.log" "$W/fwd.txt"; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt"

@@ -38,6 +38,7 @@ WAYS = {
     "vz-gvproxy": ("vz", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
     "vz-gvproxy-jumbo": ("vz", "gvproxy", "192.168.127.254", 65520, "MTU set by hand"),
     "vz-netd": ("vz", "--net-dgram", "192.168.5.2", None, "MTU 65520"),
+    "vz-netd-local": ("vz", "local", "192.168.5.2", None, "MTU 65520, hooks/vz with netd in the VM's program"),
     "vz-netd-hook": ("vz", "--net-vz", "192.168.5.2", None, "MTU 65520, hooks/vz"),
     "qemu-slirp": ("qemu", "slirp", "10.0.2.2", 1500, "-netdev user"),
     "qemu-gvproxy": ("qemu", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
@@ -120,14 +121,17 @@ def measure(name, vzguest, secs, crr=True):
                        "-listen-vfkit" if hyp == "vz" else "-listen-qemu", listen], w / "net.log")
         elif net.startswith("--"):
             procs.add([BIN / "netd", net, s], w / "net.log")
-        if net not in ("nat", "slirp"):
+        if net not in ("nat", "slirp", "local"):
             wait_for(s.exists)
         args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0'} rdinit=/init quiet role=a secs={secs} compare={host}{'' if crr else ' nocrr'}"
         args += f" mtu={mtu}" if mtu else ""
         log = w / "guest.log"
         if hyp == "vz":
-            own = {"nat": "nat", "--net-vz": "hook"}.get(net, w / "vm.sock")
-            vm = procs.add([vzguest, E["KERNEL"], E["INITRD"], args, MAC, s, own], log, env={**E, "MTU": str(mtu or 65535)})
+            own = {"nat": "nat", "--net-vz": "hook", "local": "local"}.get(net, w / "vm.sock")
+            env = {**E, "MTU": str(mtu or 65535)}
+            if net == "local":
+                env["NETD_OPTIONS"] = f"--net-vz {s}"
+            vm = procs.add([vzguest, E["KERNEL"], E["INITRD"], args, MAC, s, own, "-"], log, env=env)
         else:
             dev, run = f"virtio-net-pci,netdev=n0,mac={MAC},rx_queue_size=1024,romfile=", []
             if net == "slirp":
@@ -173,7 +177,8 @@ def build(w):
     v = ROOT / "bench" / "vmtest" / "vzguest.swift"
     h = ROOT / "hooks" / "vz"
     subprocess.run(["clang", "-O2", "-fobjc-arc", "-c", "-o", w / "hook.o", h / "netd_vz.m"], check=True)
-    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", "-import-objc-header", h / "netd_vz.h", v, w / "hook.o"], check=True)
+    (w / "vzguest.h").write_text(f'#include "{h}/netd_vz.h"\n#include "{ROOT}/crates/netd/include/netd.h"\n')
+    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", "-import-objc-header", w / "vzguest.h", v, w / "hook.o", BIN / "libnetd.a"], check=True)
     subprocess.run(["codesign", "-s", "-", "--entitlements", w / "e.plist", w / "vzguest"], check=True, stderr=subprocess.DEVNULL)
     return w / "vzguest"
 

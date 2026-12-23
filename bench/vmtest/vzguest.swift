@@ -1,9 +1,13 @@
-// Boots a Linux guest with Apple's Virtualization framework, its network card
-// connected to `netd --net-dgram`:
-//   vzguest KERNEL INITRD CMDLINE MAC NETD_SOCKET OWN_SOCKET
-// or, if OWN_SOCKET is "hook", to `netd --net-vz` through hooks/vz, or if it is
-// "nat", to the framework's own NAT. MTU (65535) is for sockets.
-// The guest's console goes to standard output. See vz.sh.
+// Boots Linux guests with Apple's Virtualization framework:
+//   vzguest KERNEL INITRD {CMDLINE MAC NETD_SOCKET LINK LOG}...
+// LINK is how a guest's network card reaches netd:
+//   hook   `--net-vz` through hooks/vz
+//   local  the same with netd in this program, started with the options in
+//          $NETD_OPTIONS, one per line
+//   nat    not at all: the framework's own NAT
+//   or the name of its own socket for `--net-dgram`; MTU (65535) is for these.
+// The guest's console goes to LOG, or to standard output if that is "-". See
+// vz.sh.
 import Foundation
 import Virtualization
 
@@ -28,56 +32,76 @@ func call(_ f: (Int32, UnsafePointer<sockaddr>, socklen_t) -> Int32, _ s: Int32,
     if r < 0 { fail("\(path): \(String(cString: strerror(errno)))") }
 }
 
-let a = CommandLine.arguments
-guard a.count == 7 else { fail("wrong arguments") }
+let args = CommandLine.arguments
+let env = ProcessInfo.processInfo.environment
+guard args.count >= 8, args.count % 5 == 3 else { fail("wrong arguments") }
+if let options = env["NETD_OPTIONS"], let e = netd_start(options) { fail("netd: \(String(cString: e))") }
 
-let c = VZVirtualMachineConfiguration()
-let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: a[1]))
-boot.initialRamdiskURL = URL(fileURLWithPath: a[2])
-boot.commandLine = a[3]
-c.bootLoader = boot
-c.cpuCount = Int(ProcessInfo.processInfo.environment["VCPUS"] ?? "") ?? 2
-c.memorySize = 1 << 30
-if a[6] == "hook" {
-    let mac = a[4].split(separator: ":").compactMap { UInt8($0, radix: 16) }
-    guard mac.count == 6 else { fail("bad MAC address") }
-    guard #available(macOS 27.0, *), let p = netd_vz_device_create(a[5], mac) else { fail("the hook needs macOS 27") }
-    c.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(p).takeRetainedValue()]
-} else if a[6] == "nat" {
-    let net = VZVirtioNetworkDeviceConfiguration()
-    net.attachment = VZNATNetworkDeviceAttachment()
-    net.macAddress = VZMACAddress(string: a[4])!
-    c.networkDevices = [net]
-} else {
+func configuration(_ cmdline: String, _ mac: String, _ path: String, _ link: String, _ log: String) -> VZVirtualMachineConfiguration {
+    let c = VZVirtualMachineConfiguration()
+    let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: args[1]))
+    boot.initialRamdiskURL = URL(fileURLWithPath: args[2])
+    boot.commandLine = cmdline
+    c.bootLoader = boot
+    c.cpuCount = Int(env["VCPUS"] ?? "") ?? 2
+    c.memorySize = UInt64(env["MEMORY_MB"] ?? "").map { $0 << 20 } ?? 1 << 30
+    if link == "hook" || link == "local" {
+        let bytes = mac.split(separator: ":").compactMap { UInt8($0, radix: 16) }
+        guard bytes.count == 6 else { fail("bad MAC address") }
+        guard #available(macOS 27.0, *), let p = link == "hook" ? netd_vz_device_create(path, bytes) : netd_vz_device_create_local(path, bytes) else {
+            fail("the hook needs macOS 27")
+        }
+        c.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(p).takeRetainedValue()]
+    } else {
+        let net = VZVirtioNetworkDeviceConfiguration()
+        guard let address = VZMACAddress(string: mac) else { fail("bad MAC address") }
+        net.macAddress = address
+        net.attachment = link == "nat" ? VZNATNetworkDeviceAttachment() : attachment(path, own: link)
+        c.networkDevices = [net]
+    }
+    var out = FileHandle.standardOutput
+    if log != "-" {
+        FileManager.default.createFile(atPath: log, contents: nil)
+        guard let f = FileHandle(forWritingAtPath: log) else { fail("cannot write \(log)") }
+        out = f
+    }
+    let con = VZVirtioConsoleDeviceSerialPortConfiguration()
+    con.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
+    c.serialPorts = [con]
+    c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    do { try c.validate() } catch { fail("\(error)") }
+    return c
+}
+
+func attachment(_ path: String, own: String) -> VZNetworkDeviceAttachment {
     let s = socket(AF_UNIX, SOCK_DGRAM, 0)
     var size: Int32 = 4 << 20
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size, 4)
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, 4)
-    unlink(a[6])
-    call(bind, s, a[6])
-    call(connect, s, a[5])
+    unlink(own)
+    call(bind, s, own)
+    call(connect, s, path)
     _ = "VFKT".withCString { send(s, $0, 4, 0) }
-
-    let net = VZVirtioNetworkDeviceConfiguration()
     let link = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: s))
-    link.maximumTransmissionUnit = Int(ProcessInfo.processInfo.environment["MTU"] ?? "") ?? 65535
-    net.attachment = link
-    guard let mac = VZMACAddress(string: a[4]) else { fail("bad MAC address") }
-    net.macAddress = mac
-    c.networkDevices = [net]
+    link.maximumTransmissionUnit = Int(env["MTU"] ?? "") ?? 65535
+    return link
 }
-let con = VZVirtioConsoleDeviceSerialPortConfiguration()
-con.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: .standardOutput)
-c.serialPorts = [con]
-c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
 
 class Delegate: NSObject, VZVirtualMachineDelegate {
-    func guestDidStop(_ vm: VZVirtualMachine) { exit(0) }
+    var running = 0
+    func guestDidStop(_ vm: VZVirtualMachine) {
+        running -= 1
+        if running == 0 { exit(0) }
+    }
     func virtualMachine(_ vm: VZVirtualMachine, didStopWithError e: Error) { fail("\(e)") }
 }
-do { try c.validate() } catch { fail("\(error)") }
-let vm = VZVirtualMachine(configuration: c)
 let delegate = Delegate()
-vm.delegate = delegate
-vm.start { if case .failure(let e) = $0 { fail("\(e)") } }
+let vms = stride(from: 3, to: args.count, by: 5).map { i in
+    VZVirtualMachine(configuration: configuration(args[i], args[i + 1], args[i + 2], args[i + 3], args[i + 4]))
+}
+delegate.running = vms.count
+for vm in vms {
+    vm.delegate = delegate
+    vm.start { if case .failure(let e) = $0 { fail("\(e)") } }
+}
 dispatchMain()

@@ -4,6 +4,9 @@
 //! memory shared with netd. Packets from the guest are named by their address
 //! in the guest's memory, which is mapped here too; packets to the guest go
 //! through buffers in the shared memory.
+//!
+//! In one program with netd the hook does its work on netd's thread (`Pump`),
+//! and has netd fill the guest's own buffers if it can find out where they are.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -13,11 +16,11 @@ use std::time::Duration;
 
 use super::mem::{Mem, Share};
 use super::ring::Vring;
-use super::{RXQ, TXQ, Worker, virtio};
+use super::{Pump, RXQ, TXQ, Worker, virtio};
 use crate::os;
 
 // See hooks/vz/netd_vz.h.
-const MAGIC: &[u8; 8] = b"netdvz01";
+const MAGIC: &[u8; 8] = b"netdvz02";
 const QUEUE: u16 = 256;
 const SLOT: u64 = 0x10100;
 const RINGS: [u64; 2] = [0, 0x4000];
@@ -30,6 +33,7 @@ const FEATURES: u64 = 1 << virtio::F_CSUM
     | 1 << virtio::F_GUEST_CSUM
     | 1 << virtio::F_GUEST_TSO4
     | 1 << virtio::F_HOST_TSO4
+    | 1 << virtio::F_MRG_RXBUF
     | 1 << virtio::F_VERSION_1;
 /// Buffers for packets to the guest; few, so that they stay in the caches.
 const RX_SLOTS: usize = 24;
@@ -163,6 +167,13 @@ fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
     }
 }
 
+/// Whether the other end of a socket is this program.
+fn is_ours(s: &UnixStream) -> bool {
+    let (mut pid, mut len) = (0, size_of::<libc::pid_t>() as libc::socklen_t);
+    let e = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    e == 0 && pid as u32 == std::process::id()
+}
+
 /// Serves the guest until its program leaves.
 pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
     // Buffers for both directions; those from the guest are only used if its
@@ -188,7 +199,7 @@ pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
     drop((tx_kick, rx_kick, called));
 
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut ready = [0; 32];
+    let mut ready = [0; 48];
     s.read_exact(&mut ready)?;
     s.set_read_timeout(None)?;
     let word = |i: usize| u64::from_le_bytes(ready[8 * i..8 * i + 8].try_into().unwrap());
@@ -208,10 +219,18 @@ pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
         eprintln!("netd: vz: the guest's memory is not shared; packets are copied");
     }
     drop(service);
+    // SAFETY: addresses that this program itself has sent; the hook's cards
+    // are never freed.
+    let pump = (word(4) != 0 && is_ours(s)).then(|| Pump {
+        run: unsafe { std::mem::transmute::<usize, extern "C" fn(*mut libc::c_void, bool) -> bool>(word(4) as usize) },
+        card: word(5) as usize as *mut libc::c_void,
+    });
     {
         let mut dev = w.lock();
         dev.set_memory(Arc::new(mem));
         dev.set_features(features | 1 << virtio::F_EVENT_IDX);
+        dev.bounce = pump.is_none();
+        dev.pump = pump;
         for (q, kicked) in [(RXQ, rx_kicked), (TXQ, tx_kicked)] {
             let ring = SHARED + RINGS[q];
             *dev.vring(q) = Vring {

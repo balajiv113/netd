@@ -184,6 +184,24 @@ pub(crate) fn signal() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// Waits for a `signal` and resets it.
+/// For this thread and those that it starts.
+pub(crate) fn block_sigpipe() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// Keeps this thread off macOS' slow cores as far as that is possible.
+pub(crate) fn prefer_fast_cores() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
 pub(crate) fn wait_signal(fd: RawFd) {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut p, 1, -1) };
