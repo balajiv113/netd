@@ -98,7 +98,7 @@ jobs:
   mac-intel-vms:
     needs: linux
     runs-on: macos-26-intel
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -111,17 +111,23 @@ jobs:
         with:
           name: guest
           path: guest
-      - name: Install QEMU
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-        run: |
-          cargo build --release -q -p netd -p nbench &
-          brew install -q qemu >/dev/null
-          wait $!
-          qemu-system-x86_64 --version
+      # Homebrew has no QEMU for Intel Macs anymore. Built once, then kept,
+      # also if the test fails.
+      - uses: actions/cache/restore@v4
+        id: qemu
+        with:
+          path: ~/qemu
+          key: qemu-intel-mac-${{ hashFiles('bench/vmtest/qemu-intel-mac.sh') }}
+      - name: Build QEMU
+        if: steps.qemu.outputs.cache-hit != 'true'
+        run: bench/vmtest/qemu-intel-mac.sh ~/qemu
+      - uses: actions/cache/save@v4
+        if: steps.qemu.outputs.cache-hit != 'true'
+        with:
+          path: ~/qemu
+          key: ${{ steps.qemu.outputs.cache-primary-key }}
       - name: Two guests, functions and speeds
-        run: KERNEL=guest/kernel INITRD=guest/initrd.gz LINK=qemu SECS=2 bench/vmtest/vz.sh | tee out.txt
+        run: QEMU=~/qemu/bin/qemu-system-x86_64 KERNEL=guest/kernel INITRD=guest/initrd.gz LINK=qemu SECS=2 bench/vmtest/vz.sh | tee out.txt
       - name: Summary
         if: always()
         run: |
