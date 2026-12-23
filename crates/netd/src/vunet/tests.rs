@@ -63,6 +63,9 @@ impl Guest {
     fn on(net: Arc<Net>, index: usize, pair: usize, features: u32, forwards: Vec<(TcpListener, u16)>) -> Self {
         let cfg = Config {
             gateway: HOST,
+            prefix: 24,
+            names: Arc::default(),
+            loopback: true,
             dns: Ipv4Addr::new(192, 168, 5, 3),
             resolver: "127.0.0.1:53".parse().unwrap(),
             aliases: vec![IpAddr::V4(HOST)],
@@ -70,7 +73,7 @@ impl Guest {
         };
         let shared = Arc::new(Forwards::default());
         forwards.into_iter().for_each(|(l, p)| shared.add(l, p).unwrap());
-        let mut dev = Dev::new(&cfg, net, index, pair, shared).unwrap();
+        let mut dev = Dev::new(&cfg, net.clone(), net.port(index).unwrap(), pair, shared).unwrap();
         let mem = Arc::new(Mem::anonymous(&[(0, 64 << 20)]).unwrap());
         dev.set_memory(mem.clone());
         dev.set_features(u64::from(features) | 1 << vn::F_EVENT_IDX);
@@ -1301,12 +1304,16 @@ fn busy_downloads_are_spread() {
 fn echo_over_link(link: link::Link, send: impl Fn(&[u8]), recv: impl Fn() -> Vec<u8>, hang_up: impl FnOnce()) {
     let cfg = Config {
         gateway: HOST,
+        prefix: 24,
+        names: Arc::default(),
+        loopback: true,
         dns: Ipv4Addr::new(192, 168, 5, 3),
         resolver: "127.0.0.1:53".parse().unwrap(),
         aliases: vec![IpAddr::V4(HOST)],
         busy_poll: Duration::ZERO,
     };
-    let w = Worker::new(Dev::new(&cfg, Net::new([GUEST]), 0, 0, Arc::default()).unwrap());
+    let net = Net::new([GUEST]);
+    let w = Worker::new(Dev::new(&cfg, net.clone(), net.port(0).unwrap(), 0, Arc::default()).unwrap());
     let (l, port) = listener();
     let (mut seq, mut ack) = (1000u32, 0u32);
     let frame = |seq: u32, ack: u32, flags: u8, opts: &[u8], data: &[u8]| {
@@ -1328,7 +1335,7 @@ fn echo_over_link(link: link::Link, send: impl Fn(&[u8]), recv: impl Fn() -> Vec
     };
     std::thread::scope(|s| {
         s.spawn(|| w.run());
-        let served = s.spawn(|| link.run(&w));
+        let served = s.spawn(|| link.run(&w, &AtomicBool::new(false)));
         send(&frame(seq, 0, SYN, &wire::syn_options(OUR_MSS, Some(7)), &[]));
         let (syn, _) = parse(recv());
         assert_eq!(syn.flags, SYN | ACK);
@@ -1400,7 +1407,7 @@ fn serves_a_guest_over_datagrams() {
     link::set_buffers(theirs.as_raw_fd());
     theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let to = a.clone();
-    let accept = std::thread::spawn(move || link::Link::accept(to.to_str().unwrap(), true).unwrap());
+    let accept = std::thread::spawn(move || link::Link::accept(link::Listening::bind(to.to_str().unwrap(), true).unwrap()).unwrap());
     while theirs.connect(&a).is_err() {
         std::thread::yield_now();
     }

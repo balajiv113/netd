@@ -41,6 +41,31 @@ pub(super) enum Link {
     Dgram(UnixDatagram),
 }
 
+/// A socket with a name that a hypervisor can connect to.
+pub(super) enum Listening {
+    Stream(UnixListener),
+    Dgram(UnixDatagram),
+}
+
+impl Listening {
+    pub fn bind(path: &str, dgram: bool) -> io::Result<Self> {
+        if !dgram {
+            return Ok(Listening::Stream(UnixListener::bind(path)?));
+        }
+        let s = UnixDatagram::bind(path)?;
+        // Before the first packet comes.
+        set_buffers(s.as_raw_fd());
+        Ok(Listening::Dgram(s))
+    }
+
+    pub fn fd(&self) -> RawFd {
+        match self {
+            Listening::Stream(l) => l.as_raw_fd(),
+            Listening::Dgram(s) => s.as_raw_fd(),
+        }
+    }
+}
+
 /// The guest's side of one virtqueue with one fixed buffer per descriptor.
 struct Driver {
     mem: Arc<Mem>,
@@ -167,40 +192,50 @@ fn advance(iov: &mut [libc::iovec], mut n: usize) -> &mut [libc::iovec] {
 }
 
 impl Link {
-    /// Waits for a hypervisor on `path`.
-    pub fn accept(path: &str, dgram: bool) -> io::Result<Self> {
-        let link = if dgram {
-            let s = UnixDatagram::bind(path)?;
-            os::no_sigpipe(&s);
-            set_buffers(s.as_raw_fd());
-            // The first datagram tells who is there; if it is a frame, it
-            // stays for later.
-            let mut b = [0; 4];
-            let mut from: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-            let mut len = size_of_val(&from) as libc::socklen_t;
-            let n = retry(|| {
-                len = size_of_val(&from) as _;
-                unsafe { libc::recvfrom(s.as_raw_fd(), b.as_mut_ptr().cast(), 4, libc::MSG_PEEK, (&raw mut from).cast(), &mut len) }
-            })?;
-            if unsafe { libc::connect(s.as_raw_fd(), (&raw const from).cast(), len) } < 0 {
-                let e = io::Error::last_os_error();
-                return Err(io::Error::new(e.kind(), format!("cannot answer the hypervisor, its socket needs a name: {e}")));
+    /// Takes over a connected socket of either kind.
+    pub fn new(fd: OwnedFd) -> io::Result<Self> {
+        os::no_sigpipe(&fd);
+        set_buffers(fd.as_raw_fd());
+        os::set_blocking(fd.as_raw_fd())?;
+        Ok(match os::socket_kind(fd.as_raw_fd())? {
+            libc::SOCK_STREAM => Link::Stream(fd.into()),
+            // Elsewhere the end of such a peer goes unnoticed.
+            libc::SOCK_DGRAM if cfg!(target_os = "macos") => {
+                let s = UnixDatagram::from(fd);
+                s.set_read_timeout(Some(Duration::from_secs(1)))?;
+                Link::Dgram(s)
             }
-            if b[..n] == *VFKIT_MAGIC {
-                s.recv(&mut b)?;
-            }
-            s.set_read_timeout(Some(Duration::from_secs(1)))?;
-            Link::Dgram(s)
-        } else {
-            let (s, _) = UnixListener::bind(path)?.accept()?;
-            os::no_sigpipe(&s);
-            set_buffers(s.as_raw_fd());
-            Link::Stream(s)
-        };
-        Ok(link)
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a socket that carries frames")),
+        })
     }
 
-    fn fd(&self) -> RawFd {
+    /// Waits for a hypervisor. There has to be something to receive.
+    pub fn accept(at: Listening) -> io::Result<Self> {
+        match at {
+            Listening::Dgram(s) => {
+                // The first datagram tells who is there; if it is a frame, it
+                // stays for later.
+                let mut b = [0; 4];
+                let mut from: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut len = size_of_val(&from) as libc::socklen_t;
+                let n = retry(|| {
+                    len = size_of_val(&from) as _;
+                    unsafe { libc::recvfrom(s.as_raw_fd(), b.as_mut_ptr().cast(), 4, libc::MSG_PEEK, (&raw mut from).cast(), &mut len) }
+                })?;
+                if unsafe { libc::connect(s.as_raw_fd(), (&raw const from).cast(), len) } < 0 {
+                    let e = io::Error::last_os_error();
+                    return Err(io::Error::new(e.kind(), format!("cannot answer the hypervisor, its socket needs a name: {e}")));
+                }
+                if b[..n] == *VFKIT_MAGIC {
+                    s.recv(&mut b)?;
+                }
+                Link::new(s.into())
+            }
+            Listening::Stream(l) => Link::new(l.accept()?.0.into()),
+        }
+    }
+
+    pub fn fd(&self) -> RawFd {
         match self {
             Link::Stream(s) => s.as_raw_fd(),
             Link::Dgram(s) => s.as_raw_fd(),
@@ -294,8 +329,9 @@ impl Link {
         Ok(())
     }
 
-    /// Serves the guest until the hypervisor leaves.
-    pub fn run(&self, w: &Worker) -> io::Result<()> {
+    /// Serves the guest until the hypervisor leaves, or the socket is shut
+    /// down after `stopped` was set.
+    pub fn run(&self, w: &Worker, stopped: &AtomicBool) -> io::Result<()> {
         if let Link::Stream(s) = self {
             // macOS does not end a write that waits when the socket is shut
             // down, from neither side.
@@ -329,7 +365,7 @@ impl Link {
                 w.dev.lock().unwrap().vring(TXQ).interrupt();
                 r
             })?;
-            let r = self.pump_tx(tx, &kicks[TXQ], &calls[TXQ], &quit);
+            let r = self.pump_tx(tx, &kicks[TXQ], &calls[TXQ], &quit, stopped);
             let first = !quit.swap(true, Ordering::SeqCst);
             self.shutdown();
             w.lock().vring(RXQ).interrupt();
@@ -342,7 +378,7 @@ impl Link {
     }
 
     /// Hypervisor to engine.
-    fn pump_tx(&self, q: &mut Driver, kick: &OwnedFd, call: &OwnedFd, quit: &AtomicBool) -> io::Result<()> {
+    fn pump_tx(&self, q: &mut Driver, kick: &OwnedFd, call: &OwnedFd, quit: &AtomicBool, stopped: &AtomicBool) -> io::Result<()> {
         // The buffer used last first: it is still in the cache.
         let mut free: Vec<u16> = (0..SIZE).collect();
         let mut ahead = None;
@@ -359,7 +395,7 @@ impl Link {
             match self.recv(q.frame(id, MAX_FRAME), &mut ahead)? {
                 None => break,
                 // Also how the end of a datagram socket looks.
-                Some(0) if quit.load(Ordering::SeqCst) => break,
+                Some(0) if quit.load(Ordering::SeqCst) || stopped.load(Ordering::SeqCst) => break,
                 Some(n) => {
                     free.pop();
                     q.offer(id, VNET + n);
@@ -406,7 +442,7 @@ impl Link {
     }
 }
 
-pub(super) fn set_buffers(fd: RawFd) {
+pub(crate) fn set_buffers(fd: RawFd) {
     for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
         // Less if the system does not allow as much.
         let mut size = BUFFERS;

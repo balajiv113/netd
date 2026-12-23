@@ -5,7 +5,7 @@
 //! that is taken as it comes.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -61,45 +61,6 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("vhost-user: {what}"))
 }
 
-/// Receives at most `buf.len()` bytes and any descriptors sent with them.
-fn recv(s: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    let mut ctl = [0u64; 32]; // aligned, and room for MAX_FDS
-    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
-    m.msg_iov = &mut iov;
-    m.msg_iovlen = 1;
-    m.msg_control = ctl.as_mut_ptr().cast();
-    m.msg_controllen = size_of_val(&ctl) as _;
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-    let n = loop {
-        let n = unsafe { libc::recvmsg(s, &mut m, flags) };
-        if n >= 0 {
-            break n as usize;
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    };
-    // SAFETY: walks the control messages the kernel has just written; the
-    // descriptors in them are new and belong to this process.
-    unsafe {
-        let mut c = libc::CMSG_FIRSTHDR(&m);
-        while !c.is_null() {
-            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
-                let p = libc::CMSG_DATA(c).cast::<RawFd>();
-                fds.extend((0..count).map(|i| OwnedFd::from_raw_fd(p.add(i).read_unaligned())));
-            }
-            c = libc::CMSG_NXTHDR(&m, c);
-        }
-    }
-    Ok(n)
-}
-
 struct Message {
     request: u32,
     flags: u32,
@@ -115,7 +76,7 @@ impl Message {
         let mut at = 0;
         let word = |m: &[u8], i: usize| u32::from_le_bytes(m[i..i + 4].try_into().unwrap());
         while at < m.len() {
-            let n = recv(s, &mut m[at..], &mut fds)?;
+            let n = os::recv_with_fds(s, &mut m[at..], &mut fds)?;
             if n == 0 {
                 return Ok(None);
             }
@@ -320,9 +281,9 @@ mod tests {
         mem.set_len(1 << 20).unwrap();
 
         let gateway = Ipv4Addr::new(192, 168, 5, 2);
-        let cfg = Config { gateway, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: "127.0.0.1:53".parse().unwrap(), aliases: vec![], busy_poll: Duration::ZERO };
+        let cfg = Config { gateway, prefix: 24, names: Arc::default(), loopback: true, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: "127.0.0.1:53".parse().unwrap(), aliases: vec![], busy_poll: Duration::ZERO };
         let net = Net::new([Ipv4Addr::new(192, 168, 5, 15)]);
-        let workers: Vec<_> = (0..MAX_PAIRS).map(|p| Worker::new(Dev::new(&cfg, net.clone(), 0, p, Arc::default()).unwrap())).collect();
+        let workers: Vec<_> = (0..MAX_PAIRS).map(|p| Worker::new(Dev::new(&cfg, net.clone(), net.port(0).unwrap(), p, Arc::default()).unwrap())).collect();
         let (s, theirs) = UnixStream::pair().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         // Queue q: descriptors, avail and used rings, one buffer.

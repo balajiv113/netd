@@ -19,7 +19,7 @@ guest, no changes to the hypervisor.
 |---|---|---|---|
 | macOS 27 | Go, [Code-Hex/vz](https://github.com/Code-Hex/vz) v4 | [1. Go package](#1-go-with-code-hexvz) | tested, fastest on macOS |
 | macOS 27 | Swift, Objective-C | [2. C library](#2-swift-or-objective-c) | tested, fastest on macOS |
-| macOS | QEMU 7.2+ | [3. `--net-dgram`](#3-qemu-on-macos) | tested |
+| macOS | QEMU 7.2+ | [3. `netd vm exec`](#3-qemu-on-macos) | tested |
 | Linux | QEMU | [4. `--vhost-user-net`](#4-qemu-on-linux) | tested, fastest on Linux |
 | macOS, Linux | vfkit, Lima, other | [5. Unix socket](#5-any-hypervisor-with-a-unix-socket) | tested with QEMU and vz |
 | Windows | | | not supported yet |
@@ -126,15 +126,17 @@ config1.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.from
 ### 3. QEMU on macOS
 
 ```sh
-netd --net-dgram /tmp/vm1.sock --net-dgram /tmp/vm2.sock
+netd --control /tmp/netd.sock &
+export NETD_CONTROL=/tmp/netd.sock
 
-netd --run /tmp/vm1.sock -- qemu-system-aarch64 ... \
+netd vm exec vm1 --mac 52:54:00:00:00:01 -- qemu-system-aarch64 ... \
   -netdev dgram,id=n0,local.type=fd,local.str={fd} \
   -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:01
 ```
 
-Start QEMU through `netd --run`: it fills in `{fd}`, and uploads are five times
-faster than if QEMU connects by itself.
+`netd vm exec` adds the VM, starts QEMU with the connection in place of `{fd}`, and
+removes the VM when QEMU ends. Uploads are five times faster than if QEMU connects
+to a socket by itself.
 
 ### 4. QEMU on Linux
 
@@ -158,17 +160,33 @@ qemu-system-x86_64 ... \
 
 With `VZFileHandleNetworkDeviceAttachment`, set `maximumTransmissionUnit` to 65535.
 
-### Port forwards
+### While VMs run
 
-From `127.0.0.1:8080` on the host to port 80 of the second VM:
+Start netd with a control socket. VMs, port forwards and names can then come and
+go at any time:
 
-| | At the start | While running |
-|---|---|---|
-| netd | `--forward 127.0.0.1:8080=192.168.5.16:80` | start with `--control /tmp/netd.sock`, then `echo "forward 127.0.0.1:8080=192.168.5.16:80" \| nc -U /tmp/netd.sock` |
-| Go | `lib.Start(..., "--forward", "127.0.0.1:8080=192.168.5.16:80")` | `lib.Forward("127.0.0.1:8080", "192.168.5.16:80")` |
-| Swift | `--forward ...` in `netd_start` | `netd_forward("127.0.0.1:8080=192.168.5.16:80")` |
+```sh
+netd --control /tmp/netd.sock &
+export NETD_CONTROL=/tmp/netd.sock
 
-`unforward 127.0.0.1:8080`, `lib.Unforward` and `netd_unforward` remove it.
+netd vm add web --path /tmp/web.sock     # a socket for one more VM, by default for QEMU
+netd vm list
+netd forward add 127.0.0.1:8080 web:80
+netd dns add db.internal 192.168.5.16    # a name that VMs can look up
+netd wait web:80                         # until the VM accepts connections
+netd vm remove web
+```
+
+| From | How |
+|---|---|
+| Rust | `Network::start`, `add_vm`, `forward`, ... of the crate [`netd`](crates/netd/src/network.rs) |
+| Go, macOS | `lib.Forward("127.0.0.1:8080", "192.168.5.16:80")` |
+| C, Swift | `netd_call` with JSON, or `netd_forward("127.0.0.1:8080=192.168.5.16:80")` |
+| any other language | JSON lines on the control socket |
+
+All commands and the JSON: [controlling netd](docs/control.md).
+
+To have forwards from the start, use `--forward 127.0.0.1:8080=192.168.5.16:80`.
 
 ### Addresses
 
@@ -177,6 +195,9 @@ From `127.0.0.1:8080` on the host to port 80 of the second VM:
 | 192.168.5.15, .16, .17, ... | VM 1, 2, 3, ... in the order of the options, over DHCP |
 | 192.168.5.2 | the host |
 | 192.168.5.3 | DNS |
+
+`--subnet` picks another network, and `--leases FILE` keeps the address of every
+VM that is added with its MAC address.
 
 `netd --help` lists all options. Limits: [how it works](docs/design.md#limits).
 

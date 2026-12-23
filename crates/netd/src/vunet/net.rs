@@ -10,7 +10,7 @@
 //! A flow belongs to the worker listed in its port's `flows`. Packets that
 //! arrive on another queue are passed to that worker's inbox.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
@@ -221,14 +221,38 @@ impl Pair {
 }
 
 pub struct Net {
-    pub ports: Vec<Arc<Port>>,
+    /// By index, which no other port gets later.
+    ports: RwLock<BTreeMap<usize, Arc<Port>>>,
+    last: AtomicUsize,
     macs: RwLock<HashMap<Mac, usize>>,
 }
 
 impl Net {
     pub fn new(ips: impl IntoIterator<Item = Ipv4Addr>) -> Arc<Self> {
-        let port = |(index, ip)| Arc::new(Port::new(index, ip));
-        Arc::new(Net { ports: ips.into_iter().enumerate().map(port).collect(), macs: RwLock::default() })
+        let net = Arc::new(Net { ports: RwLock::default(), last: AtomicUsize::new(0), macs: RwLock::default() });
+        ips.into_iter().for_each(|ip| drop(net.add(ip)));
+        net
+    }
+
+    pub fn add(&self, ip: Ipv4Addr) -> Arc<Port> {
+        let p = Arc::new(Port::new(self.last.fetch_add(1, Ordering::Relaxed), ip));
+        self.ports.write().unwrap().insert(p.index, p.clone());
+        p
+    }
+
+    /// The guest is gone for good.
+    pub fn remove(&self, port: usize) {
+        self.detach(port);
+        self.ports.write().unwrap().remove(&port);
+    }
+
+    pub fn port(&self, port: usize) -> Option<Arc<Port>> {
+        self.ports.read().unwrap().get(&port).cloned()
+    }
+
+    /// All ports but one.
+    pub fn others(&self, port: usize) -> Vec<Arc<Port>> {
+        self.ports.read().unwrap().values().filter(|p| p.index != port).cloned().collect()
     }
 
     /// Records where a MAC address lives. Addresses in use at another port,
@@ -253,13 +277,13 @@ impl Net {
     }
 
     pub fn owns_ip(&self, ip: Ipv4Addr) -> bool {
-        self.ports.iter().any(|p| p.ip == ip)
+        self.ports.read().unwrap().values().any(|p| p.ip == ip)
     }
 
     /// The guest is gone: forget its addresses and its memory.
     pub fn detach(&self, port: usize) {
         self.macs.write().unwrap().retain(|_, p| *p != port);
-        let p = &self.ports[port];
+        let Some(p) = self.port(port) else { return };
         for q in &p.pairs {
             *q.rx.lock().unwrap() = RxSide::default();
             q.wake_waiters();
@@ -284,5 +308,9 @@ mod tests {
         n.detach(0);
         assert_eq!(n.find(&mac), None);
         assert!(n.learn(mac, 1));
+        n.remove(1);
+        assert_eq!((n.find(&mac), n.owns_ip(Ipv4Addr::new(10, 0, 0, 2))), (None, false));
+        assert_eq!(n.add(Ipv4Addr::new(10, 0, 0, 2)).index, 2);
+        assert_eq!(n.others(2).iter().map(|p| p.index).collect::<Vec<_>>(), [0]);
     }
 }

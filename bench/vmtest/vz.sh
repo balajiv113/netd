@@ -91,21 +91,25 @@ for _ in $(seq "${TIMEOUT:-90}"); do
 done
 [ -z "${ROUNDS:-}" ] || { tr -d '\r' < "$W/a.log" | grep perf; echo "logs: $W"; exit; }
 { ! grep -q DONE "$W/a.log" || host "to guest b $("$N/nbench" up 127.0.0.1:15302 "$SECS")"; } > "$W/fwd.txt" 2>&1 || true
-# A forward that comes and goes while the guests run.
+# What changes while the guests run. The first one has ended with netd's program
+# if that is the one for both.
 if grep -q DONE "$W/a.log"; then
-  python3 -I -B - "$W/control.sock" >> "$W/fwd.txt" 2>&1 <<'EOS' || echo "VZ: FAIL control" >> "$W/fwd.txt"
-import socket, sys
-c = socket.socket(socket.AF_UNIX)
-c.connect(sys.argv[1])
-def ask(line):
-    c.sendall(line.encode() + b"\n")
-    return c.recv(999).decode().strip()
+  export NETD_CONTROL=$W/control.sock
+  python3 -I -B - "$N/netd" >> "$W/fwd.txt" 2>&1 <<'EOS' || echo "VZ: FAIL control" >> "$W/fwd.txt"
+import socket, subprocess, sys
+def netd(*args, ok=True):
+    r = subprocess.run([sys.argv[1], *args], capture_output=True, text=True, timeout=30)
+    assert (r.returncode == 0) == ok, (args, r.stdout, r.stderr)
+    return r.stdout
+assert "vm2\t192.168.5.16\t52:54:00:00:00:0b" in netd("vm", "list")
+netd("wait", "vm2:7000")
+netd("wait", "vm2:1", "--timeout", "0.3", ok=False)
 for _ in range(2):
-    assert ask("forward 127.0.0.1:15303=192.168.5.16:7000") == "OK"
+    netd("forward", "add", "127.0.0.1:15303", "vm2:7000")
     old = socket.create_connection(("127.0.0.1", 15303), 3)
     old.sendall(b"R\0\0\0\1x")  # nbench's echo
     assert old.recv(9) == b"x"
-    assert ask("unforward 127.0.0.1:15303") == "OK"
+    netd("forward", "remove", "127.0.0.1:15303")
     try:
         socket.create_connection(("127.0.0.1", 15303), 3)
         raise SystemExit("still listens")
@@ -113,8 +117,12 @@ for _ in range(2):
         pass
     old.sendall(b"y")  # still there
     assert old.recv(9) == b"y"
-assert ask("unforward 127.0.0.1:15303") != "OK"
-print("VZ: ok forwards at run time")
+netd("forward", "remove", "127.0.0.1:15303", ok=False)
+c = subprocess.run([sys.argv[1], "connect", "vm2:7000"], input=b"R\0\0\0\1z", capture_output=True, timeout=30)
+assert c.stdout == b"z", c
+netd("vm", "remove", "vm2")
+assert old.recv(9) == b"" and "vm2" not in netd("vm", "list")
+print("VZ: ok commands at run time")
 EOS
 fi
 { cat "$W/a.log" "$W/fwd.txt"; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt"

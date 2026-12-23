@@ -34,7 +34,7 @@
 
 mod kept;
 mod link;
-pub(crate) use link::run;
+pub(crate) use link::{run, set_buffers as set_link_buffers};
 mod mem;
 mod net;
 mod ring;
@@ -47,11 +47,12 @@ mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixListener;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::os::{self, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
@@ -76,7 +77,7 @@ const HDRS: usize = VNET + ETH + IP4 + TCP;
 /// Offered over DHCP. With 64 KiB segments either way the MTU does not limit
 /// throughput much, but a large one lets the guest's congestion window, which
 /// counts segments, open at once.
-const MTU: u16 = 65520;
+pub const MTU: u16 = 65520;
 const OUR_MSS: u16 = MTU - (IP4 + TCP) as u16;
 const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
 
@@ -147,18 +148,28 @@ const MAX_POLL: Duration = Duration::from_millis(1);
 
 pub struct Config {
     pub gateway: Ipv4Addr,
+    pub prefix: u8,
     /// Address the guest sends DNS queries to, and where they really go.
     pub dns: Ipv4Addr,
     pub resolver: SocketAddr,
+    /// Names that are answered here.
+    pub names: Arc<Names>,
     pub aliases: Vec<IpAddr>,
+    /// Whether these lead to the host's loopback, or nowhere.
+    pub loopback: bool,
     pub busy_poll: Duration,
 }
+
+/// Host names, in lower case and without a final dot.
+pub type Names = RwLock<HashMap<String, Ipv4Addr>>;
 
 /// Host listeners and the guest port each leads to.
 #[derive(Default)]
 pub struct Forwards {
     list: Mutex<Vec<Arc<Forward>>>,
-    /// The number of the last one that was added.
+    /// Connections that begin here.
+    dials: Mutex<Vec<Dial>>,
+    /// The number of the last of either that was added.
     last: AtomicU64,
     /// The worker that accepts for all, while there is one.
     waker: Mutex<Option<Arc<Waker>>>,
@@ -170,6 +181,14 @@ struct Forward {
     port: u16,
 }
 
+struct Dial {
+    id: u64,
+    stream: TcpStream,
+    port: u16,
+    /// Told when the guest accepts; dropped if it does not.
+    opened: SyncSender<()>,
+}
+
 impl Forwards {
     /// Takes over a listener whose connections go to the guest's port `port`.
     pub fn add(&self, listener: TcpListener, port: u16) -> io::Result<()> {
@@ -179,10 +198,43 @@ impl Forwards {
         list.push(Arc::new(Forward { id, listener, port }));
         self.last.store(id, Ordering::SeqCst);
         drop(list);
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
         if let Some(w) = &*self.waker.lock().unwrap() {
             w.wake();
         }
-        Ok(())
+    }
+
+    /// Connects to the guest's port `port`.
+    pub fn dial(&self, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        let (ours, stream) = os::tcp_pair()?;
+        stream.set_nonblocking(true)?;
+        let (opened, wait) = std::sync::mpsc::sync_channel(1);
+        let id = {
+            // Its lock is what keeps the numbers in order.
+            let _list = self.list.lock().unwrap();
+            let id = self.last.load(Ordering::SeqCst) + 1;
+            self.dials.lock().unwrap().push(Dial { id, stream, port, opened });
+            self.last.store(id, Ordering::SeqCst);
+            id
+        };
+        self.wake();
+        match wait.recv_timeout(timeout) {
+            Ok(()) => Ok(ours),
+            Err(RecvTimeoutError::Disconnected) => Err(io::ErrorKind::ConnectionRefused.into()),
+            Err(RecvTimeoutError::Timeout) => {
+                self.dials.lock().unwrap().retain(|d| d.id != id);
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+    }
+
+    /// Where it listens, and the guest's ports.
+    pub fn list(&self) -> Vec<(SocketAddr, u16)> {
+        self.list.lock().unwrap().iter().filter_map(|f| Some((f.listener.local_addr().ok()?, f.port))).collect()
     }
 
     /// Stops listening on `addr`; connections stay. Returns false if there is
@@ -209,6 +261,17 @@ pub enum Attach {
     Vz,
 }
 
+impl Attach {
+    pub fn name(self) -> &'static str {
+        match self {
+            Attach::Vhost => "vhost-user-net",
+            Attach::Stream => "net-stream",
+            Attach::Dgram => "net-dgram",
+            Attach::Vz => "net-vz",
+        }
+    }
+}
+
 /// How a card in this program (hooks/vz) does its share of the work.
 #[derive(Clone, Copy)]
 struct Pump {
@@ -216,14 +279,6 @@ struct Pump {
     /// this thread sleeps; the card then kicks when there is more.
     run: extern "C" fn(*mut libc::c_void, bool) -> bool,
     card: *mut libc::c_void,
-}
-
-/// A guest's socket, address and port forwards.
-pub struct Guest {
-    pub attach: Attach,
-    pub socket: String,
-    pub ip: Ipv4Addr,
-    pub forwards: Arc<Forwards>,
 }
 
 /// Netd is a part of the program that runs the guests.
@@ -498,6 +553,8 @@ struct Tcp {
     mac: Mac,
     fd: OwnedFd,
     state: State,
+    /// Waits for the guest to accept.
+    opened: Option<SyncSender<()>>,
     queued: bool,
     /// On the list of connections to visit before the worker sleeps.
     later: bool,
@@ -586,6 +643,7 @@ impl Tcp {
             mac,
             fd,
             state,
+            opened: None,
             queued: false,
             later: false,
             need: 0,
@@ -1043,7 +1101,9 @@ struct Dev {
     stats_at: Option<Instant>,
     lease: Lease,
     resolver: SocketAddr,
+    names: Arc<Names>,
     aliases: Vec<IpAddr>,
+    loopback: bool,
     forwards: Arc<Forwards>,
     busy_poll: Duration,
     net: Arc<Net>,
@@ -1127,10 +1187,9 @@ struct Dev {
 unsafe impl Send for Dev {}
 
 impl Dev {
-    fn new(cfg: &Config, net: Arc<Net>, index: usize, pair: usize, forwards: Arc<Forwards>) -> io::Result<Self> {
+    fn new(cfg: &Config, net: Arc<Net>, port: Arc<Port>, pair: usize, forwards: Arc<Forwards>) -> io::Result<Self> {
         let poller = Arc::new(Poller::new()?);
         let waker = Arc::new(Waker::new(&poller, YIELD_TOK)?);
-        let port = net.ports[index].clone();
         let vrings = [(); 2].map(|()| Arc::new(Mutex::new(Vring::default())));
         port.pairs[pair].inbox.reset(Some(waker.clone()));
         if pair == 0 {
@@ -1140,9 +1199,11 @@ impl Dev {
         Ok(Dev {
             stats: Stats::default(),
             stats_at: std::env::var_os("NETD_STATS").map(|_| Instant::now()),
-            lease: Lease { guest: port.ip, gateway: cfg.gateway, dns: cfg.dns, prefix: 24, mtu: MTU },
+            lease: Lease { guest: port.ip, gateway: cfg.gateway, dns: cfg.dns, prefix: cfg.prefix, mtu: MTU },
             resolver: cfg.resolver,
+            names: cfg.names.clone(),
             aliases: cfg.aliases.clone(),
+            loopback: cfg.loopback,
             forwards,
             busy_poll: cfg.busy_poll,
             net,
@@ -1271,13 +1332,18 @@ impl Dev {
         let Some(mem) = self.mem.clone() else { return false };
         // The first worker accepts for all.
         if self.pair == 0 && self.listening != self.forwards.last.load(Ordering::SeqCst) {
-            let list = self.forwards.list.lock().unwrap();
+            let forwards = self.forwards.clone();
+            let list = forwards.list.lock().unwrap();
             for f in list.iter().filter(|f| f.id > self.listening) {
                 if let Err(e) = self.poller.add(f.listener.as_raw_fd(), Watch::Read, LISTENER_BIT | f.id) {
                     eprintln!("netd: forward: {e}");
                 }
             }
             self.listening = self.forwards.last.load(Ordering::SeqCst);
+            drop(list);
+            for d in std::mem::take(&mut *self.forwards.clone().dials.lock().unwrap()) {
+                self.open_to_guest(d.stream.into(), d.port, Some(d.opened));
+            }
         }
         let mut sig = self.tx_signalled;
         let vrings = self.vrings.clone();
@@ -1652,7 +1718,6 @@ impl Dev {
     fn accept_forward(&mut self, id: u64) {
         // It may have been removed since the event.
         let Some(f) = self.forwards.list.lock().unwrap().iter().find(|f| f.id == id).cloned() else { return };
-        let gport = &f.port;
         loop {
             let (s, peer) = match f.listener.accept() {
                 Ok(s) => s,
@@ -1666,31 +1731,36 @@ impl Dev {
                 continue;
             }
             os::no_sigpipe(&s);
-            let fd: OwnedFd = s.into();
-            set_nodelay(fd.as_raw_fd());
-            set_buffers(fd.as_raw_fd(), peer.ip());
-            // Spread over the queue pairs that the guest uses.
-            let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
-            self.last_pair = to;
-            let (mac, ip) = *self.port.guest.lock().unwrap();
-            let key = loop {
-                self.next_port = self.next_port.wrapping_add(1);
-                let key = (ip, *gport, self.lease.gateway, 0x8000 | self.next_port);
-                if self.port.owner(&(false, key), to, true).is_none() {
-                    break key;
-                }
-            };
-            let iss = self.next_isn();
-            let mut c = Tcp::new(key, mac, fd, State::SynSent, iss, self.now);
-            c.need = NEED_SYN;
-            if to != self.pair {
-                self.port.hand_over((false, key), to, Msg::Tcp(Box::new(c)));
-                continue;
+            set_nodelay(s.as_raw_fd());
+            set_buffers(s.as_raw_fd(), peer.ip());
+            self.open_to_guest(s.into(), f.port, None);
+        }
+    }
+
+    /// Connects a socket of the host to a port of the guest.
+    fn open_to_guest(&mut self, fd: OwnedFd, gport: u16, opened: Option<SyncSender<()>>) {
+        // Spread over the queue pairs that the guest uses.
+        let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
+        self.last_pair = to;
+        let (mac, ip) = *self.port.guest.lock().unwrap();
+        let key = loop {
+            self.next_port = self.next_port.wrapping_add(1);
+            let key = (ip, gport, self.lease.gateway, 0x8000 | self.next_port);
+            if self.port.owner(&(false, key), to, true).is_none() {
+                break key;
             }
-            match self.add_tcp(c) {
-                Ok(tok) => self.mark(tok),
-                Err(e) => eprintln!("netd: watching a socket: {e}"),
-            }
+        };
+        let iss = self.next_isn();
+        let mut c = Tcp::new(key, mac, fd, State::SynSent, iss, self.now);
+        c.need = NEED_SYN;
+        c.opened = opened;
+        if to != self.pair {
+            self.port.hand_over((false, key), to, Msg::Tcp(Box::new(c)));
+            return;
+        }
+        match self.add_tcp(c) {
+            Ok(tok) => self.mark(tok),
+            Err(e) => eprintln!("netd: watching a socket: {e}"),
         }
     }
 
@@ -1699,6 +1769,9 @@ impl Dev {
     fn target(&self, ip: Ipv4Addr, port: u16) -> Option<SocketAddr> {
         if ip == self.lease.dns && port == 53 {
             return Some(self.resolver);
+        }
+        if !self.loopback && (ip == self.lease.gateway || self.aliases.contains(&IpAddr::V4(ip))) {
+            return None;
         }
         let dst = crate::map_dst(&self.aliases, SocketAddr::new(IpAddr::V4(ip), port));
         let bad = ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.octets()[0] == 0;
@@ -1848,7 +1921,7 @@ impl Dev {
             self.fwd.push_back(Passing { port, head, segs: segs.to_vec(), since: self.now });
             return true;
         }
-        if dst != OUR_MAC && self.net.ports.len() > 1 && !wire::is_dhcp(&f[..n - VNET]) {
+        if dst != OUR_MAC && !wire::is_dhcp(&f[..n - VNET]) {
             self.flood(segs);
         }
         match wire::be16(f, 12) {
@@ -1902,9 +1975,8 @@ impl Dev {
 
     /// Copies a broadcast to all other guests that have room for it.
     fn flood(&mut self, segs: &[Seg]) {
-        let (net, own) = (self.net.clone(), self.port.index);
-        for p in net.ports.iter().filter(|p| p.index != own) {
-            let _ = self.with_port(p, |s, q, features, _| {
+        for p in self.net.others(self.port.index) {
+            let _ = self.with_port(&p, |s, q, features, _| {
                 if s.deliver(q, features, segs) == Some(true) {
                     q.signal();
                 }
@@ -1983,10 +2055,10 @@ impl Dev {
         let mut done = Vec::new();
         let mut more = false;
         while let Some(first) = self.fwd.front() {
-            let port = &net.ports[first.port];
-            let (mut batch, rest): (VecDeque<_>, VecDeque<_>) = self.fwd.drain(..).partition(|f| f.port == port.index);
+            let index = first.port;
+            let (mut batch, rest): (VecDeque<_>, VecDeque<_>) = self.fwd.drain(..).partition(|f| f.port == index);
             self.fwd = rest;
-            let ready = self.with_port(port, |s, q, features, pair| {
+            let ready = net.port(index).and_then(|port| self.with_port(&port, |s, q, features, pair| {
                 let mut bytes = 0;
                 while let Some(f) = batch.front() {
                     if s.deliver(q, features, &f.segs).is_none() {
@@ -2010,7 +2082,7 @@ impl Dev {
                     }
                 }
                 q.signal();
-            });
+            }));
             if ready.is_none() {
                 self.stats.fwd_dropped += batch.len() as u64;
                 done.extend(batch.drain(..).map(|f| (f.head, 0)));
@@ -2173,6 +2245,9 @@ impl Dev {
                 c.syn(s);
                 c.snd_una = s.ack;
                 c.state = State::Open;
+                if let Some(o) = c.opened.take() {
+                    let _ = o.try_send(());
+                }
                 c.readable = true;
                 c.writable = true;
                 c.need = NEED_ACK;
@@ -2277,6 +2352,14 @@ impl Dev {
                 self.push_frame(r);
             }
             return;
+        }
+        if key.3 == 53 && key.2 == self.lease.dns && len <= 512 && !self.names.read().unwrap().is_empty() {
+            let mut q = vec![0u8; len];
+            segs_read(whole, off, &mut q);
+            if let Some(r) = wire::dns_reply(&q, |name| self.names.read().unwrap().get(name).copied()) {
+                self.push_frame(wire::udp_frame((self.guest_mac, OUR_MAC), (key.2, key.3), (key.0, key.1), &r));
+                return;
+            }
         }
         let Ok(found) = self.lookup(true, key, whole, true) else { return };
         let Some(tok) = found.or_else(|| self.open_udp(key)) else {
@@ -2858,81 +2941,212 @@ impl Worker {
     }
 }
 
-/// Serves all guests forever; a new device is created for every frontend
-/// (QEMU) connection.
-pub fn serve(guests: Vec<Guest>, cfg: Config) -> std::convert::Infallible {
-    // One descriptor per guest connection.
-    os::raise_file_limit();
-    if !os::probe_peek_off() {
-        eprintln!("netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers take an extra copy");
-    }
-    let net = Net::new(guests.iter().map(|g| g.ip));
-    std::thread::scope(|s| {
-        for (i, g) in guests.into_iter().enumerate() {
-            let (net, cfg) = (&net, &cfg);
-            s.spawn(move || {
-                loop {
-                    if let Err(e) = serve_once(g.attach, &g.socket, cfg, net, i, g.forwards.clone()) {
-                        eprintln!("netd: {}: {e}", g.socket);
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                    net.detach(i);
-                }
-            });
-        }
-    });
-    unreachable!("the guest threads never end")
+/// The network that guests are attached to.
+pub struct Switch {
+    cfg: Config,
+    net: Arc<Net>,
 }
 
-fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<()> {
+/// Where a guest's hypervisor is to be found.
+pub enum Source {
+    /// It connects to a socket of this name, again after each time it left.
+    Path(String),
+    /// It is at the other end of this one.
+    Socket(OwnedFd),
+}
+
+/// Ends the service of a guest from another thread.
+struct Stop {
+    set: AtomicBool,
+    wait: OwnedFd,
+    wake: OwnedFd,
+    /// The hypervisor's connection while there is one.
+    live: Mutex<Option<OwnedFd>>,
+}
+
+impl Stop {
+    fn stop(&self) {
+        self.set.store(true, Ordering::SeqCst);
+        os::notify(self.wake.as_raw_fd());
+        self.hang_up();
+    }
+
+    fn hang_up(&self) {
+        if let Some(fd) = &*self.live.lock().unwrap() {
+            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+    }
+
+    fn connected(&self, fd: RawFd) -> io::Result<()> {
+        // SAFETY: open, as the caller uses it.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        *self.live.lock().unwrap() = Some(fd);
+        if self.set.load(Ordering::SeqCst) {
+            self.hang_up();
+        }
+        Ok(())
+    }
+}
+
+/// A guest as the rest of the program sees it. It stays until `detach`.
+pub struct Attached {
+    port: Arc<Port>,
+    pub forwards: Arc<Forwards>,
+    stop: Arc<Stop>,
+    ended: Mutex<Receiver<()>>,
+}
+
+impl Attached {
+    /// Whether its hypervisor is there.
+    pub fn connected(&self) -> bool {
+        self.stop.live.lock().unwrap().is_some()
+    }
+
+    /// The MAC address it uses, once it has said something.
+    pub fn mac(&self) -> Option<[u8; 6]> {
+        Some(self.port.guest.lock().unwrap().0).filter(|m| *m != UNKNOWN)
+    }
+
+    /// Ends its connections and frees its address and socket.
+    pub fn detach(&self) {
+        self.stop.stop();
+        // Not forever: this may be called from something that a card in this
+        // program waits for.
+        let _ = self.ended.lock().unwrap().recv_timeout(Duration::from_secs(5));
+    }
+}
+
+impl Switch {
+    pub fn new(cfg: Config) -> Arc<Self> {
+        // One descriptor per guest connection.
+        os::raise_file_limit();
+        if !os::probe_peek_off() {
+            eprintln!("netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers take an extra copy");
+        }
+        Arc::new(Switch { cfg, net: Net::new([]) })
+    }
+
+    /// Serves a guest until it is detached, or until the socket that it came
+    /// with ends; `gone` is called then.
+    pub fn attach(self: &Arc<Self>, attach: Attach, source: Source, ip: Ipv4Addr, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
+        let mut first = Some(match source {
+            Source::Path(path) => (Place::bind(&path, attach)?, Some(path)),
+            Source::Socket(fd) => (Place::Connected(fd), None),
+        });
+        let (wait, wake) = os::signal()?;
+        let stop = Arc::new(Stop { set: AtomicBool::new(false), wait, wake, live: Mutex::default() });
+        let forwards = Arc::new(Forwards::default());
+        let port = self.net.add(ip);
+        let (end, ended) = std::sync::mpsc::channel();
+        let g = Attached { port: port.clone(), forwards: forwards.clone(), stop: stop.clone(), ended: Mutex::new(ended) };
+        let sw = self.clone();
+        let index = port.index;
+        let serve = move || {
+            os::block_sigpipe();
+            let path = first.as_ref().and_then(|f| f.1.clone());
+            let name = path.clone().unwrap_or_else(|| ip.to_string());
+            while !stop.set.load(Ordering::SeqCst) {
+                let place = match (first.take(), &path) {
+                    (Some((p, _)), _) => Ok(p),
+                    (None, Some(path)) => Place::bind(path, attach),
+                    (None, None) => break,
+                };
+                let served = place.and_then(|p| serve_once(&sw, attach, p, &port, forwards.clone(), &stop));
+                *stop.live.lock().unwrap() = None;
+                sw.net.detach(index);
+                if let Err(e) = served
+                    && !stop.set.load(Ordering::SeqCst)
+                {
+                    eprintln!("netd: {name}: {e}");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            sw.net.remove(index);
+            if let Some(path) = path {
+                remove_socket(&path);
+            }
+            drop(end);
+            gone();
+        };
+        std::thread::Builder::new().name("netd-guest".into()).spawn(serve).inspect_err(|_| self.net.remove(index))?;
+        Ok(g)
+    }
+}
+
+/// Where the hypervisor is, or will be.
+enum Place {
+    Listening(link::Listening),
+    Connected(OwnedFd),
+}
+
+impl Place {
+    fn bind(path: &str, attach: Attach) -> io::Result<Self> {
+        remove_socket(path);
+        let l = link::Listening::bind(path, attach == Attach::Dgram)?;
+        eprintln!("netd: {} listening on {path}", attach.name());
+        Ok(Place::Listening(l))
+    }
+}
+
+/// Makes room for a socket; other files stay.
+pub fn remove_socket(path: &str) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn serve_once(sw: &Switch, attach: Attach, place: Place, port: &Arc<Port>, forwards: Arc<Forwards>, stop: &Stop) -> io::Result<()> {
     // Sockets carry a single queue.
     let pairs = if attach == Attach::Vhost { MAX_PAIRS } else { 1 };
     let workers = (0..pairs)
         .map(|p| {
-            let mut dev = Dev::new(cfg, net.clone(), index, p, forwards.clone())?;
+            let mut dev = Dev::new(&sw.cfg, sw.net.clone(), port.clone(), p, forwards.clone())?;
             dev.bounce = attach != Attach::Vhost;
             Ok(Worker::new(dev))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let _ = std::fs::remove_file(socket);
-    let ip = net.ports[index].ip;
-    let name = match attach {
-        Attach::Vhost => "vhost-user-net",
-        Attach::Stream => "net-stream",
-        Attach::Dgram => "net-dgram",
-        Attach::Vz => "net-vz",
-    };
-    eprintln!("netd: {name} listening on {socket} (guest {ip}, gateway {}, dns {})", cfg.gateway, cfg.dns);
+    if let Place::Listening(l) = &place
+        && !os::wait_readable(l.fd(), stop.wait.as_raw_fd())?
+    {
+        return Ok(());
+    }
     // Only one frontend at a time; others are refused until it leaves.
-    let run: Box<dyn FnOnce() -> io::Result<()>> = if attach == Attach::Vhost {
-        let (qemu, _) = UnixListener::bind(socket)?.accept()?;
-        os::no_sigpipe(&qemu);
-        let workers = &workers;
-        Box::new(move || vhost::Session::new(workers).run(&qemu))
-    } else if attach == Attach::Vz {
-        #[cfg(not(target_os = "macos"))]
-        return Err(io::ErrorKind::Unsupported.into());
-        #[cfg(target_os = "macos")]
-        {
-            let (hook, _) = UnixListener::bind(socket)?.accept()?;
-            os::no_sigpipe(&hook);
-            let worker = &workers[0];
-            Box::new(move || vz::run(&hook, worker))
-        }
-    } else {
-        let link = link::Link::accept(socket, attach == Attach::Dgram)?;
+    let run: Box<dyn FnOnce() -> io::Result<()>> = if matches!(attach, Attach::Stream | Attach::Dgram) {
+        let link = match place {
+            Place::Listening(l) => link::Link::accept(l)?,
+            Place::Connected(fd) => link::Link::new(fd)?,
+        };
+        stop.connected(link.fd())?;
         let worker = &workers[0];
-        Box::new(move || link.run(worker))
+        Box::new(move || link.run(worker, &stop.set))
+    } else {
+        let s = match place {
+            Place::Listening(link::Listening::Stream(l)) => l.accept()?.0,
+            Place::Connected(fd) => {
+                os::set_blocking(fd.as_raw_fd())?;
+                fd.into()
+            }
+            Place::Listening(_) => unreachable!("bound as a stream"),
+        };
+        os::no_sigpipe(&s);
+        stop.connected(s.as_raw_fd())?;
+        let workers = &workers;
+        match attach {
+            #[cfg(target_os = "macos")]
+            Attach::Vz => Box::new(move || vz::run(&s, &workers[0])),
+            Attach::Vhost => Box::new(move || vhost::Session::new(workers).run(&s)),
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        }
     };
     std::thread::scope(|s| {
-        for w in &workers {
-            std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run())?;
-        }
-        let ended = run();
+        let threads = workers.iter().try_for_each(|w| std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run()).map(drop));
+        let ended = threads.and_then(|()| run());
         workers.iter().for_each(Worker::stop);
         ended
     })
 }
 
+#[cfg(test)]
+mod network_tests;
 #[cfg(test)]
 mod tests;

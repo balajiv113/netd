@@ -1,0 +1,88 @@
+# Controlling a running netd
+
+Everything below is possible while VMs run, in four ways that do the same:
+
+| From | How |
+|---|---|
+| a shell | `netd COMMAND`, with `--control PATH` or `$NETD_CONTROL` |
+| any language, netd as its own process | JSON lines on the socket of `netd --control PATH` |
+| any language, netd in the program | `netd_call` of [`netd.h`](../crates/netd/include/netd.h), with the same JSON |
+| Rust | `netd::Network` |
+
+```sh
+netd --control /tmp/netd.sock &
+export NETD_CONTROL=/tmp/netd.sock
+
+netd vm add web --path /tmp/web.sock --mac 52:54:00:00:00:01
+netd forward add 127.0.0.1:8080 web:80
+netd wait web:80
+netd vm list
+```
+
+`netd info --help` lists all commands.
+
+## The socket
+
+A request is a JSON object on one line. The answer is one line too, either
+`{"ok": RESULT}` or `{"error": "what is wrong"}`. Answers come in the order of the
+requests; for something that takes time, such as `wait_port`, use a connection of
+its own. Only the user who started netd can use the socket.
+
+```sh
+$ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 80}'
+{"ok":{"host":"127.0.0.1:53967","port":80,"vm":"web"}}
+```
+
+| `cmd` | Fields | Result |
+|---|---|---|
+| `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu` |
+| `vm_add` | `name`, `mac`, `ip`, `link`, `path`, all optional | the VM |
+| `vm_remove` | `vm` | null |
+| `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected` |
+| `forward_add` | `host`, `vm`, `port` | `host`, `vm`, `port` |
+| `forward_remove` | `host` | null |
+| `forward_list` | | a list of forwards |
+| `dns_add` | `name`, `ip` | null |
+| `dns_remove` | `name` | null |
+| `dns_list` | | an object of names and addresses |
+| `dial` | `vm`, `port`, `timeout_ms` | null, and a descriptor |
+| `wait_port` | `vm`, `port`, `timeout_ms` | null |
+
+* `vm` is a VM's name or IP address. Without it, forwards, `dial` and `wait_port`
+  take the first VM.
+* `host` is an address of the host like `127.0.0.1:8080`. With port 0 the host
+  picks one, and the result has it.
+* `timeout_ms` is 10000 by default. `wait_port` also waits for a VM that has not
+  been added yet.
+* `protocol` is 1. It changes only if existing requests change. Unknown commands
+  and fields are errors.
+
+## Adding a VM
+
+`link` is how the hypervisor hands over packets:
+
+| `link` | For | Default on |
+|---|---|---|
+| `vhost-user` | QEMU on Linux | Linux |
+| `dgram` | QEMU, vfkit and vz on macOS | macOS |
+| `stream` | QEMU's `-netdev stream`, any system | |
+| `vz` | the cards of [`hooks/vz`](../hooks/vz), macOS 27 | |
+
+The connection is one of these:
+
+* **`path`**: netd makes a socket there. The VM stays until it is removed, and
+  its hypervisor can stop and connect again.
+* **A descriptor** (`SCM_RIGHTS` with the request, or `fd` of `netd_call`): one end
+  of a socket pair whose other end the hypervisor gets. The VM is removed when the
+  hypervisor ends. `netd vm exec` does this for a command.
+
+A VM with a `mac` gets the same IP address when it comes back. `netd --leases FILE`
+keeps the addresses when netd itself starts again.
+
+`dial` connects to a TCP port of a VM without opening a port on the host. The
+connection comes as a descriptor with the answer. `netd connect` does this for
+standard input and output:
+
+```sh
+ssh -o ProxyCommand='netd connect web:22' user@web
+```

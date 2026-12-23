@@ -3,7 +3,8 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 pub(crate) fn errno() -> i32 {
@@ -242,6 +243,59 @@ pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK) }).map(drop)
 }
 
+pub(crate) fn set_blocking(fd: RawFd) -> io::Result<()> {
+    let f = cvt(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, f & !libc::O_NONBLOCK) }).map(drop)
+}
+
+/// SOCK_STREAM or SOCK_DGRAM; an error if it is no socket.
+pub(crate) fn socket_kind(fd: RawFd) -> io::Result<libc::c_int> {
+    let (mut kind, mut len) = (0, 4);
+    cvt(unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut kind).cast(), &mut len) })?;
+    Ok(kind)
+}
+
+/// Waits until there is something to read from `fd` or `stop`; returns false
+/// if that is `stop`.
+pub(crate) fn wait_readable(fd: RawFd, stop: RawFd) -> io::Result<bool> {
+    let mut p = [fd, stop].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    loop {
+        match cvt(unsafe { libc::poll(p.as_mut_ptr(), 2, -1) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => return r.map(|_| p[1].revents == 0),
+        }
+    }
+}
+
+/// Two Unix sockets that are connected to each other.
+pub(crate) fn socket_pair(kind: libc::c_int) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut p = [0; 2];
+    cvt(unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, p.as_mut_ptr()) })?;
+    let (a, b) = (owned(p[0])?, owned(p[1])?);
+    for fd in [&a, &b] {
+        cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok((a, b))
+}
+
+/// A TCP connection of this program to itself, for what takes nothing else.
+pub(crate) fn tcp_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+    use std::net::{TcpListener, TcpStream};
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let a = TcpStream::connect(l.local_addr()?)?;
+    loop {
+        // Others can connect, too.
+        let (b, peer) = l.accept()?;
+        if peer == a.local_addr()? {
+            for s in [&a, &b] {
+                s.set_nodelay(true)?;
+                no_sigpipe(s);
+            }
+            return Ok((a, b));
+        }
+    }
+}
+
 pub(crate) fn set_nodelay(fd: RawFd) {
     let one: libc::c_int = 1;
     unsafe {
@@ -364,6 +418,85 @@ pub(crate) fn discard(fd: RawFd, len: usize, junk: &mut Vec<u8>) -> isize {
         junk.resize(junk.len().max(256 << 10), 0);
         unsafe { libc::recv(fd, junk.as_mut_ptr().cast(), len.min(junk.len()), libc::MSG_DONTWAIT) }
     }
+}
+
+/// Receives at most `buf.len()` bytes and any descriptors sent with them.
+pub(crate) fn recv_with_fds(s: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    let mut ctl = [0u64; 32]; // aligned, and room for more than anyone sends
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &mut iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl.as_mut_ptr().cast();
+    m.msg_controllen = size_of_val(&ctl) as _;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    let n = loop {
+        let n = unsafe { libc::recvmsg(s, &mut m, flags) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    // SAFETY: walks the control messages the kernel has just written; the
+    // descriptors in them are new and belong to this process.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
+                let p = libc::CMSG_DATA(c).cast::<RawFd>();
+                fds.extend((0..count).map(|i| OwnedFd::from_raw_fd(p.add(i).read_unaligned())));
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    for fd in fds.iter() {
+        cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok(n)
+}
+
+/// Sends all of `data`, and with its first byte the descriptors.
+pub(crate) fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[BorrowedFd]) -> io::Result<()> {
+    if fds.is_empty() {
+        return io::Write::write_all(&mut &*s, data);
+    }
+    let bytes = size_of_val(fds) as u32;
+    let mut control = [0u64; 16];
+    let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &mut iov;
+    m.msg_iovlen = 1;
+    m.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: the buffer is large enough for a few descriptors, and aligned;
+    // BorrowedFd is a descriptor.
+    let n = unsafe {
+        m.msg_controllen = libc::CMSG_SPACE(bytes) as _;
+        assert!(m.msg_controllen as usize <= size_of_val(&control));
+        let c = libc::CMSG_FIRSTHDR(&m);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(bytes) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), bytes as usize);
+        loop {
+            let n = libc::sendmsg(s.as_raw_fd(), &m, 0);
+            if n >= 0 {
+                break n as usize;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    };
+    io::Write::write_all(&mut &*s, &data[n..])
 }
 
 pub(crate) fn random() -> u32 {

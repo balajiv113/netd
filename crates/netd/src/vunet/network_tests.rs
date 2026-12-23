@@ -1,0 +1,316 @@
+//! `Network` and its commands with guests that are a few lines of code at the
+//! other end of a socket.
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::wire::{self, ACK, ETH, IP4, PSH, RST, SYN, TCP, UDP};
+use super::{OUR_MAC, *};
+use crate::control::{Client, Request};
+use crate::{Link, Mac, Network, NewVm, Options};
+
+const SOON: Duration = Duration::from_secs(10);
+
+/// A guest behind a stream socket.
+struct Tiny {
+    s: UnixStream,
+    mac: [u8; 6],
+}
+
+impl Tiny {
+    fn new(s: UnixStream, last: u8) -> Self {
+        s.set_read_timeout(Some(SOON)).unwrap();
+        Tiny { s, mac: [2, 0, 0, 0, 0, last] }
+    }
+
+    fn send(&self, f: &[u8]) {
+        (&self.s).write_all(&[&(f.len() as u32).to_be_bytes(), f].concat()).unwrap();
+    }
+
+    /// None at the end.
+    fn recv(&self) -> Option<Vec<u8>> {
+        let mut len = [0; 4];
+        match (&self.s).read_exact(&mut len) {
+            Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => return None,
+            r => r.unwrap(),
+        }
+        let mut f = vec![0; u32::from_be_bytes(len) as usize];
+        (&self.s).read_exact(&mut f).unwrap();
+        Some(f)
+    }
+
+    /// The address that it is offered.
+    fn dhcp(&self) -> Ipv4Addr {
+        let mut q = vec![0u8; 240];
+        q[0] = 1;
+        q[28..34].copy_from_slice(&self.mac);
+        q[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        q.extend([53, 1, 1, 255]);
+        self.send(&wire::udp_frame(([0xff; 6], self.mac), (Ipv4Addr::UNSPECIFIED, 68), (Ipv4Addr::BROADCAST, 67), &q));
+        loop {
+            let f = self.recv().unwrap();
+            if f[ETH + 9] == wire::PROTO_UDP {
+                return <[u8; 4]>::try_from(&f[ETH + IP4 + UDP + 16..][..4]).unwrap().into();
+            }
+        }
+    }
+
+    /// Echoes what comes to port 22, and refuses other ports.
+    fn serve(self, ip: Ipv4Addr) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            while let Some(f) = self.recv() {
+                if wire::be16(&f, 12) == wire::ETHERTYPE_ARP {
+                    if let Some(r) = wire::arp_reply(&f[ETH..], self.mac, |a| a == ip) {
+                        self.send(&r);
+                    }
+                    continue;
+                }
+                let Some(h) = wire::parse_ip4(&f[ETH..]).filter(|h| h.proto == wire::PROTO_TCP && h.dst == ip) else { continue };
+                let t = &f[ETH + h.hlen..ETH + h.total];
+                let s = wire::parse_tcp(t).unwrap();
+                let data = &t[s.hlen..];
+                let answer = |seq, ack, flags, data: &[u8]| {
+                    let l4 = TCP + data.len();
+                    let mut b = vec![0u8; ETH + IP4 + l4];
+                    wire::eth(&mut b, OUR_MAC, self.mac, wire::ETHERTYPE_IP4);
+                    wire::ip4(&mut b[ETH..], ip, h.src, wire::PROTO_TCP, IP4 + l4);
+                    wire::tcp(&mut b[ETH + IP4..], s.dport, s.sport, seq, ack, flags, 60_000);
+                    b[ETH + IP4 + TCP..].copy_from_slice(data);
+                    self.send(&b);
+                };
+                if s.flags & SYN != 0 {
+                    let flags = if s.dport == 22 { SYN | ACK } else { RST | ACK };
+                    answer(1000, s.seq.wrapping_add(1), flags, &[]);
+                } else if !data.is_empty() {
+                    answer(s.ack, s.seq.wrapping_add(data.len() as u32), ACK | PSH, data);
+                }
+            }
+        })
+    }
+}
+
+fn plugged(net: &Network, name: &str, last: u8) -> (crate::Vm, Tiny) {
+    let (a, b) = UnixStream::pair().unwrap();
+    let vm = NewVm { link: Link::Stream, socket: Some(a.into()), mac: Some(Mac([2, 0, 0, 0, 0, last])), ..NewVm::named(name) };
+    (net.add_vm(vm).unwrap(), Tiny::new(b, last))
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < SOON, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn temp(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("netd-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+#[test]
+fn vms_come_and_go_and_keep_their_addresses() {
+    let leases = temp("leases");
+    let start = || Network::start(Options { subnet: "192.168.104.0/24".parse().unwrap(), leases: Some(leases.clone()), ..Options::default() }).unwrap();
+    let net = start();
+    let ip = |n: u8| Ipv4Addr::new(192, 168, 104, n);
+    let (a, tiny_a) = plugged(&net, "a", 1);
+    let (b, tiny_b) = plugged(&net, "b", 2);
+    assert_eq!((a.ip, b.ip), (ip(15), ip(16)));
+    assert_eq!((tiny_a.dhcp(), tiny_b.dhcp()), (ip(15), ip(16)));
+    assert!(net.vms().iter().all(|v| v.connected));
+    assert!(net.add_vm(NewVm { path: Some("/x".into()), ..NewVm::named("a") }).unwrap_err().contains("already"));
+
+    // The first leaves; the other still has its connection, and a third gets
+    // an address of its own.
+    drop(tiny_a);
+    until("a is gone", || net.vms().len() == 1);
+    assert_eq!(tiny_b.dhcp(), ip(16));
+    let (c, _tiny_c) = plugged(&net, "c", 3);
+    assert_eq!(c.ip, ip(17));
+    let (a, tiny_a) = plugged(&net, "again", 1);
+    assert_eq!((a.ip, tiny_a.dhcp()), (ip(15), ip(15)));
+
+    // Removed from this side, it notices.
+    net.remove_vm("192.168.104.16").unwrap();
+    until("b is told", || tiny_b.recv().is_none());
+    assert!(net.remove_vm("b").is_err() && net.remove_vm("").is_err());
+
+    // Another netd knows them, too.
+    drop(net);
+    assert!(tiny_a.recv().is_none());
+    let net = start();
+    assert_eq!((plugged(&net, "x", 9).0.ip, plugged(&net, "y", 2).0.ip), (ip(18), ip(16)));
+    std::fs::remove_file(&leases).unwrap();
+}
+
+#[test]
+fn sockets_with_a_name_take_one_hypervisor_after_another() {
+    let net = Network::start(Options::default()).unwrap();
+    let path = temp("vm.sock");
+    let name = path.to_str().unwrap().to_string();
+    // Not something that somebody else has there.
+    std::fs::write(&path, "precious").unwrap();
+    let vm = || NewVm { link: Link::Stream, path: Some(name.clone()), ..NewVm::default() };
+    assert!(net.add_vm(vm()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    std::fs::remove_file(&path).unwrap();
+
+    let v = net.add_vm(vm()).unwrap();
+    assert_eq!((v.name.as_str(), v.connected), ("vm1", false));
+    for last in [1, 2] {
+        until("the socket is back", || UnixStream::connect(&path).is_ok_and(|s| {
+            let t = Tiny::new(s, last);
+            assert_eq!(t.dhcp(), v.ip);
+            assert_eq!(net.vm("vm1").unwrap().mac, Some(Mac(t.mac)));
+            true
+        }));
+    }
+    // While it waits.
+    until("it has left", || !net.vm("vm1").unwrap().connected);
+    let t = Instant::now();
+    net.remove_vm("vm1").unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2) && !path.exists() && net.vms().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn datagram_sockets_end_with_either_side() {
+    let net = Network::start(Options::default()).unwrap();
+    for ours_first in [true, false] {
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        b.set_read_timeout(Some(SOON)).unwrap();
+        net.add_vm(NewVm { link: Link::Dgram, socket: Some(a.into()), ..NewVm::named("d") }).unwrap();
+        b.send(&wire::arp_request(([2, 0, 0, 0, 0, 5], Ipv4Addr::new(192, 168, 5, 15)), Ipv4Addr::new(192, 168, 5, 2))).unwrap();
+        b.recv(&mut [0; 100]).unwrap();
+        if ours_first {
+            let t = Instant::now();
+            net.remove_vm("d").unwrap();
+            assert!(t.elapsed() < Duration::from_secs(3));
+        } else {
+            drop(b);
+            until("the VM is gone", || net.vms().is_empty());
+        }
+    }
+}
+
+fn echo(mut s: TcpStream) {
+    s.set_read_timeout(Some(SOON)).unwrap();
+    for text in ["hello", "again"] {
+        s.write_all(text.as_bytes()).unwrap();
+        let mut b = [0; 5];
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(b, text.as_bytes());
+    }
+}
+
+#[test]
+fn connects_to_ports_of_guests() {
+    let net = Network::start(Options::default()).unwrap();
+    let (vm, tiny) = plugged(&net, "a", 1);
+    let guest = tiny.serve(vm.ip);
+    echo(net.dial("a", 22, SOON).unwrap());
+    net.wait_port("a", 22, SOON).unwrap();
+    assert!(net.dial("192.168.5.15", 23, SOON).unwrap_err().contains("refuses"));
+    let t = Instant::now();
+    assert!(net.wait_port("", 23, Duration::from_millis(300)).unwrap_err().contains("refuses"));
+    assert!((300..5000).contains(&t.elapsed().as_millis()));
+
+    // One that is added only while somebody waits for it.
+    assert!(net.wait_port("late", 22, Duration::ZERO).unwrap_err().contains("no VM late"));
+    let late = std::thread::spawn({
+        let net = net.clone();
+        move || net.wait_port("late", 22, SOON)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let (vm, tiny) = plugged(&net, "late", 2);
+    let served = tiny.serve(vm.ip);
+    late.join().unwrap().unwrap();
+    net.remove_vm("late").unwrap();
+    served.join().unwrap();
+
+    // The host picks the port; it is free once the VM is removed.
+    let host = net.forward("127.0.0.1:0".parse().unwrap(), "a", 22).unwrap();
+    assert_eq!(net.forwards(), [crate::Forward { host, vm: "a".into(), port: 22 }]);
+    echo(TcpStream::connect(host).unwrap());
+    net.remove_vm("a").unwrap();
+    assert!(TcpStream::connect(host).is_err() && net.forwards().is_empty());
+    guest.join().unwrap();
+
+    // Nobody there who could answer.
+    let path = temp("empty.sock");
+    net.add_vm(NewVm { link: Link::Stream, path: path.to_str().map(Into::into), ..NewVm::named("empty") }).unwrap();
+    assert!(net.dial("empty", 22, Duration::from_millis(50)).unwrap_err().contains("does not answer"));
+}
+
+#[test]
+fn answers_names_and_guards_the_host() {
+    let web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = web.local_addr().unwrap().port();
+    for access in [true, false] {
+        let net = Network::start(Options { host_access: access, ..Options::default() }).unwrap();
+        net.add_name("Host.Lima.Internal.", Ipv4Addr::new(192, 168, 5, 2)).unwrap();
+        assert!(net.add_name("a..b", Ipv4Addr::LOCALHOST).is_err() && net.remove_name("other").is_err());
+        let (vm, t) = plugged(&net, "a", 1);
+        let q = b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0\x04host\x04lima\x08internal\0\0\x01\0\x01";
+        t.send(&wire::udp_frame((OUR_MAC, t.mac), (vm.ip, 999), (Ipv4Addr::new(192, 168, 5, 3), 53), q));
+        assert!(t.recv().unwrap().ends_with(&[192, 168, 5, 2]));
+
+        let mut b = vec![0u8; ETH + IP4 + TCP];
+        wire::eth(&mut b, OUR_MAC, t.mac, wire::ETHERTYPE_IP4);
+        wire::ip4(&mut b[ETH..], vm.ip, Ipv4Addr::new(192, 168, 5, 2), wire::PROTO_TCP, IP4 + TCP);
+        wire::tcp(&mut b[ETH + IP4..], 1234, port, 1, 0, SYN, 1000);
+        t.send(&b);
+        let f = t.recv().unwrap();
+        let s = wire::parse_tcp(&f[ETH + IP4..]).unwrap();
+        assert_eq!(s.flags, if access { SYN | ACK } else { RST | ACK });
+    }
+}
+
+#[test]
+fn takes_commands_on_a_socket() {
+    let path = temp("control.sock");
+    let net = Network::start(Options::default()).unwrap();
+    crate::control::listen(&net, path.to_str().unwrap()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let mut c = Client::connect(path.to_str().unwrap()).unwrap();
+    let mut ask = |r: Value, fd: Option<&OwnedFd>| c.call(&serde_json::from_value::<Request>(r).unwrap(), fd.map(|f| f.as_fd()));
+
+    let (info, _) = ask(json!({"cmd": "info"}), None).unwrap();
+    assert_eq!((&info["gateway"], &info["protocol"]), (&json!("192.168.5.2"), &json!(1)));
+    let (a, b) = UnixStream::pair().unwrap();
+    let a = OwnedFd::from(a);
+    let (vm, _) = ask(json!({"cmd": "vm_add", "name": "a", "link": "stream"}), Some(&a)).unwrap();
+    drop(a);
+    assert_eq!((&vm["ip"], &vm["link"]), (&json!("192.168.5.15"), &json!("stream")));
+    let guest = Tiny::new(b, 1).serve(Ipv4Addr::new(192, 168, 5, 15));
+    ask(json!({"cmd": "wait_port", "vm": "a", "port": 22}), None).unwrap();
+    let (_, fd) = ask(json!({"cmd": "dial", "vm": "a", "port": 22}), None).unwrap();
+    echo(fd.unwrap().into());
+    assert!(ask(json!({"cmd": "dial", "port": 23}), None).unwrap_err().contains("refuses"));
+
+    let (f, _) = ask(json!({"cmd": "forward_add", "host": "127.0.0.1:0", "port": 22}), None).unwrap();
+    assert_eq!(ask(json!({"cmd": "forward_list"}), None).unwrap().0, json!([f]));
+    ask(json!({"cmd": "forward_remove", "host": f["host"]}), None).unwrap();
+    ask(json!({"cmd": "dns_add", "name": "x.internal", "ip": "1.2.3.4"}), None).unwrap();
+    assert_eq!(ask(json!({"cmd": "dns_list"}), None).unwrap().0, json!({"x.internal": "1.2.3.4"}));
+    ask(json!({"cmd": "dns_remove", "name": "X.internal"}), None).unwrap();
+    // Without what it needs.
+    assert!(ask(json!({"cmd": "vm_add", "name": "b", "link": "stream"}), None).unwrap_err().contains("path or a socket"));
+    ask(json!({"cmd": "vm_remove", "vm": "a"}), None).unwrap();
+    assert_eq!(ask(json!({"cmd": "vm_list"}), None).unwrap().0, json!([]));
+    guest.join().unwrap();
+
+    for (bad, why) in [("{", "bad request"), (r#"{"cmd":"boil"}"#, "boil"), (r#"{"cmd":"vm_remove","vm":"a","now":1}"#, "now"), (r#"{"cmd":"vm_add","mac":"x"}"#, "bad MAC")] {
+        let e = c.call_text(bad, None).unwrap();
+        assert!(e.starts_with("{\"error\"") && e.contains(why), "{bad}: {e}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}

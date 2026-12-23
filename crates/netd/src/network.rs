@@ -1,0 +1,577 @@
+//! A network for virtual machines, for use from Rust. The control socket, the
+//! C functions and the command line do the same things through `control`.
+//!
+//! ```no_run
+//! use netd::{Link, Network, NewVm, Options};
+//!
+//! let net = Network::start(Options::default())?;
+//! let vm = net.add_vm(NewVm { link: Link::Stream, path: Some("/tmp/vm1.sock".into()), ..NewVm::named("vm1") })?;
+//! // Now start a hypervisor with -netdev stream,id=n0,addr.type=unix,addr.path=/tmp/vm1.sock
+//! net.forward("127.0.0.1:8080".parse().unwrap(), "vm1", 80)?;
+//! println!("{} is http://127.0.0.1:8080", vm.ip);
+//! # Ok::<(), String>(())
+//! ```
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::vunet::{self, Attached, Names, Source, Switch};
+
+/// A range of addresses. Its second address is the host, its third the DNS
+/// server, and guests begin at the fifteenth.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Subnet {
+    start: u32,
+    prefix: u8,
+}
+
+const GATEWAY: u32 = 2;
+const DNS: u32 = 3;
+const FIRST_VM: u32 = 15;
+
+impl Default for Subnet {
+    fn default() -> Self {
+        Subnet { start: Ipv4Addr::new(192, 168, 5, 0).into(), prefix: 24 }
+    }
+}
+
+impl FromStr for Subnet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("bad subnet {s}: it has to look like 192.168.5.0/24");
+        let (ip, prefix) = s.split_once('/').ok_or_else(bad)?;
+        let (ip, prefix) = (ip.parse::<Ipv4Addr>().map_err(|_| bad())?, prefix.parse().map_err(|_| bad())?);
+        if !(8..=27).contains(&prefix) {
+            return Err(format!("bad subnet {s}: only /8 to /27 are possible"));
+        }
+        let start = u32::from(ip);
+        if start & (u32::MAX >> prefix) != 0 {
+            return Err(format!("bad subnet {s}: it does not begin there"));
+        }
+        Ok(Subnet { start, prefix })
+    }
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", Ipv4Addr::from(self.start), self.prefix)
+    }
+}
+
+impl Subnet {
+    fn at(&self, i: u32) -> Ipv4Addr {
+        (self.start + i).into()
+    }
+
+    pub fn gateway(&self) -> Ipv4Addr {
+        self.at(GATEWAY)
+    }
+
+    pub fn dns(&self) -> Ipv4Addr {
+        self.at(DNS)
+    }
+
+    /// Those that guests get, in order.
+    fn guests(&self) -> impl Iterator<Item = Ipv4Addr> + Clone + use<> {
+        // Without the broadcast address.
+        (self.start + FIRST_VM..self.start + (u32::MAX >> self.prefix)).map(Ipv4Addr::from)
+    }
+
+    /// Whether a guest may ask for this one.
+    fn allows(&self, ip: Ipv4Addr) -> bool {
+        let i = u32::from(ip).wrapping_sub(self.start);
+        i > DNS && i < u32::MAX >> self.prefix
+    }
+}
+
+/// How a hypervisor hands over packets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Link {
+    /// Shared memory: QEMU on Linux.
+    VhostUser,
+    /// Frames over a stream socket, with their length in front: QEMU's
+    /// `-netdev stream`.
+    Stream,
+    /// A frame per datagram: QEMU's `-netdev dgram`, vfkit, krunkit, and Apple's
+    /// Virtualization framework. macOS only.
+    Dgram,
+    /// Shared memory with a card of hooks/vz. macOS 27.
+    Vz,
+}
+
+/// The fastest that QEMU has on this system.
+impl Default for Link {
+    fn default() -> Self {
+        if cfg!(target_os = "linux") {
+            Link::VhostUser
+        } else if cfg!(target_os = "macos") {
+            Link::Dgram
+        } else {
+            Link::Stream
+        }
+    }
+}
+
+impl FromStr for Link {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        serde_json::from_value(s.into()).map_err(|_| format!("unknown link {s}: there are vhost-user, stream, dgram and vz"))
+    }
+}
+
+/// A MAC address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Mac(pub [u8; 6]);
+
+impl FromStr for Mac {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("bad MAC address {s}");
+        let mut m = [0; 6];
+        let mut parts = s.split([':', '-']);
+        for b in &mut m {
+            let p = parts.next().filter(|p| (1..=2).contains(&p.len()) && !p.starts_with('+')).ok_or_else(bad)?;
+            *b = u8::from_str_radix(p, 16).map_err(|_| bad())?;
+        }
+        // Not a group's.
+        if parts.next().is_some() || m[0] & 1 != 0 { Err(bad()) } else { Ok(Mac(m)) }
+    }
+}
+
+impl TryFrom<String> for Mac {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl std::fmt::Display for Mac {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let m = self.0;
+        write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+    }
+}
+
+impl From<Mac> for String {
+    fn from(m: Mac) -> String {
+        m.to_string()
+    }
+}
+
+/// What a network is to be like.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub subnet: Subnet,
+    /// Where DNS queries go; by default to the host's first nameserver.
+    pub resolver: Option<SocketAddr>,
+    /// More addresses that lead to the host's loopback, as the gateway does.
+    pub aliases: Vec<IpAddr>,
+    /// Whether guests reach the host's loopback at all.
+    pub host_access: bool,
+    /// A file that keeps the addresses of guests that have a fixed MAC address:
+    /// a JSON object of IP and MAC addresses.
+    pub leases: Option<PathBuf>,
+    /// How long active connections are polled before a thread sleeps.
+    pub busy_poll: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { subnet: Subnet::default(), resolver: None, aliases: vec![], host_access: true, leases: None, busy_poll: Duration::from_micros(50) }
+    }
+}
+
+/// A guest to add.
+#[derive(Debug, Default)]
+pub struct NewVm {
+    /// Has to be unique; empty for one that is made up.
+    pub name: String,
+    /// The guest's MAC address if it is known. It gets the same IP address again
+    /// if it is removed and comes back.
+    pub mac: Option<Mac>,
+    /// By default the next one that is free.
+    pub ip: Option<Ipv4Addr>,
+    pub link: Link,
+    /// The name of the socket that netd makes for the hypervisor. The guest
+    /// stays until it is removed, also while no hypervisor is there.
+    pub path: Option<String>,
+    /// Instead of it, a socket whose other end the hypervisor has. The guest is
+    /// removed when that is closed.
+    pub socket: Option<OwnedFd>,
+}
+
+impl NewVm {
+    pub fn named(name: &str) -> Self {
+        NewVm { name: name.into(), ..Self::default() }
+    }
+}
+
+/// A guest of the network.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Vm {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    /// The one that it was added with, or that it was seen to use.
+    pub mac: Option<Mac>,
+    pub link: Link,
+    pub path: Option<String>,
+    /// Whether its hypervisor is there.
+    pub connected: bool,
+}
+
+/// A TCP address of the host that leads to a port of a guest.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Forward {
+    pub host: SocketAddr,
+    pub vm: String,
+    pub port: u16,
+}
+
+/// How the network was set up.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Info {
+    pub version: String,
+    /// Of the commands in `control`; it grows when they change.
+    pub protocol: u32,
+    pub pid: u32,
+    pub subnet: String,
+    pub gateway: Ipv4Addr,
+    pub dns: Ipv4Addr,
+    pub mtu: u16,
+}
+
+/// A running network. Clones are the same one; it ends with the last.
+#[derive(Clone)]
+pub struct Network(Arc<Inner>);
+
+struct Inner {
+    subnet: Subnet,
+    /// Addresses that no guest gets.
+    aliases: Vec<IpAddr>,
+    leases: Option<PathBuf>,
+    switch: Arc<Switch>,
+    names: Arc<Names>,
+    guests: Mutex<Guests>,
+}
+
+#[derive(Default)]
+struct Guests {
+    list: Vec<Entry>,
+    /// The number of the last one that was added.
+    last: u64,
+    /// Kept for guests that come back.
+    reserved: BTreeMap<Ipv4Addr, Mac>,
+}
+
+struct Entry {
+    id: u64,
+    name: String,
+    ip: Ipv4Addr,
+    mac: Option<Mac>,
+    link: Link,
+    path: Option<String>,
+    served: Arc<Attached>,
+}
+
+impl Entry {
+    fn vm(&self) -> Vm {
+        Vm {
+            name: self.name.clone(),
+            ip: self.ip,
+            mac: self.served.mac().map(Mac).or(self.mac),
+            link: self.link,
+            path: self.path.clone(),
+            connected: self.served.connected(),
+        }
+    }
+}
+
+impl Guests {
+    /// By name or address; the first if `vm` is empty.
+    fn find(&self, vm: &str) -> Result<&Entry, String> {
+        let ip = vm.parse::<Ipv4Addr>().ok();
+        self.list
+            .iter()
+            .find(|g| vm.is_empty() || g.name == vm || Some(g.ip) == ip)
+            .ok_or_else(|| if vm.is_empty() { "there is no VM".into() } else { format!("no VM {vm}") })
+    }
+
+    fn choose(&self, subnet: Subnet, aliases: &[IpAddr], new: &NewVm) -> Result<Ipv4Addr, String> {
+        let used = |ip: Ipv4Addr| self.list.iter().any(|g| g.ip == ip) || aliases.contains(&IpAddr::V4(ip));
+        if let Some(ip) = new.ip {
+            return match ip {
+                _ if !subnet.allows(ip) => Err(format!("{ip} is not for VMs in {subnet}")),
+                _ if used(ip) => Err(format!("{ip} is in use")),
+                _ => Ok(ip),
+            };
+        }
+        let known = new.mac.and_then(|m| self.reserved.iter().find(|(ip, r)| **r == m && subnet.allows(**ip) && !used(**ip)));
+        if let Some((ip, _)) = known {
+            return Ok(*ip);
+        }
+        let mut free = subnet.guests().filter(|&ip| !used(ip));
+        // One of a guest that is away only if there is no other.
+        free.clone().find(|ip| !self.reserved.contains_key(ip)).or_else(|| free.next()).ok_or_else(|| format!("no address is left in {subnet}"))
+    }
+}
+
+/// What a port of a guest did not do in time, or a wrong name.
+fn failed(vm: &str, port: u16, e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::ConnectionRefused => format!("{vm} refuses connections to port {port}"),
+        io::ErrorKind::TimedOut => format!("{vm} does not answer on port {port}"),
+        _ => format!("connecting to port {port} of {vm}: {e}"),
+    }
+}
+
+impl Network {
+    pub fn start(o: Options) -> Result<Self, String> {
+        let gateway = o.subnet.gateway();
+        let mut aliases = o.aliases;
+        aliases.push(gateway.into());
+        let mut guests = Guests::default();
+        if let Some(path) = &o.leases {
+            let read = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            guests.reserved = serde_json::from_slice(&read).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let names = Arc::new(Names::default());
+        let switch = Switch::new(vunet::Config {
+            gateway,
+            prefix: o.subnet.prefix,
+            dns: o.subnet.dns(),
+            resolver: o.resolver.unwrap_or_else(vunet::host_resolver),
+            names: names.clone(),
+            aliases: aliases.clone(),
+            loopback: o.host_access,
+            busy_poll: o.busy_poll,
+        });
+        Ok(Network(Arc::new(Inner { subnet: o.subnet, aliases, leases: o.leases, switch, names, guests: Mutex::new(guests) })))
+    }
+
+    pub fn info(&self) -> Info {
+        Info {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol: crate::control::PROTOCOL,
+            pid: std::process::id(),
+            subnet: self.0.subnet.to_string(),
+            gateway: self.0.subnet.gateway(),
+            dns: self.0.subnet.dns(),
+            mtu: vunet::MTU,
+        }
+    }
+
+    /// Adds a guest; its hypervisor can connect as soon as this returns.
+    pub fn add_vm(&self, mut new: NewVm) -> Result<Vm, String> {
+        let link = match new.link {
+            Link::VhostUser => vunet::Attach::Vhost,
+            Link::Stream => vunet::Attach::Stream,
+            Link::Dgram => vunet::Attach::Dgram,
+            Link::Vz => vunet::Attach::Vz,
+        };
+        if matches!(new.link, Link::Dgram | Link::Vz) && !cfg!(target_os = "macos") {
+            return Err(format!("{} is only supported on macOS", link.name()));
+        }
+        let source = match (new.path.clone(), new.socket.take()) {
+            (Some(p), None) if (1..=103).contains(&p.len()) && !p.contains('\0') => Source::Path(p),
+            (Some(p), None) => return Err(format!("the name of a socket has to have 1 to 103 bytes: {p:?}")),
+            (None, Some(s)) => Source::Socket(s),
+            _ => return Err("a VM needs either a path or a socket".into()),
+        };
+        let mut guests = self.0.guests.lock().unwrap();
+        let id = guests.last + 1;
+        if new.name.is_empty() {
+            let taken = |n: &String| guests.list.iter().any(|g| g.name == *n);
+            new.name = (1..).map(|i| format!("vm{i}")).find(|n| !taken(n)).unwrap();
+        }
+        // It appears in lists, and in VM:PORT.
+        if new.name.len() > 255 || new.name.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':') || new.name.parse::<Ipv4Addr>().is_ok() {
+            return Err(format!("bad name for a VM: {:?}", new.name));
+        }
+        if guests.list.iter().any(|g| g.name == new.name) {
+            return Err(format!("there is a VM {} already", new.name));
+        }
+        if let Some(g) = guests.list.iter().find(|g| new.path.is_some() && g.path == new.path) {
+            return Err(format!("{} has that socket already", g.name));
+        }
+        if let Some(m) = new.mac
+            && let Some(g) = guests.list.iter().find(|g| g.mac == Some(m))
+        {
+            return Err(format!("{} has the MAC address {m} already", g.name));
+        }
+        let ip = guests.choose(self.0.subnet, &self.0.aliases, &new)?;
+        let inner: Weak<Inner> = Arc::downgrade(&self.0);
+        let gone = move || {
+            if let Some(i) = inner.upgrade() {
+                i.guests.lock().unwrap().list.retain(|g| g.id != id);
+            }
+        };
+        // Its end waits for the lock on the guests.
+        let served = self.0.switch.attach(link, source, ip, gone).map_err(|e| match &new.path {
+            Some(p) => format!("{p}: {e}"),
+            None => format!("{}: {e}", new.name),
+        })?;
+        guests.last = id;
+        let entry = Entry { id, name: new.name, ip, mac: new.mac, link: new.link, path: new.path, served: Arc::new(served) };
+        let vm = entry.vm();
+        guests.list.push(entry);
+        eprintln!("netd: VM {} has the address {ip}", vm.name);
+        if let Some(m) = new.mac
+            && guests.reserved.get(&ip) != Some(&m)
+        {
+            guests.reserved.retain(|_, r| *r != m);
+            guests.reserved.insert(ip, m);
+            self.save(&guests);
+        }
+        Ok(vm)
+    }
+
+    fn save(&self, guests: &Guests) {
+        let Some(path) = &self.0.leases else { return };
+        let mut new = path.clone().into_os_string();
+        new.push(".new");
+        let text = serde_json::to_string_pretty(&guests.reserved).expect("addresses");
+        if let Err(e) = std::fs::write(&new, text + "\n").and_then(|()| std::fs::rename(&new, path)) {
+            eprintln!("netd: {}: {e}", path.display());
+        }
+    }
+
+    /// Removes a guest, by name or address: its connections and port forwards
+    /// end, and its socket goes away.
+    ///
+    /// Not to be called on the queue of a VM with a card of hooks/vz.
+    pub fn remove_vm(&self, vm: &str) -> Result<(), String> {
+        if vm.is_empty() {
+            return Err("which VM?".into());
+        }
+        let entry = {
+            let mut guests = self.0.guests.lock().unwrap();
+            let id = guests.find(vm)?.id;
+            let i = guests.list.iter().position(|g| g.id == id).unwrap();
+            guests.list.remove(i)
+        };
+        entry.served.detach();
+        Ok(())
+    }
+
+    /// The guests in the order in which they were added.
+    pub fn vms(&self) -> Vec<Vm> {
+        self.0.guests.lock().unwrap().list.iter().map(Entry::vm).collect()
+    }
+
+    pub fn vm(&self, vm: &str) -> Result<Vm, String> {
+        self.0.guests.lock().unwrap().find(vm).map(Entry::vm)
+    }
+
+    fn served(&self, vm: &str) -> Result<(String, Arc<Attached>), String> {
+        self.0.guests.lock().unwrap().find(vm).map(|g| (g.name.clone(), g.served.clone()))
+    }
+
+    /// Has connections to an address of the host go to a port of a guest, given
+    /// by name or address, or the first if `vm` is empty. The address is
+    /// returned, as the host picks the port if it is 0.
+    pub fn forward(&self, host: SocketAddr, vm: &str, port: u16) -> Result<SocketAddr, String> {
+        let (name, served) = self.served(vm)?;
+        let l = TcpListener::bind(host).map_err(|e| format!("forward {host}: {e}"))?;
+        let host = l.local_addr().map_err(|e| format!("forward {host}: {e}"))?;
+        served.forwards.add(l, port).map_err(|e| format!("forward {host}: {e}"))?;
+        eprintln!("netd: forwarding {host} to port {port} of {name}");
+        Ok(host)
+    }
+
+    /// Ends that; connections that were made stay.
+    pub fn unforward(&self, host: SocketAddr) -> Result<(), String> {
+        let guests = self.0.guests.lock().unwrap();
+        if guests.list.iter().any(|g| g.served.forwards.remove(host)) { Ok(()) } else { Err(format!("{host} is not forwarded")) }
+    }
+
+    pub fn forwards(&self) -> Vec<Forward> {
+        let guests = self.0.guests.lock().unwrap();
+        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|(host, port)| Forward { host, vm: g.name.clone(), port }).collect::<Vec<_>>();
+        guests.list.iter().flat_map(of).collect()
+    }
+
+    /// Connects to a TCP port of a guest without a port of the host that others
+    /// could use.
+    pub fn dial(&self, vm: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+        let (name, served) = self.served(vm)?;
+        served.forwards.dial(port, timeout).map_err(|e| failed(&name, port, &e))
+    }
+
+    /// Waits until a guest accepts connections to a TCP port. The guest may also
+    /// be added in that time.
+    pub fn wait_port(&self, vm: &str, port: u16, timeout: Duration) -> Result<(), String> {
+        let end = Instant::now() + timeout;
+        let (name, served) = loop {
+            match self.served(vm) {
+                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                r => break r?,
+            }
+        };
+        let mut last = io::ErrorKind::TimedOut.into();
+        loop {
+            // It may have been removed, and another one is of no interest.
+            if !self.0.guests.lock().unwrap().list.iter().any(|g| Arc::ptr_eq(&g.served, &served)) {
+                return Err(format!("{name} is gone"));
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(failed(&name, port, &last));
+            }
+            match served.forwards.dial(port, left.min(Duration::from_secs(2))) {
+                Ok(_) => return Ok(()),
+                // The last try may have been cut short.
+                Err(e) if e.kind() == io::ErrorKind::TimedOut && left < Duration::from_secs(2) => {}
+                Err(e) => last = e,
+            }
+            std::thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+        }
+    }
+
+    /// Gives a name an address in the guests' DNS, in place of the one it had.
+    pub fn add_name(&self, name: &str, ip: Ipv4Addr) -> Result<(), String> {
+        let name = plain(name);
+        if name.is_empty() || name.len() > 253 || name.split('.').any(|l| l.is_empty() || l.len() > 63) || !name.is_ascii() {
+            return Err(format!("bad host name {name:?}"));
+        }
+        self.0.names.write().unwrap().insert(name, ip);
+        Ok(())
+    }
+
+    pub fn remove_name(&self, name: &str) -> Result<(), String> {
+        self.0.names.write().unwrap().remove(&plain(name)).map(drop).ok_or_else(|| format!("no name {name}"))
+    }
+
+    pub fn names(&self) -> BTreeMap<String, Ipv4Addr> {
+        self.0.names.read().unwrap().iter().map(|(n, ip)| (n.clone(), *ip)).collect()
+    }
+}
+
+fn plain(name: &str) -> String {
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for g in std::mem::take(&mut self.guests.get_mut().unwrap().list) {
+            g.served.detach();
+        }
+    }
+}

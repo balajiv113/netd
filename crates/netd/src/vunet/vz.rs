@@ -9,7 +9,7 @@
 //! and has netd fill the guest's own buffers if it can find out where they are.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -141,32 +141,6 @@ fn shared_memory(size: u64) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
-    let bytes = size_of_val(fds) as u32;
-    let mut control = [0u64; 16];
-    let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
-    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
-    m.msg_iov = &mut iov;
-    m.msg_iovlen = 1;
-    m.msg_control = control.as_mut_ptr().cast();
-    // SAFETY: the buffer is large enough for a few descriptors, and aligned.
-    let n = unsafe {
-        m.msg_controllen = libc::CMSG_SPACE(bytes) as _;
-        assert!(m.msg_controllen as usize <= size_of_val(&control));
-        let c = libc::CMSG_FIRSTHDR(&m);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(bytes) as _;
-        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), bytes as usize);
-        libc::sendmsg(s.as_raw_fd(), &m, 0)
-    };
-    match n {
-        n if n == data.len() as isize => Ok(()),
-        n if n < 0 => Err(io::Error::last_os_error()),
-        _ => Err(io::ErrorKind::WriteZero.into()),
-    }
-}
-
 /// Whether the other end of a socket is this program.
 fn is_ours(s: &UnixStream) -> bool {
     let (mut pid, mut len) = (0, size_of::<libc::pid_t>() as libc::socklen_t);
@@ -195,7 +169,7 @@ pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
     hello.extend(service.name.as_bytes());
     assert!(hello.len() < 96);
     hello.resize(96, 0);
-    send_with_fds(s, &hello, &[fd.as_raw_fd(), tx_kick.as_raw_fd(), rx_kick.as_raw_fd(), called.as_raw_fd()])?;
+    os::send_with_fds(s, &hello, &[fd.as_fd(), tx_kick.as_fd(), rx_kick.as_fd(), called.as_fd()])?;
     drop((tx_kick, rx_kick, called));
 
     s.set_read_timeout(Some(Duration::from_secs(5)))?;

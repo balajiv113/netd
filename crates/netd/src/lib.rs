@@ -11,29 +11,35 @@
 //! With `--vhost-user-net` netd is the guest's network card instead and ends
 //! its TCP connections itself, which needs no agent in the guest (see `vunet`).
 
+mod cli;
+pub mod control;
+mod network;
 mod os;
 mod seg;
 #[cfg(target_os = "linux")]
 mod vu;
 mod vunet;
 
-use std::convert::Infallible;
+pub use network::{Forward, Info, Link, Mac, Network, NewVm, Options, Subnet, Vm};
+
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::exit;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use netd_common::proto::{self, Msg, PROTO_TCP, Request};
 use netd_common::shm::NO_SLOT;
 use netd_common::{relay, sock};
 
-const USAGE: &str = "usage: netd [options]
+const USAGE: &str = "usage: netd [run] [options]
+       netd COMMAND ...      control a running netd, see below
   --vhost-user PATH        be the guest's vhost-user-vsock device on socket PATH (fastest;
                            QEMU: -chardev socket,path=PATH -device vhost-user-vsock-pci)
   --vhost-user-net PATH    be the guest's vhost-user-net device on socket PATH; needs no guest agent
@@ -62,9 +68,13 @@ const USAGE: &str = "usage: netd [options]
   --guest-port PORT        vsock port of the guest agent's inbound listener (default 1025)
   --forward ADDR=[IP:]PORT forward host TCP ADDR (e.g. 127.0.0.1:8080) to guest port PORT, with
                            --vhost-user-net of the guest at IP (default: the first)
-  --control PATH           with --vhost-user-net and --net-*: take commands on Unix socket PATH, one per line:
-                           `forward ADDR=[IP:]PORT` as above, and `unforward ADDR`, which leaves connections
-                           alone. The answer to each is OK, or error: and what is wrong
+  --control PATH           for guests without an agent: take commands on Unix socket PATH, also to add guests.
+                           Then there need not be any at the start
+  --subnet CIDR            the guests' network (default 192.168.5.0/24): address 2 is the host, 3 the DNS server,
+                           and guests begin at 15
+  --leases FILE            keep the IP addresses of guests that are added with a MAC address in FILE
+  --dns-name NAME=IP       answer DNS queries for NAME (repeatable)
+  --host-access on|off     whether guests reach servers on the host's loopback (default on)
   --host-alias IP          guest-visible address that maps to host loopback (repeatable;
                            default 192.168.5.2 and fd00:5::2)
   --vsock-buf BYTES        vsock credit window for AF_VSOCK sockets (default 4194304)
@@ -79,7 +89,13 @@ enum GuestPath {
 struct Config {
     vhost_user: Option<String>,
     /// Guests of the agentless mode.
-    vhost_user_net: Vec<(vunet::Attach, String)>,
+    vhost_user_net: Vec<(Link, String)>,
+    /// That mode, also if there is no guest yet.
+    network: bool,
+    subnet: Subnet,
+    leases: Option<String>,
+    names: Vec<(String, Ipv4Addr)>,
+    host_access: bool,
     dns: Option<SocketAddr>,
     guest_cid: u64,
     listen_uds: Vec<String>,
@@ -91,13 +107,6 @@ struct Config {
     aliases: Vec<IpAddr>,
     vsock_buf: u64,
     busy_poll_us: u64,
-}
-
-/// Address of the first --vhost-user-net guest; the others follow it.
-const FIRST_GUEST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 15);
-
-fn guest_index(ip: Ipv4Addr) -> usize {
-    u32::from(ip).wrapping_sub(u32::from(FIRST_GUEST)) as usize
 }
 
 fn die(m: &str) -> ! {
@@ -121,10 +130,16 @@ fn parse_forward(v: &str) -> Result<ForwardSpec, String> {
     Ok((parse(h, "forward address")?, ip, parse(port, "forward port")?))
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> {
+/// With `library`, there is only the mode without an agent.
+fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Result<Config, String> {
     let mut c = Config {
         vhost_user: None,
         vhost_user_net: vec![],
+        network: library,
+        subnet: Subnet::default(),
+        leases: None,
+        names: vec![],
+        host_access: true,
         dns: None,
         guest_cid: 3,
         listen_uds: vec![],
@@ -141,13 +156,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
         let v = args.next().ok_or_else(|| format!("{a} needs a value"))?;
         match a.as_str() {
             "--vhost-user" => c.vhost_user = Some(v),
-            "--vhost-user-net" => c.vhost_user_net.push((vunet::Attach::Vhost, v)),
-            "--net-stream" => c.vhost_user_net.push((vunet::Attach::Stream, v)),
+            "--vhost-user-net" => c.vhost_user_net.push((Link::VhostUser, v)),
+            "--net-stream" => c.vhost_user_net.push((Link::Stream, v)),
             // Elsewhere the end of such a peer goes unnoticed.
             "--net-dgram" if !cfg!(target_os = "macos") => return Err("--net-dgram is only supported on macOS".into()),
             "--net-vz" if !cfg!(target_os = "macos") => return Err("--net-vz is only supported on macOS".into()),
-            "--net-vz" => c.vhost_user_net.push((vunet::Attach::Vz, v)),
-            "--net-dgram" => c.vhost_user_net.push((vunet::Attach::Dgram, v)),
+            "--net-vz" => c.vhost_user_net.push((Link::Vz, v)),
+            "--net-dgram" => c.vhost_user_net.push((Link::Dgram, v)),
             "--dns" => c.dns = Some(parse(&v, "DNS server")?),
             "--guest-cid" => c.guest_cid = parse(&v, "cid")?,
             "--listen-uds" => c.listen_uds.push(v),
@@ -157,28 +172,37 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
             "--guest-port" => c.guest_port = parse(&v, "port")?,
             "--forward" => c.forwards.push(parse_forward(&v)?),
             "--control" => c.control = Some(v),
+            "--subnet" => {
+                c.subnet = v.parse()?;
+                c.network = true;
+            }
+            "--leases" => c.leases = Some(v),
+            "--dns-name" => {
+                let (name, ip) = v.split_once('=').ok_or("--dns-name is NAME=IP")?;
+                c.names.push((name.into(), parse(ip, "address")?));
+            }
+            "--host-access" => c.host_access = match v.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(format!("--host-access is on or off, not {v}")),
+            },
             "--host-alias" => c.aliases.push(parse(&v, "alias")?),
             "--vsock-buf" => c.vsock_buf = parse(&v, "size")?,
             "--busy-poll-us" => c.busy_poll_us = parse(&v, "microseconds")?,
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    if c.aliases.is_empty() {
+    c.network |= !c.vhost_user_net.is_empty() || c.control.is_some();
+    if !c.network && (c.leases.is_some() || !c.names.is_empty() || !c.host_access) {
+        return Err("--leases, --dns-name and --host-access need --control, --vhost-user-net or --net-*".into());
+    }
+    if c.aliases.is_empty() && !c.network {
         c.aliases = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 5, 2)), IpAddr::V6("fd00:5::2".parse().unwrap())];
     }
-    if c.vhost_user.is_some() && !c.vhost_user_net.is_empty() {
+    if c.vhost_user.is_some() && c.network {
         return Err("--vhost-user and --vhost-user-net are separate modes".into());
     }
-    if c.vhost_user_net.len() > 200 {
-        return Err("too many --vhost-user-net guests".into());
-    }
-    if let Some((_, Some(ip), _)) = c.forwards.iter().find(|f| f.1.is_some_and(|ip| guest_index(ip) >= c.vhost_user_net.len())) {
-        return Err(format!("--forward: no guest at {ip}"));
-    }
-    if c.control.is_some() && c.vhost_user_net.is_empty() {
-        return Err("--control needs --vhost-user-net or --net-*".into());
-    }
-    if c.vhost_user.is_some() || !c.vhost_user_net.is_empty() {
+    if c.vhost_user.is_some() || c.network {
         if !c.listen_uds.is_empty() || !c.listen_vsock.is_empty() || c.guest.is_some() {
             return Err("--vhost-user[-net] cannot be combined with --listen-*/--guest-uds/--guest-vsock".into());
         }
@@ -283,107 +307,34 @@ fn spawn_acceptor(name: String, listener: OwnedFd, aliases: Arc<Vec<IpAddr>>, vs
     });
 }
 
-fn bind_forwards(cfg: &Config, guest: usize) -> Result<Vec<(TcpListener, u16)>, String> {
-    cfg.forwards
-        .iter()
-        .filter(|f| f.1.map_or(0, guest_index) == guest)
-        .map(|&(addr, _, gport)| Ok((bind_forward(addr, gport)?, gport)))
-        .collect()
-}
-
-fn bind_forward(addr: SocketAddr, gport: u16) -> Result<TcpListener, String> {
-    let l = TcpListener::bind(addr).map_err(|e| format!("forward bind {addr}: {e}"))?;
-    l.set_nonblocking(true).expect("nonblocking listener");
-    eprintln!("netd: forwarding {addr} -> guest port {gport}");
-    Ok(l)
-}
-
-/// Those of each guest, once they are served.
-static FORWARDS: OnceLock<Vec<Arc<vunet::Forwards>>> = OnceLock::new();
-
-fn forward(spec: &str) -> Result<(), String> {
-    let (addr, ip, gport) = parse_forward(spec)?;
-    let guests = FORWARDS.get().ok_or("netd is not running")?;
-    let guest = guests.get(ip.map_or(0, guest_index)).ok_or_else(|| format!("no guest at {}", ip.unwrap()))?;
-    guest.add(bind_forward(addr, gport)?, gport).map_err(|e| format!("forward {addr}: {e}"))
-}
-
-fn unforward(addr: &str) -> Result<(), String> {
-    let addr = parse(addr, "forward address")?;
-    let guests = FORWARDS.get().ok_or("netd is not running")?;
-    if guests.iter().any(|g| g.remove(addr)) { Ok(()) } else { Err(format!("{addr} is not forwarded")) }
-}
-
-/// Serves `--control`.
-fn control(l: UnixListener) {
-    os::block_sigpipe();
-    for s in l.incoming() {
-        let Ok(s) = s else {
-            thread::sleep(std::time::Duration::from_millis(100));
-            continue;
-        };
-        os::no_sigpipe(&s);
-        let _ = thread::Builder::new().name("netd-control".into()).spawn(move || -> io::Result<()> {
-            for line in BufReader::new(&s).lines() {
-                let line = line?;
-                let res = match line.trim().split_once(' ') {
-                    Some(("forward", v)) => forward(v.trim()),
-                    Some(("unforward", v)) => unforward(v.trim()),
-                    _ => Err(format!("unknown command {line:?}")),
-                };
-                let answer = res.map_or_else(|e| format!("error: {}\n", e.replace('\n', " ")), |()| "OK\n".into());
-                (&s).write_all(answer.as_bytes())?;
-            }
-            Ok(())
-        });
-    }
-}
-
 fn fail(m: String) -> ! {
     eprintln!("netd: {m}");
     exit(1)
 }
 
-/// Binds the port forwards; the result serves the guests.
-fn vhost_user_net(cfg: &Config) -> Result<impl FnOnce() -> Infallible + Send + 'static, String> {
-    let guests = cfg
-        .vhost_user_net
-        .iter()
-        .enumerate()
-        .map(|(i, (attach, socket))| {
-            Ok(vunet::Guest {
-                attach: *attach,
-                socket: socket.clone(),
-                ip: Ipv4Addr::from(u32::from(FIRST_GUEST) + i as u32),
-                forwards: {
-                    let all = vunet::Forwards::default();
-                    for (l, port) in bind_forwards(cfg, i)? {
-                        all.add(l, port).map_err(|e| format!("forward: {e}"))?;
-                    }
-                    Arc::new(all)
-                },
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let commands = match &cfg.control {
-        Some(path) => {
-            let _ = std::fs::remove_file(path);
-            Some(UnixListener::bind(path).map_err(|e| format!("--control {path}: {e}"))?)
-        }
-        None => None,
-    };
-    let cfg = vunet::Config {
-        gateway: Ipv4Addr::new(192, 168, 5, 2),
-        dns: Ipv4Addr::new(192, 168, 5, 3),
-        resolver: cfg.dns.unwrap_or_else(vunet::host_resolver),
+/// Starts the network of the agentless mode.
+fn network(cfg: &Config) -> Result<Network, String> {
+    let net = Network::start(Options {
+        subnet: cfg.subnet,
+        resolver: cfg.dns,
         aliases: cfg.aliases.clone(),
+        host_access: cfg.host_access,
+        leases: cfg.leases.clone().map(Into::into),
         busy_poll: std::time::Duration::from_micros(cfg.busy_poll_us),
-    };
-    let _ = FORWARDS.set(guests.iter().map(|g| g.forwards.clone()).collect());
-    if let Some(l) = commands {
-        thread::Builder::new().name("netd-control".into()).spawn(move || control(l)).map_err(|e| format!("starting a thread: {e}"))?;
+    })?;
+    for (link, path) in &cfg.vhost_user_net {
+        net.add_vm(NewVm { link: *link, path: Some(path.clone()), ..NewVm::default() })?;
     }
-    Ok(move || vunet::serve(guests, cfg))
+    for (name, ip) in &cfg.names {
+        net.add_name(name, *ip)?;
+    }
+    for &(host, guest, port) in &cfg.forwards {
+        net.forward(host, &guest.map(|ip| ip.to_string()).unwrap_or_default(), port)?;
+    }
+    if let Some(path) = &cfg.control {
+        control::listen(&net, path).map_err(|e| format!("--control {path}: {e}"))?;
+    }
+    Ok(net)
 }
 
 /// The options of `netd_start`.
@@ -393,25 +344,24 @@ fn parse_lines(options: &str) -> Result<Config, String> {
         let (k, v) = l.split_once(' ').ok_or_else(|| format!("{l} needs a value"))?;
         args.extend([k.to_string(), v.trim_start().to_string()]);
     }
-    let c = parse_args(args.into_iter())?;
-    if c.vhost_user_net.is_empty() { Err("no guest that netd can serve inside another program".into()) } else { Ok(c) }
+    parse_args(args.into_iter(), true)
+}
+
+/// The network of `netd_start`.
+static STARTED: Mutex<Option<Network>> = Mutex::new(None);
+
+fn started() -> Result<Network, String> {
+    STARTED.lock().unwrap().clone().ok_or_else(|| "netd is not running".into())
 }
 
 fn start(options: &str) -> Result<(), String> {
-    static STARTED: Mutex<bool> = Mutex::new(false);
     let mut started = STARTED.lock().unwrap();
-    if *started {
+    if started.is_some() {
         return Err("netd runs already".into());
     }
-    let serve = vhost_user_net(&parse_lines(options)?)?;
+    let cfg = parse_lines(options)?;
     vunet::EMBEDDED.store(true, Ordering::SeqCst);
-    let main = thread::Builder::new().name("netd".into()).spawn(move || {
-        // All other threads inherit it.
-        os::block_sigpipe();
-        serve()
-    });
-    main.map_err(|e| format!("starting a thread: {e}"))?;
-    *started = true;
+    *started = Some(network(&cfg)?);
     Ok(())
 }
 
@@ -428,8 +378,51 @@ pub unsafe extern "C" fn netd_start(options: *const libc::c_char) -> *const libc
 fn answer(res: Result<(), String>) -> *const libc::c_char {
     match res {
         Ok(()) => std::ptr::null(),
-        Err(e) => CString::new(e.replace('\0', " ")).unwrap().into_raw(),
+        Err(e) => c_string(&e),
     }
+}
+
+fn c_string(s: &str) -> *mut libc::c_char {
+    CString::new(s.replace('\0', " ")).unwrap().into_raw()
+}
+
+/// See include/netd.h.
+///
+/// # Safety
+/// `request` must be a C string, `fd` negative or a descriptor that is given
+/// away, and `result_fd` null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netd_call(request: *const libc::c_char, fd: libc::c_int, result_fd: *mut libc::c_int) -> *mut libc::c_char {
+    let mut fds = VecDeque::new();
+    if fd >= 0 {
+        // SAFETY: the caller gives it away.
+        fds.push_back(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    let request = unsafe { CStr::from_ptr(request) }.to_string_lossy();
+    let (text, fd) = match started() {
+        Ok(net) => control::answer(&net, &request, &mut fds),
+        Err(e) => (serde_json::json!({ "error": e }).to_string(), None),
+    };
+    if !result_fd.is_null() {
+        unsafe { *result_fd = fd.map_or(-1, IntoRawFd::into_raw_fd) };
+    }
+    c_string(&text)
+}
+
+/// See include/netd.h.
+///
+/// # Safety
+/// `answer` must be null or come from another function here, once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netd_free(answer: *mut libc::c_char) {
+    if !answer.is_null() {
+        drop(unsafe { CString::from_raw(answer) });
+    }
+}
+
+fn forward(spec: &str) -> Result<(), String> {
+    let (host, ip, port) = parse_forward(spec)?;
+    started()?.forward(host, &ip.map(|ip| ip.to_string()).unwrap_or_default(), port).map(drop)
 }
 
 /// See include/netd.h.
@@ -447,7 +440,16 @@ pub unsafe extern "C" fn netd_forward(spec: *const libc::c_char) -> *const libc:
 /// `addr` must be a C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn netd_unforward(addr: *const libc::c_char) -> *const libc::c_char {
-    answer(unforward(&unsafe { CStr::from_ptr(addr) }.to_string_lossy()))
+    let addr = unsafe { CStr::from_ptr(addr) }.to_string_lossy();
+    answer(parse(&addr, "forward address").and_then(|a| started()?.unforward(a)))
+}
+
+#[cfg(target_os = "linux")]
+fn bind_forward(addr: SocketAddr, gport: u16) -> Result<(TcpListener, u16), String> {
+    let l = TcpListener::bind(addr).map_err(|e| format!("forward bind {addr}: {e}"))?;
+    l.set_nonblocking(true).expect("nonblocking listener");
+    eprintln!("netd: forwarding {addr} -> guest port {gport}");
+    Ok((l, gport))
 }
 
 #[cfg(target_os = "linux")]
@@ -459,7 +461,7 @@ fn run_vhost_user(path: &str, cfg: &Config) -> ! {
             aliases: cfg.aliases.clone(),
             listen_port: 1024,
             guest_port: cfg.guest_port,
-            forwards: bind_forwards(cfg, 0).unwrap_or_else(|e| fail(e)),
+            forwards: cfg.forwards.iter().map(|f| bind_forward(f.0, f.2).unwrap_or_else(|e| fail(e))).collect(),
             busy_poll: std::time::Duration::from_micros(cfg.busy_poll_us),
         },
     )
@@ -480,19 +482,28 @@ pub fn main() {
     if args.peek().is_some_and(|a| a == "--run") {
         run(args.skip(1))
     }
-    if std::env::args().skip(1).any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
+    let given: Vec<_> = std::env::args().skip(1).collect();
+    cli::try_run(&given);
+    if args.peek().is_some_and(|a| a == "run") {
+        args.next();
+    }
+    if given.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}\n\n{}", cli::USAGE);
         return;
     }
-    let cfg = Arc::new(parse_args(args).unwrap_or_else(|e| die(&e)));
+    let cfg = Arc::new(parse_args(args, false).unwrap_or_else(|e| die(&e)));
     if let Some(path) = &cfg.vhost_user {
         #[cfg(target_os = "linux")]
         run_vhost_user(path, &cfg);
         #[cfg(not(target_os = "linux"))]
         die(&format!("--vhost-user {path} is only supported on Linux"));
     }
-    if !cfg.vhost_user_net.is_empty() {
-        vhost_user_net(&cfg).unwrap_or_else(|e| fail(e))();
+    if cfg.network {
+        os::block_sigpipe();
+        let _net = network(&cfg).unwrap_or_else(|e| fail(e));
+        loop {
+            thread::park();
+        }
     }
     let aliases = Arc::new(cfg.aliases.clone());
 
@@ -555,14 +566,17 @@ mod tests {
 
     #[test]
     fn options_of_a_library_are_lines() {
+        // Guests can come later.
+        assert!(parse_lines("").is_ok_and(|c| c.network));
         let c = parse_lines("--net-stream /tmp/with space/a.sock\n\n  --forward 127.0.0.1:0=80\n").ok().unwrap();
         assert_eq!((c.vhost_user_net[0].1.as_str(), c.forwards.len()), ("/tmp/with space/a.sock", 1));
         for (bad, why) in [
-            ("", "nothing to do"),
             ("--net-stream", "--net-stream needs a value"),
             ("--net-stream /a\n--bad x", "unknown option --bad"),
             ("--net-stream /a\n--forward x=1", "bad forward address: x"),
-            ("--listen-uds /a", "no guest"),
+            ("--listen-uds /a", "cannot be combined"),
+            ("--subnet 10.0.0.1/8", "does not begin there"),
+            ("--host-access no", "on or off"),
         ] {
             let e = parse_lines(bad).err().unwrap();
             assert!(e.contains(why), "{bad}: {e}");
