@@ -7,7 +7,8 @@
 # NETD is another build to test.
 # LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
 # LINK=local does so with both guests and netd in one program.
-# With GO=go or another go command, these two use the Go package of hooks/vz.
+# With GO=go or another go command, these two use the Go package go/vz, and
+# LINK=spawn has it start netd as another process.
 # LINK=qemu and LINK=stream boot the guests with QEMU ($QEMU) on `--net-dgram`
 # and `--net-stream`.
 # VCPUS (2) is the size of the guests, APPEND goes to their command line.
@@ -29,7 +30,7 @@ case $(uname -m) in
   arm64) QEMU=${QEMU:-qemu-system-aarch64}; M=virt; CON=ttyAMA0 ;;
   *) QEMU=${QEMU:-qemu-system-x86_64}; M=q35; CON=ttyS0 ;;
 esac
-case $LINK in hook | local) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
+case $LINK in hook | local | spawn) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
 if [ $LINK != qemu ] && [ $LINK != stream ]; then
 clang -O2 -Wall -fobjc-arc -c -o "$W/hook.o" "$ROOT/hooks/vz/netd_vz.m"
 clang -O2 -Wall -c -o "$W/core.o" "$ROOT/hooks/vz/netd_vz_core.c"
@@ -38,7 +39,7 @@ swiftc -O -o "$W/vzguest" -import-objc-header "$W/vzguest.h" "$ROOT/bench/vmtest
 if [ -n "${GO:-}" ]; then
   export LIBNETDVZ=$W/libnetdvz.dylib
   "$ROOT/hooks/vz/build.sh" "$LIBNETDVZ"
-  (cd "$ROOT/hooks/vz/go" && "$GO" build -o "$W/vzguest" ./example)
+  (cd "$ROOT/go/vz" && "$GO" build -o "$W/vzguest" ./example)
 fi
 codesign -f -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
 fi
@@ -58,7 +59,8 @@ if [ -z "${NO_HOST:-}" ]; then
   host "crr $("$N/nbench" crr 127.0.0.1:7000 2)"
 fi
 OPTIONS=($O "$W/a.sock" $O "$W/b.sock" --dns 127.0.0.1:7053 --forward 127.0.0.1:15302=192.168.5.16:7000 --control "$W/control.sock")
-if [ $LINK != local ]; then
+TOGETHER=$([[ $LINK = local || $LINK = spawn ]] && echo 1 || true)
+if [ -z "$TOGETHER" ]; then
   NETD_STATS=1 "${NETD:-$N/netd}" "${OPTIONS[@]}" >"$W/netd.log" 2>&1 & PIDS+=($!)
   for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 fi
@@ -76,10 +78,11 @@ guest() { # role mac
   exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 $args" \
     "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" - >"$W/$1.log" 2>&1
 }
-if [ $LINK = local ]; then
-  VMS=("console=hvc0 $(cmdline a)" 52:54:00:00:00:0a "$W/a.sock" local "$W/a.log")
-  [ -n "${ROUNDS:-}" ] || VMS+=("console=hvc0 $(cmdline b)" 52:54:00:00:00:0b "$W/b.sock" local "$W/b.log")
-  NETD_STATS=1 NETD_OPTIONS=$(printf '%s %s\n' "${OPTIONS[@]}") \
+if [ -n "$TOGETHER" ]; then
+  VMS=("console=hvc0 $(cmdline a)" 52:54:00:00:00:0a "$W/a.sock" $LINK "$W/a.log")
+  [ -n "${ROUNDS:-}" ] || VMS+=("console=hvc0 $(cmdline b)" 52:54:00:00:00:0b "$W/b.sock" $LINK "$W/b.log")
+  NETD_CONTROL=$W/control.sock NETD_DNS=127.0.0.1:7053 NETD_FORWARD=$([ -n "${ROUNDS:-}" ] || echo 127.0.0.1:15302=192.168.5.16:7000) \
+  NETD=${NETD:-$N/netd} NETD_STATS=1 NETD_OPTIONS=$(printf '%s %s\n' "${OPTIONS[@]}") \
     "$W/vzguest" "$KERNEL" "$INITRD" "${VMS[@]}" >"$W/netd.log" 2>&1 & PIDS+=($!); A=$!
 else
   [ -n "${ROUNDS:-}" ] || { guest b 52:54:00:00:00:0b & PIDS+=($!); }

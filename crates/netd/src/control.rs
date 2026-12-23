@@ -22,6 +22,7 @@ use crate::os;
 pub const PROTOCOL: u32 = 1;
 const MAX_LINE: usize = 64 << 10;
 const MAX_FDS: usize = 8;
+const KEEP: Duration = Duration::from_secs(1);
 
 fn a_while() -> u64 {
     10_000
@@ -33,6 +34,9 @@ fn a_while() -> u64 {
 pub enum Request {
     /// `Info`.
     Info {},
+    /// Another connection for commands. Its descriptor comes along with the
+    /// answer.
+    Control {},
     /// `NewVm`; without `path`, a descriptor comes along. The result is the `Vm`.
     VmAdd {
         #[serde(default)]
@@ -87,6 +91,12 @@ fn value(v: impl Serialize) -> Result<(Value, Option<OwnedFd>), String> {
 pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Option<OwnedFd>), String> {
     match r {
         Request::Info {} => value(net.info()),
+        Request::Control {} => {
+            let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+            let net = net.clone();
+            spawn(move || serve(&net, &ours)).map_err(|e| e.to_string())?;
+            Ok((Value::Null, Some(theirs.into())))
+        }
         Request::VmAdd { name, mac, ip, link, path } => value(net.add_vm(NewVm { name, mac, ip, link, path, socket: fd })?),
         Request::VmRemove { vm } => value(net.remove_vm(&vm)?),
         Request::VmList {} => value(net.vms()),
@@ -123,7 +133,7 @@ pub fn listen(net: &Network, path: &str) -> io::Result<()> {
     let l = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let net = net.clone();
-    std::thread::Builder::new().name("netd-control".into()).spawn(move || {
+    spawn(move || {
         os::block_sigpipe();
         for s in l.incoming() {
             let Ok(s) = s else {
@@ -131,24 +141,51 @@ pub fn listen(net: &Network, path: &str) -> io::Result<()> {
                 continue;
             };
             let net = net.clone();
-            let _ = std::thread::Builder::new().name("netd-control".into()).spawn(move || serve(&net, &s));
+            let _ = spawn(move || serve(&net, &s));
         }
-    })?;
-    Ok(())
+    })
+}
+
+/// Takes commands on a connection, and ends this program with it.
+pub fn follow(net: &Network, s: UnixStream) -> io::Result<()> {
+    let net = net.clone();
+    spawn(move || {
+        os::block_sigpipe();
+        let _ = serve(&net, &s);
+        std::process::exit(0);
+    })
+}
+
+fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new().name("netd-control".into()).spawn(f).map(drop)
 }
 
 fn serve(net: &Network, s: &UnixStream) -> io::Result<()> {
     os::no_sigpipe(s);
     let mut lines = Lines::default();
-    while let Some(line) = lines.next(s)? {
+    // What the last answer brought. macOS may shut down a socket that nobody has
+    // open while it is on its way, so it stays open here until the next line,
+    // which may be empty, or for a while.
+    let mut sent = None;
+    loop {
+        s.set_read_timeout(sent.as_ref().map(|_| KEEP))?;
+        let line = match lines.next(s) {
+            Err(e) if sent.is_some() && e.kind() == io::ErrorKind::WouldBlock => {
+                sent = None;
+                continue;
+            }
+            r => r?,
+        };
+        sent = None;
+        let Some(line) = line else { return Ok(()) };
         if line.trim().is_empty() {
             continue;
         }
         let (mut text, fd) = answer(net, &line, &mut lines.fds);
         text.push('\n');
         os::send_with_fds(s, text.as_bytes(), fd.as_ref().map(OwnedFd::as_fd).as_slice())?;
+        sent = fd;
     }
-    Ok(())
 }
 
 /// Lines, and descriptors that came with them.
@@ -204,7 +241,13 @@ impl Client {
         let mut v: Value = serde_json::from_str(&answer).map_err(|e| format!("bad answer: {e}"))?;
         match v.get("error") {
             Some(e) => Err(e.as_str().unwrap_or("unknown error").into()),
-            None => Ok((v["ok"].take(), self.lines.fds.pop_front())),
+            None => {
+                let fd = self.lines.fds.pop_front();
+                if fd.is_some() {
+                    let _ = io::Write::write_all(&mut &self.s, b"\n"); // it is here
+                }
+                Ok((v["ok"].take(), fd))
+            }
         }
     }
 

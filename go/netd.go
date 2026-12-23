@@ -1,0 +1,479 @@
+//go:build unix
+
+// Package netd is a fast network for virtual machines on Linux and macOS: with
+// each other, the host, and the internet. It needs no root, no cgo, and nothing
+// that has to be installed, as it brings the netd program along.
+//
+//	n, err := netd.Spawn(netd.Options{})
+//	defer n.Close()
+//
+//	cmd := exec.Command("qemu-system-x86_64", "-m", "2048", ...)
+//	vm, err := n.StartQEMU(cmd, netd.VM{Name: "web"}, 2048)
+//	host, err := n.Forward("127.0.0.1:8080", "web", 80)
+//
+// Virtual machines of github.com/Code-Hex/vz get their cards from the package
+// github.com/balajiv113/netd/go/vz.
+package netd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/balajiv113/netd/go/internal/embedded"
+)
+
+// Options are what a network is to be like. The zero value is fine.
+type Options struct {
+	// Subnet is the network of the VMs, by default 192.168.5.0/24. Its address
+	// 2 is the host, 3 the DNS server, and VMs begin at 15.
+	Subnet string
+	// Resolver is where DNS queries of VMs go, by default to the first
+	// nameserver of the host.
+	Resolver netip.AddrPort
+	// HostAliases are more addresses that lead to the host.
+	HostAliases []netip.Addr
+	// NoHostAccess keeps VMs from servers on the host's loopback.
+	NoHostAccess bool
+	// Leases is a file that keeps the addresses of VMs with a MAC address for
+	// the next time.
+	Leases string
+	// Control is the path of a socket on which other programs can control the
+	// network too, with Connect or the netd command.
+	Control string
+
+	// Program is a netd to run instead of the one that comes with this package.
+	Program string
+	// Log gets netd's messages, by default none.
+	Log io.Writer
+}
+
+// Args are the options as the netd program takes them, names and values in
+// turn, without Program and Log.
+func (o Options) Args() []string {
+	var a []string
+	if o.Subnet != "" {
+		a = append(a, "--subnet", o.Subnet)
+	}
+	if o.Resolver.IsValid() {
+		a = append(a, "--dns", o.Resolver.String())
+	}
+	for _, ip := range o.HostAliases {
+		a = append(a, "--host-alias", ip.String())
+	}
+	if o.NoHostAccess {
+		a = append(a, "--host-access", "off")
+	}
+	if o.Leases != "" {
+		a = append(a, "--leases", o.Leases)
+	}
+	if o.Control != "" {
+		a = append(a, "--control", o.Control)
+	}
+	return a
+}
+
+// Link is how a hypervisor hands over packets.
+type Link string
+
+const (
+	// VhostUser is shared memory with QEMU on Linux.
+	VhostUser Link = "vhost-user"
+	// Dgram has a packet per datagram, on macOS: QEMU, vfkit, and
+	// VZFileHandleNetworkDeviceAttachment with an MTU of up to 65535.
+	Dgram Link = "dgram"
+	// Stream is QEMU's -netdev stream, on any system.
+	Stream Link = "stream"
+	// Vz is shared memory with a card of the package vz, on macOS 27.
+	Vz Link = "vz"
+)
+
+// VM is a virtual machine of the network. Everything is optional when one is
+// added.
+type VM struct {
+	// Name is unique. By default one is made up.
+	Name string `json:"name,omitempty"`
+	// MAC is the address of its card. A VM that comes back with the same one
+	// gets the same IP address.
+	MAC string `json:"mac,omitempty"`
+	// IP is by default the next one that is free.
+	IP netip.Addr `json:"ip"`
+	// Link is by default the fastest that QEMU has on this system.
+	Link Link `json:"link,omitempty"`
+	// Path is the socket that netd makes for the hypervisor.
+	Path string `json:"path,omitempty"`
+	// Connected tells whether the hypervisor is there. It is ignored when a VM
+	// is added.
+	Connected bool `json:"connected,omitempty"`
+}
+
+// Forward is an address of the host that leads to a port of a VM.
+type Forward struct {
+	Host netip.AddrPort `json:"host"`
+	VM   string         `json:"vm"`
+	Port uint16         `json:"port"`
+}
+
+// Info is how a network was set up.
+type Info struct {
+	Version  string       `json:"version"`
+	Protocol int          `json:"protocol"`
+	PID      int          `json:"pid"`
+	Subnet   netip.Prefix `json:"subnet"`
+	Gateway  netip.Addr   `json:"gateway"`
+	DNS      netip.Addr   `json:"dns"`
+	MTU      int          `json:"mtu"`
+}
+
+// Error is what netd has against a request.
+type Error string
+
+func (e Error) Error() string { return "netd: " + string(e) }
+
+// ErrClosed is returned after Close, or if netd has ended.
+var ErrClosed = errors.New("netd: the network is closed")
+
+// Network is a running netd. All methods can be used at the same time. A VM is
+// given by its name or IP address, and "" is the first one.
+type Network struct {
+	call    Caller
+	info    Info
+	close   func() error
+	once    sync.Once
+	err     error
+	mu      sync.Mutex
+	sockets string // directory for them, once there are any
+	done    chan struct{}
+	end     sync.Once
+}
+
+// Caller sends a request to netd and returns the answer, both JSON as in
+// docs/control.md. The file, if any, belongs to the request, and stays the
+// caller's.
+type Caller func(ctx context.Context, request []byte, file *os.File) ([]byte, *os.File, error)
+
+// New is a network that is reached in another way than those of this package.
+func New(call Caller, close func() error) (*Network, error) {
+	n := &Network{call: call, close: close, done: make(chan struct{})}
+	if _, err := n.ask(context.Background(), request{Cmd: "info"}, nil, &n.info); err != nil {
+		return nil, err
+	}
+	if n.info.Protocol != 1 {
+		return nil, fmt.Errorf("netd: version %s speaks another protocol", n.info.Version)
+	}
+	return n, nil
+}
+
+// Spawn starts a netd of its own for this program, in another process. It ends
+// with Close, and also if this program ends in any way.
+func Spawn(o Options) (*Network, error) {
+	path := o.Program
+	if path == "" {
+		if len(program) == 0 {
+			return nil, errors.New("netd: this package has no program for this system; set Options.Program")
+		}
+		var err error
+		if path, err = embedded.File("netd", program); err != nil {
+			return nil, fmt.Errorf("netd: unpacking the program: %w", err)
+		}
+	}
+	ours, theirs, err := socketPair(syscall.SOCK_STREAM)
+	if err != nil {
+		return nil, err
+	}
+	defer theirs.Close()
+	first, err := unixConn(ours)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(path, append([]string{"--control-fd", "3"}, o.Args()...)...)
+	cmd.ExtraFiles = []*os.File{theirs}
+	last := &tail{to: o.Log}
+	cmd.Stderr = last
+	// Ctrl-C in a terminal is for this program, whose VMs still need a network.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		first.Close()
+		return nil, fmt.Errorf("netd: %w", err)
+	}
+	theirs.Close()
+	p := &pool{}
+	var mu sync.Mutex // for `first`, which only gives other connections
+	p.dial = func(ctx context.Context) (*net.UnixConn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, f, err := exchange(context.Background(), first, []byte(`{"cmd":"control"}`), nil)
+		if err != nil || f == nil {
+			return nil, ErrClosed
+		}
+		return unixConn(f)
+	}
+	ended := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(ended)
+	}()
+	stop := func() error {
+		p.close()
+		first.Close() // which ends it
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-ended
+		}
+		return nil
+	}
+	n, err := New(p.call, stop)
+	if err != nil {
+		_ = stop()
+		if m := last.String(); m != "" {
+			return nil, errors.New(m)
+		}
+		return nil, err
+	}
+	go func() {
+		<-ended
+		n.finish()
+	}()
+	return n, nil
+}
+
+// Connect uses a netd that runs already, by the socket of its option --control.
+// Close leaves it and its VMs alone.
+func Connect(path string) (*Network, error) {
+	p := &pool{dial: func(ctx context.Context) (*net.UnixConn, error) {
+		var d net.Dialer
+		c, err := d.DialContext(ctx, "unix", path)
+		if err != nil {
+			return nil, fmt.Errorf("netd: %w", err)
+		}
+		return c.(*net.UnixConn), nil
+	}}
+	n, err := New(p.call, func() error { p.close(); return nil })
+	if err != nil {
+		p.close()
+		return nil, err
+	}
+	return n, nil
+}
+
+// Info returns the network's addresses.
+func (n *Network) Info() Info { return n.info }
+
+// Done is closed when the network was closed, or a netd from Spawn has ended.
+func (n *Network) Done() <-chan struct{} { return n.done }
+
+func (n *Network) finish() { n.end.Do(func() { close(n.done) }) }
+
+// Close ends the network of Spawn. That of Connect goes on without this program.
+func (n *Network) Close() error {
+	n.once.Do(func() {
+		n.err = n.close()
+		n.finish()
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.sockets != "" {
+			_ = os.RemoveAll(n.sockets)
+		}
+	})
+	return n.err
+}
+
+// AddVM adds a VM whose hypervisor connects to a socket. Without a path the VM
+// gets a private one, which the result has. The VM stays until it is removed,
+// and its hypervisor can stop and come back.
+func (n *Network) AddVM(vm VM) (VM, error) {
+	if vm.Path == "" {
+		n.mu.Lock()
+		if n.sockets == "" {
+			dir, err := os.MkdirTemp("", "netd")
+			// The longest name of a socket has 103 bytes.
+			if err == nil && len(dir) > 80 {
+				_ = os.Remove(dir)
+				dir, err = os.MkdirTemp("/tmp", "netd")
+			}
+			if err != nil {
+				n.mu.Unlock()
+				return VM{}, fmt.Errorf("netd: %w", err)
+			}
+			n.sockets = dir
+		}
+		f, err := os.CreateTemp(n.sockets, "")
+		n.mu.Unlock()
+		if err != nil {
+			return VM{}, fmt.Errorf("netd: %w", err)
+		}
+		f.Close()
+		_ = os.Remove(f.Name())
+		vm.Path = f.Name() + ".sock"
+	} else if p, err := filepath.Abs(vm.Path); err == nil {
+		vm.Path = p // netd may be elsewhere
+	}
+	return n.add(vm, nil)
+}
+
+func (n *Network) add(vm VM, socket *os.File) (VM, error) {
+	r := request{Cmd: "vm_add", Name: vm.Name, MAC: vm.MAC, Link: vm.Link, Path: vm.Path}
+	if vm.IP.IsValid() {
+		r.IP = vm.IP.String()
+	}
+	var added VM
+	_, err := n.ask(context.Background(), r, socket, &added)
+	return added, err
+}
+
+// RemoveVM removes a VM, and its forwards. Its connections end.
+func (n *Network) RemoveVM(vm string) error {
+	_, err := n.ask(context.Background(), request{Cmd: "vm_remove", VM: &vm}, nil, nil)
+	return err
+}
+
+// VMs returns all VMs.
+func (n *Network) VMs() (list []VM, err error) {
+	_, err = n.ask(context.Background(), request{Cmd: "vm_list"}, nil, &list)
+	return list, err
+}
+
+// Forward has connections to a TCP address of the host, like "127.0.0.1:8080",
+// go to a port of a VM. The result is that address; the host picks the port if
+// it is 0.
+func (n *Network) Forward(host, vm string, port uint16) (netip.AddrPort, error) {
+	var f Forward
+	_, err := n.ask(context.Background(), request{Cmd: "forward_add", Host: host, VM: &vm, Port: port}, nil, &f)
+	return f.Host, err
+}
+
+// Unforward ends that. Connections that were made stay.
+func (n *Network) Unforward(host string) error {
+	_, err := n.ask(context.Background(), request{Cmd: "forward_remove", Host: host}, nil, nil)
+	return err
+}
+
+// Forwards returns all forwards.
+func (n *Network) Forwards() (list []Forward, err error) {
+	_, err = n.ask(context.Background(), request{Cmd: "forward_list"}, nil, &list)
+	return list, err
+}
+
+// AddName gives a name an address in the DNS of the VMs.
+func (n *Network) AddName(name string, ip netip.Addr) error {
+	_, err := n.ask(context.Background(), request{Cmd: "dns_add", Name: name, IP: ip.String()}, nil, nil)
+	return err
+}
+
+// RemoveName removes a name.
+func (n *Network) RemoveName(name string) error {
+	_, err := n.ask(context.Background(), request{Cmd: "dns_remove", Name: name}, nil, nil)
+	return err
+}
+
+// Names returns the names that were added.
+func (n *Network) Names() (names map[string]netip.Addr, err error) {
+	_, err = n.ask(context.Background(), request{Cmd: "dns_list"}, nil, &names)
+	return names, err
+}
+
+// Dial connects to a TCP port of a VM, without a port of the host that others
+// could use. The connection is a *net.TCPConn.
+func (n *Network) Dial(ctx context.Context, vm string, port uint16) (net.Conn, error) {
+	f, err := n.ask(ctx, request{Cmd: "dial", VM: &vm, Port: port, Timeout: timeout(ctx, 10*time.Second)}, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if f == nil {
+		return nil, errors.New("netd: no connection came")
+	}
+	defer f.Close()
+	return net.FileConn(f)
+}
+
+// WaitPort waits until a VM accepts connections to a TCP port, and by default
+// for a minute. The VM may be added in that time too.
+func (n *Network) WaitPort(ctx context.Context, vm string, port uint16) error {
+	_, err := n.ask(ctx, request{Cmd: "wait_port", VM: &vm, Port: port, Timeout: timeout(ctx, time.Minute)}, nil, nil)
+	return err
+}
+
+func timeout(ctx context.Context, d time.Duration) int64 {
+	if end, ok := ctx.Deadline(); ok {
+		d = time.Until(end)
+	}
+	return max(d.Milliseconds(), 1)
+}
+
+type request struct {
+	Cmd     string  `json:"cmd"`
+	Name    string  `json:"name,omitempty"`
+	MAC     string  `json:"mac,omitempty"`
+	IP      string  `json:"ip,omitempty"`
+	Link    Link    `json:"link,omitempty"`
+	Path    string  `json:"path,omitempty"`
+	VM      *string `json:"vm,omitempty"`
+	Host    string  `json:"host,omitempty"`
+	Port    uint16  `json:"port,omitempty"`
+	Timeout int64   `json:"timeout_ms,omitempty"`
+}
+
+func (n *Network) ask(ctx context.Context, r request, file *os.File, result any) (*os.File, error) {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	b, f, err := n.call(ctx, b, file)
+	if err != nil {
+		return nil, err
+	}
+	var a struct {
+		OK    json.RawMessage `json:"ok"`
+		Error *Error          `json:"error"`
+	}
+	if err = json.Unmarshal(b, &a); err == nil {
+		if a.Error != nil {
+			err = *a.Error
+		} else if result != nil {
+			err = json.Unmarshal(a.OK, result)
+		}
+	}
+	if err != nil && f != nil {
+		f.Close()
+		f = nil
+	}
+	return f, err
+}
+
+// tail passes on netd's messages, and keeps the latest.
+type tail struct {
+	mu   sync.Mutex
+	to   io.Writer
+	last []byte
+}
+
+func (t *tail) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.last = append(t.last, b...)
+	if len(t.last) > 64<<10 {
+		t.last = t.last[len(t.last)-32<<10:]
+	}
+	if t.to != nil {
+		_, _ = t.to.Write(b) // netd goes on without its log
+	}
+	return len(b), nil
+}
+
+func (t *tail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return lastMessage(t.last)
+}

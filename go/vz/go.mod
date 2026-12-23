@@ -1,4 +1,4 @@
-module github.com/balajiv113/netd/hooks/vz/go
+module github.com/balajiv113/netd/go/vz
 
 go 1.26.0
 

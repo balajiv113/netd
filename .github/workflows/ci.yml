@@ -71,14 +71,26 @@ jobs:
           export NO_BUILD=1
           env -u KERNEL bench/vmtest/vmtest.sh >/dev/null
           SECS=1 bench/vmtest/netvm.sh
+      # With the programs that the package has embedded.
+      - name: Go package
+        env:
+          GOWORK: "off"
+        run: |
+          go/build.sh --check
+          cd go
+          go vet .
+          KERNEL=$PWD/../guest/kernel INITRD=$PWD/../guest/initrd.gz go test -count=1 .
+      # The second one is the package's.
       - name: Compare with the loopback
         run: |
+          gunzip -c go/bin/linux-amd64.gz > target/release/netd-go
+          chmod +x target/release/netd-go
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
-            NO_BUILD=1 INITRD=guest/initrd.gz python3 bench/compare_linux.py native netd; } | tee -a "$GITHUB_STEP_SUMMARY"
+            NO_BUILD=1 INITRD=guest/initrd.gz python3 bench/compare_linux.py native netd netd:bin=$PWD/target/release/netd-go; } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # GitHub's Intel Macs can run VMs, its ARM ones cannot. This one builds for ARM
   # as well. The cards for vz need macOS 27, and are tested by hand:
-  # bench/vmtest/vz.sh with LINK=hook and LINK=local.
+  # bench/vmtest/vz.sh with LINK=hook and LINK=local, and with GO=go also LINK=spawn.
   mac:
     runs-on: macos-15-intel
     timeout-minutes: 20
@@ -121,6 +133,10 @@ jobs:
           echo "the Linux job has made no guest"; exit 1
       - name: Two VMs
         run: NO_BUILD=1 LINK=qemu SECS=2 NO_HOST=1 bench/vmtest/vz.sh
+      - name: Go package
+        env:
+          GOWORK: "off"
+        run: cd go && KERNEL=$PWD/../guest/kernel INITRD=$PWD/../guest/initrd.gz go test -count=1 .
       - name: Compare with the loopback
         run: |
           { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo

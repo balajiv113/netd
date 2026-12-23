@@ -1,0 +1,260 @@
+//go:build linux || darwin
+
+package netd
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func spawn(t *testing.T, o Options) *Network {
+	t.Helper()
+	// $NETD is another build to test.
+	if o.Program = os.Getenv("NETD"); testing.Verbose() {
+		o.Log = os.Stderr
+	}
+	n, err := Spawn(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	return n
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fails(t *testing.T, err error, why string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), why) {
+		t.Fatalf("%v instead of %q", err, why)
+	}
+}
+
+func TestEverythingWithoutAVM(t *testing.T) {
+	control := filepath.Join("/tmp", "netd-go-test-"+strconv.Itoa(os.Getpid()))
+	n := spawn(t, Options{Subnet: "10.7.0.0/24", Control: control, HostAliases: []netip.Addr{netip.MustParseAddr("10.7.0.9")}})
+	defer os.Remove(control)
+	if i := n.Info(); i.Gateway != netip.MustParseAddr("10.7.0.2") || i.Subnet != netip.MustParsePrefix("10.7.0.0/24") || i.PID == os.Getpid() {
+		t.Fatal(i)
+	}
+	a, err := n.AddVM(VM{Name: "a", MAC: "52:54:00:00:00:01", Link: Stream})
+	check(t, err)
+	if a.IP != netip.MustParseAddr("10.7.0.15") || a.Path == "" || a.Connected {
+		t.Fatal(a)
+	}
+	other, err := Connect(control)
+	check(t, err)
+	list, err := other.VMs()
+	check(t, err)
+	if !slices.Equal(list, []VM{a}) {
+		t.Fatal(list, a)
+	}
+	_, err = other.AddVM(VM{Name: "a", Link: Stream})
+	fails(t, err, "there is a VM a already")
+	host, err := n.Forward("127.0.0.1:0", "a", 80)
+	check(t, err)
+	fs, err := other.Forwards()
+	check(t, err)
+	if !slices.Equal(fs, []Forward{{Host: host, VM: "a", Port: 80}}) {
+		t.Fatal(fs)
+	}
+	check(t, n.Unforward(host.String()))
+	fails(t, n.Unforward(host.String()), "not forwarded")
+	check(t, n.AddName("db.internal", a.IP))
+	names, err := n.Names()
+	check(t, err)
+	if len(names) != 1 || names["db.internal"] != a.IP {
+		t.Fatal(names)
+	}
+	check(t, n.RemoveName("db.internal"))
+
+	// Requests that take long do not hold up others, and end with their context.
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := n.WaitPort(ctx, "a", 1); !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	_, err = n.VMs()
+	check(t, err)
+	cancel()
+	wg.Wait()
+	if d := time.Since(start); d > time.Second {
+		t.Fatal(d)
+	}
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err = n.Dial(short, "a", 1); err == nil {
+		t.Fatal("connected")
+	}
+
+	// The other one leaves the network alone.
+	check(t, other.Close())
+	_, err = other.VMs()
+	if !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	check(t, n.RemoveVM("a"))
+	fails(t, n.RemoveVM("a"), "no VM a")
+	check(t, n.Close())
+	<-n.Done()
+	if _, err = n.VMs(); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(a.Path); err == nil {
+		t.Fatal("a socket is left")
+	}
+}
+
+func TestBadOptionsAreExplained(t *testing.T) {
+	_, err := Spawn(Options{Subnet: "10.0.0.0/30", Program: os.Getenv("NETD")})
+	fails(t, err, "only /8 to /27")
+	_, err = Spawn(Options{Resolver: netip.MustParseAddrPort("127.0.0.1:53"), Leases: "/", Program: os.Getenv("NETD")})
+	fails(t, err, "netd: /: ")
+}
+
+func TestNetdEnds(t *testing.T) {
+	n := spawn(t, Options{})
+	check(t, syscall.Kill(n.Info().PID, syscall.SIGKILL))
+	select {
+	case <-n.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("unnoticed")
+	}
+	if _, err := n.VMs(); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+// The program of this test is started again, and killed.
+func TestNetdEndsWithItsProgram(t *testing.T) {
+	if os.Getenv("NETD_TEST_CHILD") != "" {
+		n := spawn(t, Options{})
+		os.Stdout.WriteString("pid " + strconv.Itoa(n.Info().PID) + "\n")
+		select {}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestNetdEndsWithItsProgram$")
+	cmd.Env = append(os.Environ(), "NETD_TEST_CHILD=1")
+	out, err := cmd.StdoutPipe()
+	check(t, err)
+	check(t, cmd.Start())
+	b := make([]byte, 100)
+	k, err := out.Read(b)
+	check(t, err)
+	_, s, _ := strings.Cut(strings.TrimSpace(string(b[:k])), "pid ")
+	pid, err := strconv.Atoi(s)
+	check(t, err)
+	check(t, syscall.Kill(pid, 0))
+	check(t, cmd.Process.Kill())
+	_ = cmd.Wait()
+	for range 100 {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("netd is still there")
+}
+
+// Two VMs with QEMU, which need $KERNEL and the initrd of bench/vmtest/netvm.sh
+// as $INITRD. $QEMU is another QEMU.
+func TestQEMU(t *testing.T) {
+	kernel, initrd := os.Getenv("KERNEL"), os.Getenv("INITRD")
+	if kernel == "" || initrd == "" {
+		t.Skip("no $KERNEL and $INITRD")
+	}
+	n := spawn(t, Options{})
+	kinds := []Link{"", Stream}
+	for i, link := range kinds {
+		name := string(rune('a' + i))
+		cmd := qemu(t, kernel, initrd)
+		vm, err := n.StartQEMU(cmd, VM{Name: name, Link: link}, 512)
+		check(t, err)
+		ended := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(ended) }()
+		defer func() {
+			_ = cmd.Process.Kill()
+			<-ended
+			for range 100 {
+				if list, err := n.VMs(); err == nil && !slices.ContainsFunc(list, func(v VM) bool { return v.Name == vm.Name }) {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Errorf("%s is still there", vm.Name)
+		}()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	for i := range kinds {
+		name := string(rune('a' + i))
+		check(t, n.WaitPort(ctx, name, 7000))
+		c, err := n.Dial(ctx, name, 7000)
+		check(t, err)
+		echo(t, c)
+		host, err := n.Forward("127.0.0.1:0", name, 7000)
+		check(t, err)
+		c, err = net.Dial("tcp", host.String())
+		check(t, err)
+		echo(t, c)
+	}
+}
+
+func qemu(t *testing.T, kernel, initrd string) *exec.Cmd {
+	program, machine, console, accel := "qemu-system-x86_64", "q35", "ttyS0", "kvm"
+	if uname, _ := exec.Command("uname", "-m").Output(); strings.TrimSpace(string(uname)) != "x86_64" {
+		program, machine, console = "qemu-system-aarch64", "virt", "ttyAMA0"
+	}
+	if _, err := os.Stat("/dev/kvm"); err != nil {
+		accel = "hvf"
+	}
+	if q := os.Getenv("QEMU"); q != "" {
+		program = q
+	}
+	cmd := exec.Command(program, "-M", machine, "-accel", accel, "-cpu", "host", "-smp", "2", "-m", "512", "-nodefaults", "-nographic",
+		"-serial", "stdio", "-kernel", kernel, "-initrd", initrd, "-append", "console="+console+" rdinit=/init quiet tool=nbench role=b secs=1")
+	if testing.Verbose() {
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	}
+	return cmd
+}
+
+// echo uses the server of crates/nbench.
+func echo(t *testing.T, c net.Conn) {
+	t.Helper()
+	defer c.Close()
+	check(t, c.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err := c.Write([]byte("R\x00\x00\x00\x01x"))
+	check(t, err)
+	b := make([]byte, 1)
+	_, err = io.ReadFull(c, b)
+	check(t, err)
+	if b[0] != 'x' {
+		t.Fatal(b)
+	}
+}

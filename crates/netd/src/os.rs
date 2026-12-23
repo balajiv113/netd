@@ -211,6 +211,17 @@ pub(crate) fn block_sigpipe() {
     }
 }
 
+/// A connected Unix socket that this program was started with.
+pub(crate) fn inherited_socket(fd: RawFd) -> io::Result<std::os::unix::net::UnixStream> {
+    if fd <= 2 || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: open, and named on the command line for this purpose.
+    let s = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    s.peer_addr()?;
+    Ok(s)
+}
+
 /// Keeps this thread off macOS' slow cores as far as that is possible.
 pub(crate) fn prefer_fast_cores() {
     #[cfg(target_os = "macos")]

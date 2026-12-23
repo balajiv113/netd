@@ -1,12 +1,13 @@
 # Controlling a running netd
 
-Everything below is possible while VMs run, in four ways that do the same:
+Everything below is possible while VMs run, in five ways that do the same:
 
 | From | How |
 |---|---|
 | a shell | `netd COMMAND`, with `--control PATH` or `$NETD_CONTROL` |
 | any language, netd as its own process | JSON lines on the socket of `netd --control PATH` |
 | any language, netd in the program | `netd_call` of [`netd.h`](../crates/netd/include/netd.h), with the same JSON |
+| Go | the package [`go`](../go/netd.go) |
 | Rust | `netd::Network` |
 
 ```sh
@@ -28,6 +29,10 @@ A request is a JSON object on one line. The answer is one line too, either
 requests; for something that takes time, such as `wait_port`, use a connection of
 its own. Only the user who started netd can use the socket.
 
+A program that starts netd for itself needs no name for the socket: it keeps one
+end of a socket pair, and has netd inherit the other with `--control-fd FD`. netd
+ends when that connection does. `control` gives more connections.
+
 ```sh
 $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 80}'
 {"ok":{"host":"127.0.0.1:53967","port":80,"vm":"web"}}
@@ -36,6 +41,7 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 | `cmd` | Fields | Result |
 |---|---|---|
 | `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu` |
+| `control` | | null, and a descriptor: another connection for requests |
 | `vm_add` | `name`, `mac`, `ip`, `link`, `path`, all optional | the VM |
 | `vm_remove` | `vm` | null |
 | `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected` |
@@ -80,7 +86,8 @@ A VM with a `mac` gets the same IP address when it comes back. `netd --leases FI
 keeps the addresses when netd itself starts again.
 
 `dial` connects to a TCP port of a VM without opening a port on the host. The
-connection comes as a descriptor with the answer. `netd connect` does this for
+connection comes as a descriptor with the answer. Send an empty line when you
+have it: netd keeps its own copy open until then, or for a second. `netd connect` does this for
 standard input and output:
 
 ```sh

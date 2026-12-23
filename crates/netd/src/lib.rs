@@ -70,6 +70,7 @@ const USAGE: &str = "usage: netd [run] [options]
                            --vhost-user-net of the guest at IP (default: the first)
   --control PATH           for guests without an agent: take commands on Unix socket PATH, also to add guests.
                            Then there need not be any at the start
+  --control-fd FD          take commands on a connection that this program was started with, and end with it
   --subnet CIDR            the guests' network (default 192.168.5.0/24): address 2 is the host, 3 the DNS server,
                            and guests begin at 15
   --leases FILE            keep the IP addresses of guests that are added with a MAC address in FILE
@@ -104,6 +105,7 @@ struct Config {
     guest_port: u32,
     forwards: Vec<ForwardSpec>,
     control: Option<String>,
+    control_fd: Option<i32>,
     aliases: Vec<IpAddr>,
     vsock_buf: u64,
     busy_poll_us: u64,
@@ -148,6 +150,7 @@ fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Result<C
         guest_port: 1025,
         forwards: vec![],
         control: None,
+        control_fd: None,
         aliases: vec![],
         vsock_buf: 4 << 20,
         busy_poll_us: 50,
@@ -172,6 +175,8 @@ fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Result<C
             "--guest-port" => c.guest_port = parse(&v, "port")?,
             "--forward" => c.forwards.push(parse_forward(&v)?),
             "--control" => c.control = Some(v),
+            "--control-fd" if library => return Err("--control-fd is for the netd program".into()),
+            "--control-fd" => c.control_fd = Some(parse(&v, "descriptor")?),
             "--subnet" => {
                 c.subnet = v.parse()?;
                 c.network = true;
@@ -192,7 +197,7 @@ fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Result<C
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    c.network |= !c.vhost_user_net.is_empty() || c.control.is_some();
+    c.network |= !c.vhost_user_net.is_empty() || c.control.is_some() || c.control_fd.is_some();
     if !c.network && (c.leases.is_some() || !c.names.is_empty() || !c.host_access) {
         return Err("--leases, --dns-name and --host-access need --control, --vhost-user-net or --net-*".into());
     }
@@ -500,7 +505,12 @@ pub fn main() {
     }
     if cfg.network {
         os::block_sigpipe();
-        let _net = network(&cfg).unwrap_or_else(|e| fail(e));
+        // Before anything else can get that number.
+        let control = cfg.control_fd.map(|fd| os::inherited_socket(fd).unwrap_or_else(|e| fail(format!("--control-fd {fd}: {e}"))));
+        let net = network(&cfg).unwrap_or_else(|e| fail(e));
+        if let Some(s) = control {
+            control::follow(&net, s).unwrap_or_else(|e| fail(e.to_string()));
+        }
         loop {
             thread::park();
         }

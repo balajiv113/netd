@@ -17,15 +17,16 @@ guest, no changes to the hypervisor.
 
 | Host | VMs run with | Variant | State |
 |---|---|---|---|
-| macOS 27 | Go, [Code-Hex/vz](https://github.com/Code-Hex/vz) v4 | [1. Go package](#1-go-with-code-hexvz) | tested, fastest on macOS |
+| Linux, macOS | Go and QEMU | [1. Go package](#1-go) | tested |
+| macOS 27 | Go and [Code-Hex/vz](https://github.com/Code-Hex/vz) v4 | [1. Go package](#1-go) | tested, fastest on macOS |
 | macOS 27 | Swift, Objective-C | [2. C library](#2-swift-or-objective-c) | tested, fastest on macOS |
 | macOS | QEMU 7.2+ | [3. `netd vm exec`](#3-qemu-on-macos) | tested |
 | Linux | QEMU | [4. `--vhost-user-net`](#4-qemu-on-linux) | tested, fastest on Linux |
 | macOS, Linux | vfkit, Lima, other | [5. Unix socket](#5-any-hypervisor-with-a-unix-socket) | tested with QEMU and vz |
 | Windows | | | not supported yet |
 
-Tested with Linux guests. Variants 1 and 2 can run netd **as its own process** (VMs
-of several programs share one network) or **inside your program** (up to a fifth
+Tested with Linux guests. With vz, netd can run **as its own
+process** (VMs of several programs share one network) or **inside your program** (up to a fifth
 faster with one connection, twice as fast on a busy Mac).
 
 ## Benchmarks
@@ -80,32 +81,54 @@ connections.
 
 ## Use it
 
-Build netd with `cargo build --release`. Give every VM its own socket and its own
-MAC address.
+Except for the Go package, build netd with `cargo build --release`. Give every VM
+its own socket and its own MAC address.
 
-### 1. Go with Code-Hex/vz
+### 1. Go
 
 ```sh
-hooks/vz/build.sh libnetdvz.dylib
-go get github.com/balajiv113/netd/hooks/vz/go@vhost-user-net
+go get github.com/balajiv113/netd/go@vhost-user-net
+go get github.com/balajiv113/netd/go/vz@vhost-user-net   # only for Code-Hex/vz
 ```
+
+Nothing else has to be installed: netd comes with the package, which needs no cgo.
 
 ```go
-import netdvz "github.com/balajiv113/netd/hooks/vz/go"
+import netd "github.com/balajiv113/netd/go"
 
-lib, err := netdvz.Load("libnetdvz.dylib")
-err = lib.Start("--net-vz", "/tmp/vm1.sock", "--net-vz", "/tmp/vm2.sock")
-
-card1, err := lib.NewDevice("/tmp/vm1.sock", mac1)
-config1, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(card1))
-// the same with vm2.sock and mac2 for the second VM
+n, err := netd.Spawn(netd.Options{})   // a netd of its own, which ends with your program
+defer n.Close()
 ```
 
-* netd as its own process: leave out `lib.Start` and run
-  `netd --net-vz /tmp/vm1.sock --net-vz /tmp/vm2.sock`.
-* Needs no cgo and no changes to vz. Sign the dylib with your program's team if it
-  has the hardened runtime.
-* Complete program: [`hooks/vz/go/example`](hooks/vz/go/example/main.go)
+**QEMU**, on Linux and macOS. The package adds the fastest options for the system:
+
+```go
+cmd := exec.Command("qemu-system-x86_64", "-m", "2048", ...)   // all but the network
+vm, err := n.StartQEMU(cmd, netd.VM{Name: "web"}, 2048)        // 2048: the same as -m
+```
+
+**Code-Hex/vz**, on macOS 27:
+
+```go
+import netdvz "github.com/balajiv113/netd/go/vz"
+
+card, vm, err := netdvz.NewCard(n, netd.VM{Name: "web"})
+config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(card))
+```
+
+**Then**, for either:
+
+```go
+host, err := n.Forward("127.0.0.1:8080", "web", 80)
+err = n.WaitPort(ctx, "web", 22)
+conn, err := n.Dial(ctx, "web", 22)    // without a port on the host
+```
+
+* `netd.Connect(path)` uses a netd that runs already, started with `--control path`.
+* `netdvz.Start(options)` instead of `netd.Spawn` runs netd inside your program.
+* If your program has the hardened runtime, sign the library of `hooks/vz/build.sh`
+  with your team, and set `netdvz.Library` to its path.
+* Complete program: [`go/vz/example`](go/vz/example/main.go)
 
 ### 2. Swift or Objective-C
 
@@ -180,7 +203,7 @@ netd vm remove web
 | From | How |
 |---|---|
 | Rust | `Network::start`, `add_vm`, `forward`, ... of the crate [`netd`](crates/netd/src/network.rs) |
-| Go, macOS | `lib.Forward("127.0.0.1:8080", "192.168.5.16:80")` |
+| Go | `netd.Spawn` or `netd.Connect`, then `n.AddVM`, `n.Forward`, ... of [`go`](go/netd.go) |
 | C, Swift | `netd_call` with JSON, or `netd_forward("127.0.0.1:8080=192.168.5.16:80")` |
 | any other language | JSON lines on the control socket |
 
@@ -205,4 +228,5 @@ VM that is added with its MAC address.
 
 `cargo test -p netd` needs no VM. `bench/vmtest/netvm.sh` (Linux) and
 `bench/vmtest/vz.sh` (macOS) test two VMs; `bench/run.py` and
-`bench/compare_mac.py` compare with other networks.
+`bench/compare_mac.py` compare with other networks. After changes to netd,
+`go/build.sh` renews the programs that the Go packages bring along.

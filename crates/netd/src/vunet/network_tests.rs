@@ -285,6 +285,12 @@ fn takes_commands_on_a_socket() {
 
     let (info, _) = ask(json!({"cmd": "info"}), None).unwrap();
     assert_eq!((&info["gateway"], &info["protocol"]), (&json!("192.168.5.2"), &json!(1)));
+    use std::io::{BufRead, BufReader, Write};
+    let more = UnixStream::from(ask(json!({"cmd": "control"}), None).unwrap().1.unwrap());
+    (&more).write_all(b"{\"cmd\": \"vm_list\"}\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(&more).read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"ok\":[]}\n");
     let (a, b) = UnixStream::pair().unwrap();
     let a = OwnedFd::from(a);
     let (vm, _) = ask(json!({"cmd": "vm_add", "name": "a", "link": "stream"}), Some(&a)).unwrap();

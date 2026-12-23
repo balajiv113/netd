@@ -1192,8 +1192,10 @@ fn forwards_are_spread_over_the_queues() {
     l.set_nonblocking(true).unwrap();
     let (mut a, mut b) = two_queues(vec![(l, 80)]);
     let _s: Vec<_> = (0..4).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
-    a.run();
-    b.run();
+    a.until(|a| {
+        b.run();
+        (a.dev.tcp.len() + b.dev.tcp.len() == 4).then_some(())
+    });
     assert_eq!((a.dev.tcp.len(), b.dev.tcp.len()), (2, 2));
     assert_eq!((a.recv().len(), b.recv().len()), (2, 2));
 }
