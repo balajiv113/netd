@@ -129,7 +129,8 @@ jobs:
           rm -rf "$T"; git init -q "$T"
           git -C "$T" fetch -q --depth=1 https://github.com/Homebrew/homebrew-core "$CORE"
           git -C "$T" checkout -q -B master FETCH_HEAD
-          brew install --force-bottle qemu 2>&1 | grep -E '^==> (Pouring|Installing)|Error|Warning'
+          brew install qemu >brew.log 2>&1 || { tail -80 brew.log; exit 1; }
+          grep -c Pouring brew.log
           wait $B
           qemu-system-x86_64 --version; sysctl kern.hv_support
       - name: Two guests, functions and speeds
