@@ -120,6 +120,7 @@ impl Kept {
 /// # Safety
 /// As for `copy_nonoverlapping`.
 #[inline]
+#[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
 unsafe fn stream(mut from: *const u8, mut to: *mut u8, mut n: usize) {
     #[cfg(target_arch = "aarch64")]
     if n >= 1024 {

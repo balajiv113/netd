@@ -1,7 +1,8 @@
 // Boots a Linux guest with Apple's Virtualization framework, its network card
 // connected to `netd --net-dgram`:
 //   vzguest KERNEL INITRD CMDLINE MAC NETD_SOCKET OWN_SOCKET
-// or, if OWN_SOCKET is "hook", to `netd --net-vz` through hooks/vz.
+// or, if OWN_SOCKET is "hook", to `netd --net-vz` through hooks/vz, or if it is
+// "nat", to the framework's own NAT. MTU (65535) is for sockets.
 // The guest's console goes to standard output. See vz.sh.
 import Foundation
 import Virtualization
@@ -42,6 +43,11 @@ if a[6] == "hook" {
     guard mac.count == 6 else { fail("bad MAC address") }
     guard #available(macOS 27.0, *), let p = netd_vz_device_create(a[5], mac) else { fail("the hook needs macOS 27") }
     c.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(p).takeRetainedValue()]
+} else if a[6] == "nat" {
+    let net = VZVirtioNetworkDeviceConfiguration()
+    net.attachment = VZNATNetworkDeviceAttachment()
+    net.macAddress = VZMACAddress(string: a[4])!
+    c.networkDevices = [net]
 } else {
     let s = socket(AF_UNIX, SOCK_DGRAM, 0)
     var size: Int32 = 4 << 20
@@ -54,7 +60,7 @@ if a[6] == "hook" {
 
     let net = VZVirtioNetworkDeviceConfiguration()
     let link = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: s))
-    link.maximumTransmissionUnit = 65535
+    link.maximumTransmissionUnit = Int(ProcessInfo.processInfo.environment["MTU"] ?? "") ?? 65535
     net.attachment = link
     guard let mac = VZMACAddress(string: a[4]) else { fail("bad MAC address") }
     net.macAddress = mac

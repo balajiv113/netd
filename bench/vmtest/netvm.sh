@@ -28,6 +28,7 @@ cp "$N/nbench" "$(command -v iperf3)" "$R/bin/"
 cat > "$R/dhcp.sh" <<'EOS'
 #!/bin/sh
 [ "$1" = bound ] || exit 0
+M=$(grep -o 'mtu=[^ ]*' /proc/cmdline | cut -d= -f2); mtu=${M:-${mtu:-1500}}
 ip addr add "$ip/24" dev "$interface"; ip link set "$interface" mtu "$mtu"
 ip route add default via "$router"; echo "nameserver $dns" > /etc/resolv.conf
 echo "NETVM: $role lease $ip mtu $mtu dns $dns router $router"
@@ -47,6 +48,23 @@ if [ "$role" = b ]; then
   while :; do say ready; sleep 1; ping -c1 -W1 192.168.5.2 >/dev/null; done
 fi
 G=192.168.5.2; B=192.168.5.16
+if grep -q compare= /proc/cmdline; then
+  # For compare_mac.py: speeds only, to the host's address as another network has it.
+  G=$(grep -o 'compare=[^ ]*' /proc/cmdline | cut -d= -f2)
+  [ $G != router ] || G=$(ip route | grep '^default' | cut -d' ' -f3)
+  i=0; until timeout 2 nbench rr $G:7000 1 >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 20 ] || { say "FAIL no host at $G"; poweroff -f; }; sleep 0.5; done
+  for t in up1 down1 up4 down4; do
+    R=; [ ${t%?} = up ] || R=-R
+    for i in 1 2 3; do
+      r=$(iperf3 -c $G -t $S -O 1 --connect-timeout 5000 -P ${t#${t%?}} $R -f m 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
+      case $r in *receiver*) break ;; esac; sleep 1
+    done
+    say "cmp $t $r (try $i)"
+  done
+  say "cmp rr $(nbench rr $G:7000 5000 2>&1)"
+  grep -q nocrr /proc/cmdline || say "cmp crr $(nbench crr $G:7000 2 2>&1)"
+  say DONE; sleep 1; poweroff -f
+fi
 if grep -q stress= /proc/cmdline; then
   # Many short transfers, until a download stalls.
   for i in $(seq $(grep -o 'stress=[^ ]*' /proc/cmdline | cut -d= -f2)); do

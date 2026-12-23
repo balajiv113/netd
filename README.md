@@ -202,6 +202,28 @@ Percentages are given against `native` (host loopback, unrestricted) and
 `native-cpu` (host loopback pinned to as many CPUs as the guest has vCPUs),
 the fairer bound when the runner has few cores.
 
+### On a Mac
+
+`bench/compare_mac.py` compares networks that need no root, with the same guest
+as `bench/vmtest/vz.sh`. Gbit/s on an M1 with macOS 27.3.1, medians of three
+rounds; all readings are in `bench/baseline/macos-m1.json`:
+
+| | up, 1 stream | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
+|---|---|---|---|---|---|---|
+| host loopback, for reference | 108.6 | 84.8 | 116.0 | 81.5 | 18 | 12683 |
+| vz, Apple's NAT | 92.4 | 71.5 | 28.2 | 29.2 | 73 | 3442 |
+| vz, netd with `hooks/vz` | 58.6 | 55.6 | 47.6 | 42.0 | 85 | 4914 |
+| vz, netd over a socket | 39.1 | 31.8 | 22.4 | 20.6 | 76 | 4536 |
+| vz, gvproxy 0.9.1, MTU 65520 | 23.3 | 23.4 | 9.5 | 11.2 | 110 | 46 |
+| vz, gvproxy 0.9.1, MTU 1500 (its default) | 3.9 | 4.0 | 1.6 | 1.4 | 108 | 45 |
+| QEMU 11.2, netd | 33.0 | 26.0 | 23.7 | 20.1 | 73 | 4796 |
+| QEMU 11.2, gvproxy, MTU 65520 | 16.8 | 16.6 | 3.5 | 3.7 | 99 | 45 |
+| QEMU 11.2, gvproxy, MTU 1500 | 3.4 | 3.4 | 3.0 | 2.5 | 99 | 45 |
+| QEMU 11.2, slirp | 2.9 | 2.9 | 8.0 | 13.9 | 72 | 2501 |
+
+With gvproxy, the connection test stalls for about a minute. passt does not
+run on macOS, and QEMU's vmnet needs root.
+
 ## Prototype limitations of the offload path
 
 * TCP only (no UDP/ICMP/DNS yet); IPv4 destinations exercised by the benchmark.
