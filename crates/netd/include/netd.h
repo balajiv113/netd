@@ -1,7 +1,7 @@
 // netd as a part of another program: link libnetd.a (`cargo build --release`
-// leaves it next to the netd program). With `netd_vz_device_create_local` of
-// hooks/vz, guests of this program get their fastest network; guests of other
-// programs, QEMU's included, can use the same netd through its sockets.
+// leaves it next to the netd program). Guests of this program with the cards of
+// hooks/vz get their fastest network; guests of other programs, QEMU's
+// included, can use the same netd through its sockets.
 //
 // The network ends with this program. An internal error of netd ends the
 // program, as it would end netd's own.

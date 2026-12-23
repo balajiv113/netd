@@ -36,17 +36,16 @@ struct netd_vz_ops {
     void *(*map)(void *ctx, uint64_t start, uint64_t len);
 };
 
-// `path` is the socket of `netd --net-vz`. With `rings` the card uses the
-// guest's queues directly. That is fastest if netd is in this program, and
-// needed if there is no `parts`. `queue` is the device's dispatch queue, or
-// NULL if this is called on it. The card enters it by itself: a program whose
+// `path` is the socket of `netd --net-vz`, in this program or another. `queue`
+// is the device's dispatch queue, or NULL if this is called on it; it gets a
+// low priority. The card enters it by itself: a program whose
 // threads wait for the queue in a call of their own may stop them all while one
 // has it, as Go does to collect garbage. Cards are never freed.
-struct netd_vz_card *netd_vz_card_new(const char *path, bool rings, const struct netd_vz_ops *ops, void *ctx, void *queue);
+struct netd_vz_card *netd_vz_card_new(const char *path, const struct netd_vz_ops *ops, void *ctx, void *queue);
 
 // What the device offers: a network card (1) with two queues.
 #define NETD_VZ_CONFIG 12
-uint64_t netd_vz_card_features(bool rings);
+uint64_t netd_vz_card_features(void);
 void netd_vz_card_config(const uint8_t mac[6], uint8_t config[NETD_VZ_CONFIG]);
 
 // Events, to be reported on the device's queue. The guest's driver is ready,

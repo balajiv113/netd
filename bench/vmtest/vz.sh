@@ -92,7 +92,8 @@ done
 [ -z "${ROUNDS:-}" ] || { tr -d '\r' < "$W/a.log" | grep perf; echo "logs: $W"; exit; }
 { ! grep -q DONE "$W/a.log" || host "to guest b $("$N/nbench" up 127.0.0.1:15302 "$SECS")"; } > "$W/fwd.txt" 2>&1 || true
 # What changes while the guests run. The first one has ended with netd's program
-# if that is the one for both.if grep -q DONE "$W/a.log"; then
+# if that is the one for both.
+if grep -q DONE "$W/a.log"; then
   export NETD_CONTROL=$W/control.sock
   python3 -I -B - "$N/netd" >> "$W/fwd.txt" 2>&1 <<'EOS' || echo "VZ: FAIL control" >> "$W/fwd.txt"
 import socket, subprocess, sys

@@ -83,16 +83,16 @@ const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
 
 /// Receive window per connection, and its scale.
 const DEFAULT_WINDOW: u32 = 2 << 20;
-/// With a pumped card, whose guest has more under way.
-const EMBEDDED_WINDOW: u32 = 8 << 20;
+/// If guests of `vz` lend us their own buffers; they have more under way.
+const LENT_WINDOW: u32 = 8 << 20;
 const WSCALE: u8 = 7;
 /// Guest payload submitted in one socket write.
 const TX_BATCH: usize = 512 << 10;
 /// Host payload received with one call, across several packets.
 const RX_BATCH: usize = 16 * OUR_MSS as usize;
-/// With a pumped card: host payload read before the guest has buffers for it,
-/// at most and with one call, and passes with work at hand for each look for
-/// new events.
+/// With such guests: host payload read before there are buffers for it, at
+/// most and with one call. With a pumped card: passes with work at hand for
+/// each look for new events.
 const READ_AHEAD: usize = 512 << 10;
 const READ_AHEAD_ONCE: usize = 256 << 10;
 const PUMPED_PASSES: u64 = 64;
@@ -284,13 +284,6 @@ struct Pump {
 /// Netd is a part of the program that runs the guests.
 pub static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
-/// A size that bench/tune.py varies through the environment.
-/// Receive window offered to the guest.
-static WINDOW: LazyLock<u32> = LazyLock::new(|| {
-    let default = if EMBEDDED.load(Ordering::SeqCst) { EMBEDDED_WINDOW } else { DEFAULT_WINDOW };
-    knob("NETD_WINDOW", default as usize) as u32
-});
-
 /// Receive buffer of sockets to the host itself. In benchmarks on Linux,
 /// larger ones made single downloads erratic on AMD hosts, and smaller ones
 /// were slower. On an M1, what fits the cache is up to twice as fast as what
@@ -319,8 +312,14 @@ fn set_buffers(fd: RawFd, peer: IpAddr) {
     }
 }
 
+/// A size that bench/tune.py varies through the environment.
 fn knob(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Receive window offered to the guest.
+fn window(lent: bool) -> u32 {
+    knob("NETD_WINDOW", if lent { LENT_WINDOW } else { DEFAULT_WINDOW } as usize) as u32
 }
 
 /// First nameserver of the host, for guest DNS queries.
@@ -634,6 +633,8 @@ struct Tcp {
     /// Was moving much data then.
     busy: bool,
     settled_at: Instant,
+    /// The largest window to offer to the guest.
+    widest: u32,
 }
 
 impl Tcp {
@@ -694,6 +695,7 @@ impl Tcp {
             seen: (iss, 0),
             busy: false,
             settled_at: now,
+            widest: DEFAULT_WINDOW,
         }
     }
 
@@ -722,7 +724,7 @@ impl Tcp {
     }
 
     fn max_window(&self) -> u32 {
-        if self.our_scale > 0 { *WINDOW } else { 65535 }
+        if self.our_scale > 0 { self.widest } else { 65535 }
     }
 
     /// Window to advertise: what the backlog leaves free, never taking back
@@ -730,7 +732,7 @@ impl Tcp {
     fn window(&self) -> u32 {
         let free = self.max_window().saturating_sub(self.txq_bytes as u32);
         let offered = self.right.wrapping_sub(self.rcv_nxt);
-        let offered = if offered > *WINDOW { 0 } else { offered };
+        let offered = if offered > self.widest { 0 } else { offered };
         free.max(offered)
     }
 
@@ -962,7 +964,7 @@ impl Tcp {
     /// should be told that something is missing.
     fn keep_ahead(&mut self, seq: u32, data: Vec<u8>, fin: bool, now: Instant) -> bool {
         let dist = |s: u32| s.wrapping_sub(self.rcv_nxt);
-        if dist(seq) > *WINDOW || self.ahead.iter().map(|a| a.1.len()).sum::<usize>() + data.len() > *WINDOW as usize {
+        if dist(seq) > self.widest || self.ahead.iter().map(|a| a.1.len()).sum::<usize>() + data.len() > self.widest as usize {
             return false;
         }
         if self.ahead.is_empty() {
@@ -1145,6 +1147,9 @@ struct Dev {
     peek_off: bool,
     /// Buffers are not the guest's own memory; someone copies from them next.
     bounce: bool,
+    /// They are, of a card that lends them.
+    lent: bool,
+    window: u32,
     /// Moves packets between the guest's queues and ours, on this thread.
     pump: Option<Pump>,
     tx_batch: usize,
@@ -1231,6 +1236,8 @@ impl Dev {
             now: Instant::now(),
             peek_off: os::probe_peek_off(),
             bounce: false,
+            lent: false,
+            window: window(false),
             pump: None,
             writers: Vec::new(),
             max_writers: knob("NETD_WRITERS", WRITERS),
@@ -1390,7 +1397,7 @@ impl Dev {
                 self.forward(txq, false);
             }
             self.service_all(rx, txq, false);
-            pumped |= self.pump.is_some() && self.read_ahead();
+            pumped |= self.lent && self.read_ahead();
             let worked = self.stats.work() != before || pumped;
             if worked {
                 last_work = self.now;
@@ -1752,6 +1759,7 @@ impl Dev {
         };
         let iss = self.next_isn();
         let mut c = Tcp::new(key, mac, fd, State::SynSent, iss, self.now);
+        c.widest = self.window;
         c.need = NEED_SYN;
         c.opened = opened;
         if to != self.pair {
@@ -1790,6 +1798,7 @@ impl Dev {
         };
         let iss = self.next_isn();
         let mut c = Tcp::new(key, self.guest_mac, fd, State::Connecting, iss, self.now);
+        c.widest = self.window;
         c.syn(s);
         match self.add_tcp(c) {
             Ok(tok) if !in_progress => self.connected(tok),
@@ -2314,7 +2323,7 @@ impl Dev {
         let old = old.min(len);
         off += old;
         len -= old;
-        if c.txq_bytes + len > 2 * *WINDOW as usize {
+        if c.txq_bytes + len > 2 * c.widest as usize {
             c.need |= NEED_ACK;
             return false;
         }
@@ -2746,7 +2755,13 @@ impl Dev {
             self.stats.window_full += 1;
             return Ok(true); // the next acknowledgment brings it back
         }
+        // Not all of a small window at once: the guest would only begin when
+        // everything is there, and we would then wait for it. As it sizes the
+        // window by its speed, that would stay so.
         let mut want = room.min(self.rx_batch);
+        if wnd >= 4 * packet {
+            want = want.min((wnd / 4).next_multiple_of(packet));
+        }
         if c.recover.is_some() {
             want = want.min(c.burst.saturating_mul(packet).saturating_sub(inflight));
             if want == 0 {

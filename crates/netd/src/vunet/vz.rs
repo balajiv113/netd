@@ -2,11 +2,11 @@
 //! linked `hooks/vz`. The hook owns the guest's virtqueues, as the framework
 //! keeps their addresses to itself, and plays a guest on a pair of queues in
 //! memory shared with netd. Packets from the guest are named by their address
-//! in the guest's memory, which is mapped here too; packets to the guest go
-//! through buffers in the shared memory.
+//! in the guest's memory, which is mapped here too, and netd fills the guest's
+//! own buffers. Should the hook not find out where these are, packets to the
+//! guest go through buffers in the shared memory.
 //!
-//! In one program with netd the hook does its work on netd's thread (`Pump`),
-//! and has netd fill the guest's own buffers if it can find out where they are.
+//! In one program with netd the hook does its work on netd's thread (`Pump`).
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -35,7 +35,7 @@ const FEATURES: u64 = 1 << virtio::F_CSUM
     | 1 << virtio::F_HOST_TSO4
     | 1 << virtio::F_MRG_RXBUF
     | 1 << virtio::F_VERSION_1;
-/// Buffers for packets to the guest; few, so that they stay in the caches.
+/// Buffers for packets to the guest if it cannot lend its own; few, so that they stay in the caches.
 const RX_SLOTS: usize = 24;
 
 fn invalid(what: &str) -> io::Error {
@@ -203,7 +203,10 @@ pub(super) fn run(mut s: &UnixStream, w: &Worker) -> io::Result<()> {
         let mut dev = w.lock();
         dev.set_memory(Arc::new(mem));
         dev.set_features(features | 1 << virtio::F_EVENT_IDX);
-        dev.bounce = pump.is_none();
+        // The card then lends the guest's own buffers, unless it cannot find them.
+        dev.lent = features & 1 << virtio::F_MRG_RXBUF != 0;
+        dev.bounce = !dev.lent;
+        dev.window = super::window(dev.lent);
         dev.pump = pump;
         for (q, kicked) in [(RXQ, rx_kicked), (TXQ, tx_kicked)] {
             let ring = SHARED + RINGS[q];

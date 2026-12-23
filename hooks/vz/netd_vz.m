@@ -5,7 +5,7 @@
 #include "netd_vz_core.h"
 
 uint32_t netd_vz_abi(void) { return NETD_VZ_ABI; }
-uint32_t netd_vz_device_features(_Bool local) { return (uint32_t)netd_vz_card_features(local); }
+uint32_t netd_vz_device_features(void) { return (uint32_t)netd_vz_card_features(); }
 void netd_vz_device_config(const uint8_t mac[6], uint8_t config[12]) { netd_vz_card_config(mac, config); }
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
@@ -89,19 +89,19 @@ API_AVAILABLE(macos(27.0)) static void *map(void *ctx, uint64_t start, uint64_t 
 }
 
 // The framework does not keep its delegates, so cards are never freed.
-API_AVAILABLE(macos(27.0)) static NetdVzCard *newCard(const char *path, bool rings, dispatch_queue_t queue) {
+API_AVAILABLE(macos(27.0)) static NetdVzCard *newCard(const char *path, dispatch_queue_t queue) {
     static const struct netd_vz_ops ops = {next, give_back, forget, readable, writable, readElement, writeElement, parts, map};
     NetdVzCard *card = [NetdVzCard new];
     card->_queue = queue;
-    card->_card = netd_vz_card_new(path, rings, &ops, (void *)CFBridgingRetain(card), (__bridge void *)queue);
+    card->_card = netd_vz_card_new(path, &ops, (void *)CFBridgingRetain(card), (__bridge void *)queue);
     return card;
 }
 
-_Bool netd_vz_device_attach(void *device, const char *path, _Bool local) {
+_Bool netd_vz_device_attach(void *device, const char *path) {
     if (@available(macOS 27.0, *)) {
         VZCustomVirtioDevice *d = (__bridge id)device;
         if (![d isKindOfClass:[VZCustomVirtioDevice class]]) return false;
-        NetdVzCard *card = newCard(path, local, d.deviceQueue);
+        NetdVzCard *card = newCard(path, d.deviceQueue);
         card->_device = d;
         d.delegate = card;
         return true;
@@ -109,10 +109,9 @@ _Bool netd_vz_device_attach(void *device, const char *path, _Bool local) {
     return false;
 }
 
-static void *create(const char *path, const uint8_t mac[6], bool rings) {
+void *netd_vz_device_create(const char *path, const uint8_t mac[6]) {
     if (@available(macOS 27.0, *)) {
-        // Any higher, and the guest's processors are moved to the slow cores.
-        NetdVzCard *card = newCard(path, rings, dispatch_queue_create("netd_vz", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_DEFAULT, 0)));
+        NetdVzCard *card = newCard(path, dispatch_queue_create("netd_vz", DISPATCH_QUEUE_SERIAL));
 
         VZCustomVirtioDeviceConfiguration *c = [VZCustomVirtioDeviceConfiguration new];
         uint8_t config[NETD_VZ_CONFIG];
@@ -121,7 +120,7 @@ static void *create(const char *path, const uint8_t mac[6], bool rings) {
         c.PCIClassID = 2; // network, Ethernet
         c.PCISubclassID = 0;
         c.virtioQueueCount = 2;
-        c.optionalFeatures.subset0 |= (uint32_t)netd_vz_card_features(rings);
+        c.optionalFeatures.subset0 |= (uint32_t)netd_vz_card_features();
         c.deviceSpecificConfiguration = [[VZVirtioDeviceSpecificConfiguration alloc] initWithConfigurationData:[NSData dataWithBytes:config length:sizeof config]];
         c.provider = [[VZCustomVirtioDeviceDelegateProvider alloc] initWithDeviceQueue:card->_queue delegate:card];
         return (void *)CFBridgingRetain(c);
@@ -129,13 +128,9 @@ static void *create(const char *path, const uint8_t mac[6], bool rings) {
     return NULL;
 }
 
-void *netd_vz_device_create(const char *path, const uint8_t mac[6]) { return create(path, mac, false); }
-void *netd_vz_device_create_local(const char *path, const uint8_t mac[6]) { return create(path, mac, true); }
-
 #else // built without the SDK of macOS 27
 
-_Bool netd_vz_device_attach(void *device, const char *path, _Bool local) { return false; }
+_Bool netd_vz_device_attach(void *device, const char *path) { return false; }
 void *netd_vz_device_create(const char *path, const uint8_t mac[6]) { return NULL; }
-void *netd_vz_device_create_local(const char *path, const uint8_t mac[6]) { return NULL; }
 
 #endif

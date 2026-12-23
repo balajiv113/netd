@@ -53,7 +53,7 @@ func configuration(_ cmdline: String, _ mac: String, _ path: String, _ link: Str
         #else
         let bytes = mac.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard bytes.count == 6 else { fail("bad MAC address") }
-        guard #available(macOS 27.0, *), let p = link == "hook" ? netd_vz_device_create(path, bytes) : netd_vz_device_create_local(path, bytes) else {
+        guard #available(macOS 27.0, *), let p = netd_vz_device_create(path, bytes) else {
             fail("the hook needs macOS 27")
         }
         c.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(p).takeRetainedValue()]

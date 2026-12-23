@@ -24,8 +24,9 @@ guest, no changes to the hypervisor.
 | macOS, Linux | vfkit, Lima, other | [5. Unix socket](#5-any-hypervisor-with-a-unix-socket) | tested with QEMU and vz |
 | Windows | | | not supported yet |
 
-Tested with Linux guests. Variants 1 and 2 can run netd **inside your program**
-(fastest) or **as its own process** (VMs of several programs share one network).
+Tested with Linux guests. Variants 1 and 2 can run netd **as its own process** (VMs
+of several programs share one network) or **inside your program** (up to a fifth
+faster with one connection, twice as fast on a busy Mac).
 
 ## Benchmarks
 
@@ -36,8 +37,8 @@ connections.
 
 | | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
 |---|---|---|---|---|---|---|
-| **vz, netd in the program** | **90.8** | **58.0** | **72.8** | **56.5** | **98** | **4254** |
-| **vz, netd by itself** | **67.9** | **56.0** | **41.0** | **43.6** | **84** | **4563** |
+| **vz, netd by itself** | **91.8** | **57.7** | **60.6** | **54.6** | **76** | **4838** |
+| **vz, netd in the program** | **97.2** | **57.7** | **72.4** | **56.4** | **93** | **4268** |
 | vz, Apple's NAT | 92.4 | 71.5 | 28.2 | 29.2 | 73 | 3442 |
 | vz, gvproxy, MTU 65520 | 23.3 | 23.4 | 9.5 | 11.2 | 110 | 46 |
 | vz, gvproxy (default MTU) | 3.9 | 4.0 | 1.6 | 1.4 | 108 | 45 |
@@ -49,8 +50,8 @@ connections.
 
 | VM to VM, 1 connection | |
 |---|---|
-| **vz, netd in the program** | **50 to 60** |
-| **vz, netd by itself** | **40** |
+| **vz, netd by itself** | **62 to 68** |
+| **vz, netd in the program** | **54 to 62** |
 | **QEMU, netd** | **19** |
 
 **Linux, KVM** (share of the host's own loopback in brackets)
@@ -115,12 +116,11 @@ the bridging header.
 ```swift
 if let e = netd_start("--net-vz /tmp/vm1.sock\n--net-vz /tmp/vm2.sock") { fatalError(String(cString: e)) }
 
-let card = netd_vz_device_create_local("/tmp/vm1.sock", mac1)!   // mac1: [UInt8]
+let card = netd_vz_device_create("/tmp/vm1.sock", mac1)!   // mac1: [UInt8]
 config1.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(card).takeRetainedValue()]
 ```
 
-* netd as its own process: leave out `netd_start` and `libnetd.a`, and use
-  `netd_vz_device_create`.
+* netd as its own process: leave out `netd_start` and `libnetd.a`.
 * Complete program: [`vzguest.swift`](bench/vmtest/vzguest.swift)
 
 ### 3. QEMU on macOS

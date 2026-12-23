@@ -36,18 +36,23 @@ connection does not hold up others.
 ### Apple's Virtualization framework (`--net-vz`)
 
 The card in `hooks/vz` is a custom virtio device in the program that runs the
-VM. netd can be:
+VM. It shares the guest's memory with netd, which can be a process of its own or
+a part of the program. Uploads go to host sockets straight from the guest's
+memory. For downloads the card finds the guest's queues in its memory, and netd
+fills the receive buffers itself.
 
-* A process of its own. It shares the guest's memory and writes uploads to host
-  sockets straight from there. Downloads are copied by the card, as the
-  framework does not tell where the guest's receive buffers are.
-* A part of the program. The card then finds the guest's queues in its memory,
-  and netd fills the receive buffers itself.
+With netd as a process of its own, the card needs a thread, which runs at low
+priority: Macs have few fast cores, and netd, the host's program and the guest's
+processors need them. If other programs keep the fast cores busy, netd inside the
+program is up to twice as fast.
+
+The queues are only found if they are packed ones, as in Linux 5.0 and later.
+With other guests packets take one more copy, and downloads reach about 10 Gbit/s.
 
 The Go package has vz create the device, and the library takes it over, so
 packets do not pass through Go. For that it looks up the native object in private
-fields of vz. Should they change, it uses vz's public functions instead, at two
-thirds of the speed or more.
+fields of vz. Should they change, it uses vz's public functions instead, at
+half the speed or more.
 
 ### Sockets (`--net-stream`, `--net-dgram`)
 

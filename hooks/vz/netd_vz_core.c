@@ -59,12 +59,10 @@ struct netd_vz_ready {
 enum { RXQ = 0, TXQ = 1, NEXT = 1, WRITE = 2, INDIRECT = 4, HEADER = 12 };
 // Features: merged receive buffers, packed queues.
 static const uint64_t MERGE = 1 << 15, PACKED = 1ull << 34;
-// How long to look for more work before sleeping: long enough for the next
-// request, but only briefly for BULK_NS after a large packet, as it takes a
-// fast core that the guest then needs. And how long to keep the framework from
-// calling us at most.
-static const uint64_t SPIN_NS = 50 * 1000, BULK_SPIN_NS = 5 * 1000, BULK_NS = 1000 * 1000, TURN_NS = 5 * 1000 * 1000;
-static const size_t BATCH = 8, LARGE = 16 << 10;
+// How long to look for more work before sleeping, which is long enough for the
+// next request. And how long to keep the framework from calling us at most.
+static const uint64_t SPIN_NS = 50 * 1000, TURN_NS = 5 * 1000 * 1000;
+static const size_t BATCH = 8;
 
 struct desc {
     uint64_t addr;
@@ -172,11 +170,10 @@ struct netd_vz_card {
     // here and for the guest. Its latest are those it has just worked with.
     void *buffers[NETD_VZ_QUEUE];
     size_t nbuffers;
-    uint64_t bulk; // when the last large packet came by
-    bool turning, large; // there was a large packet in this round
+    bool turning, full; // the guest has no buffers left
 
-    // MARK: only with `rings`; see "The guest's own queues"
-    bool rings, broken;
+    // See "The guest's own queues".
+    bool broken;
     const struct packed *candidates[CANDIDATES];
     size_t ncandidates;
 
@@ -226,24 +223,27 @@ static void forget(struct netd_vz_card *c, void **e) {
 
 // MARK: Life cycle
 
-struct netd_vz_card *netd_vz_card_new(const char *path, bool rings, const struct netd_vz_ops *ops, void *ctx, void *queue) {
+struct netd_vz_card *netd_vz_card_new(const char *path, const struct netd_vz_ops *ops, void *ctx, void *queue) {
     struct netd_vz_card *c = calloc(1, sizeof *c);
     c->path = strdup(path);
-    c->rings = rings;
     c->ops = *ops, c->ctx = ctx;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     c->queue = queue ?: dispatch_get_current_queue();
 #pragma clang diagnostic pop
     dispatch_retain(c->queue);
+    // What a netd outside of this program leaves to do here is little, but
+    // never ends. On a fast core that would cost a quarter of the speed, as an
+    // M1 has four: for netd, the host's program, and the guest's processors.
+    dispatch_set_target_queue(c->queue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     c->life = OS_UNFAIR_LOCK_INIT;
     c->sock = -1;
     return c;
 }
 
-uint64_t netd_vz_card_features(bool rings) {
+uint64_t netd_vz_card_features(void) {
     // CSUM, GUEST_CSUM, MTU, MAC, GUEST_TSO4, HOST_TSO4, STATUS
-    return 1 << 0 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 7 | 1 << 11 | 1 << 16 | (rings ? MERGE : 0);
+    return 1 << 0 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 7 | 1 << 11 | 1 << 16 | MERGE;
 }
 
 void netd_vz_card_config(const uint8_t mac[6], uint8_t config[NETD_VZ_CONFIG]) {
@@ -437,10 +437,10 @@ static bool greet(struct netd_vz_card *c) {
     memcpy(r.magic, NETD_VZ_MAGIC, 8);
     c->ramShared = shareRam(c, h.service);
     if (c->ramShared) r.ram_start = c->ramStart, r.ram_size = c->ramSize;
-    if (!c->rings || c->rx != NEW) offerBuffers(c);
+    if (c->rx != NEW) offerBuffers(c);
     pid_t pid = 0;
     socklen_t len = sizeof pid;
-    c->pumped = c->rings && getsockopt(c->sock, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0 && pid == getpid();
+    c->pumped = getsockopt(c->sock, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0 && pid == getpid();
     if (c->pumped) r.pump = (uint64_t)(uintptr_t)pump, r.card = (uint64_t)(uintptr_t)c;
     return send(c->sock, &r, sizeof r, 0) == sizeof r;
 }
@@ -482,7 +482,6 @@ static bool describe(struct netd_vz_card *c, void *e, uint16_t id) {
     struct netd_vz_part parts[NETD_VZ_PARTS];
     size_t total = c->ops.readable(c->ctx, e);
     if (total <= HEADER || total > NETD_VZ_SLOT) return false;
-    c->large |= total >= LARGE;
     size_t n = c->ramShared && c->ops.parts ? c->ops.parts(c->ctx, e, parts, NETD_VZ_PARTS) : 0;
     for (size_t i = 0; i < n; i++) {
         const uint8_t *p = parts[i].at;
@@ -549,12 +548,11 @@ static void takeBuffers(struct netd_vz_card *c) {
     }
 }
 
-// Sets `full` if the guest has no buffers left.
-static bool toGuest(struct netd_vz_card *c, bool *full) {
+static bool toGuest(struct netd_vz_card *c) {
     struct ring *r = &c->ring[RXQ];
     uint32_t id, len;
     bool any = false;
-    *full = false;
+    c->full = false;
     for (size_t n = 1; ring_used(r, &id, &len); n++) {
         takeBuffers(c);
         // With merged buffers a packet may take several.
@@ -562,14 +560,13 @@ static bool toGuest(struct netd_vz_card *c, bool *full) {
         size_t k = 0, room = 0;
         while (room < len && k < c->nbuffers && (k == 0 || merge)) room += c->ops.writable(c->ctx, c->buffers[c->nbuffers - ++k]);
         if (c->nbuffers == 0 || (merge && room < len && c->nbuffers < NETD_VZ_QUEUE)) {
-            *full = true;
+            c->full = true;
             break;
         }
         ring_done(r);
         any = true;
         if (id >= c->rxSlots) continue;
         if (len > HEADER && len <= NETD_VZ_SLOT && len <= room) {
-            c->large |= len >= LARGE;
             uint8_t *from = c->shared + NETD_VZ_SLOTS + (size_t)id * NETD_VZ_SLOT;
             uint16_t bufs = (uint16_t)k;
             memcpy(from + 10, &bufs, sizeof bufs);
@@ -726,7 +723,6 @@ static bool takePackets(struct netd_vz_card *c) {
             p->done = true;
             continue;
         }
-        c->large |= total >= LARGE;
         table[n - 1].flags = 0;
         r->desc[id] = (struct desc){NETD_VZ_SHARED + NETD_VZ_TABLES + (uint64_t)id * NETD_VZ_PARTS * sizeof(struct desc),
                                     (uint32_t)(n * sizeof(struct desc)), INDIRECT, 0};
@@ -945,27 +941,21 @@ static bool toGuestLocal(struct netd_vz_card *c) {
         if (!findReceiveQueue(c)) return false;
         offerBuffers(c);
     }
-    if (c->rx == NOT_FOUND) {
-        bool full;
-        return toGuest(c, &full);
-    }
+    if (c->rx == NOT_FOUND) return toGuest(c);
     struct ring *r = &c->ring[RXQ];
     uint16_t size = c->sizes[RXQ];
     uint16_t n = (uint16_t)(atomic_load_explicit(&r->used[1], memory_order_acquire) - r->seen);
     if (n == 0) return lend(c, false);
     if (n > c->nlent) return broken(c, "netd used more than it had");
     uint32_t lens[NETD_VZ_QUEUE], id;
-    size_t total = 0;
     uint16_t first = c->rxAt, at = first;
     for (uint16_t i = 0; i < n; i++, at = (uint16_t)((at + 1) % size)) {
         ring_used(r, &id, &lens[i]);
         ring_done(r);
         if (id != at || lens[i] > c->lent[at].len) return broken(c, "netd used the wrong buffer");
-        total += lens[i];
         if (i + 1 < n) c->rxRing[at].flags = c->lent[at].flags | NEXT;
         else c->rxRing[at].id = c->lent[first].id;
     }
-    c->large |= total >= LARGE;
     atomic_thread_fence(memory_order_seq_cst);
     void *e = next(c, RXQ);
     if (!e) return broken(c, "buffers vanished");
@@ -1002,8 +992,9 @@ static bool work(struct netd_vz_card *c, bool sleep) {
     if (!c->broken) any |= toGuestLocal(c);
     if (sleep && !c->broken) {
         if (c->rx == FOUND) any |= lend(c, true);
-        // Other guests' threads fill buffers too.
-        any |= ring_ask(&c->ring[RXQ]);
+        // Other guests' threads fill buffers too. Without buffers, the guest
+        // notifies of new ones.
+        any |= ring_ask(&c->ring[RXQ]) && !c->full;
     }
     if (c->broken) {
         c->up = false;
@@ -1017,7 +1008,7 @@ static bool work(struct netd_vz_card *c, bool sleep) {
 
 // Nobody to send them to.
 static void discard(struct netd_vz_card *c) {
-    if (c->rings && (c->tx == NEW || c->tx == CHECKING)) return; // the search needs them
+    if (c->tx == NEW || c->tx == CHECKING) return; // the search needs them
     for (void *e; (e = next(c, TXQ));) {
         for (bool more = c->tx == FOUND; more;) {
             more = c->txRing[c->txPeek].flags & NEXT;
@@ -1038,28 +1029,19 @@ static void turn(struct netd_vz_card *c) {
     c->turning = true;
     uint64_t start = now(), last = start, t = start;
     for (bool more = true; more;) {
-        bool full = false, any;
-        if (c->rings) {
-            any = work(c, false);
-        } else {
-            any = fromGuest(c);
-            any |= toGuest(c, &full);
-        }
+        bool any = work(c, false);
         if (c->sock < 0) break;
         t = now();
         if (any) last = t;
-        if (c->large) c->bulk = t, c->large = false;
         if (t - start > TURN_NS) {
             // Lets the framework have its say.
             dispatch_async(c->queue, ^{ turn(c); });
             break;
         }
-        if (t - last > (t - c->bulk < BULK_NS ? BULK_SPIN_NS : SPIN_NS)) {
-            // The guest notifies of new buffers and packets by itself.
-            more = c->rings && work(c, true);
+        if (t - last > SPIN_NS) {
+            more = work(c, true);
             if (c->sock < 0) break;
             more |= ring_ask(&c->ring[TXQ]);
-            more |= ring_ask(&c->ring[RXQ]) && !full;
             last = more ? t : last;
         }
     }

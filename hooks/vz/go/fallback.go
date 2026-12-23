@@ -13,7 +13,7 @@ import (
 // fallback serves devices through the functions of vz alone. These are what
 // the library then needs of the framework; see hooks/vz/netd_vz_core.h.
 type fallback struct {
-	newCard  func(path string, rings bool, ops *[9]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
+	newCard  func(path string, ops *[9]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
 	started  func(card unsafe.Pointer, features uint64, rx, tx uint16)
 	stopped  func(card unsafe.Pointer)
 	notified func(card unsafe.Pointer)
@@ -60,7 +60,7 @@ func (c *card) serve() {
 	id := last
 	newCards.Unlock()
 	cards.Store(id, c)
-	c.native = c.lib.newCard(c.socket, true, ops(), id, 0)
+	c.native = c.lib.newCard(c.socket, ops(), id, 0)
 }
 
 // The rest of vz.CustomVirtioDeviceDelegate.

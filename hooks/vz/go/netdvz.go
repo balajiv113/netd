@@ -18,9 +18,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
-	"sync"
 	"unsafe"
 
 	"github.com/Code-Hex/vz/v4"
@@ -28,19 +26,16 @@ import (
 )
 
 // abi is what NETD_VZ_ABI in hooks/vz/netd_vz.h has to be.
-const abi = 3
+const abi = 4
 
 // Library is libnetdvz.dylib.
 type Library struct {
-	mu       sync.Mutex
-	embedded []string // sockets of the netd in this program
-
 	start     func(options string) *byte
 	forward   func(spec string) *byte
 	unforward func(address string) *byte
-	features  func(local bool) uint32
+	features  func() uint32
 	config    func(mac, config *byte)
-	attach    func(device unsafe.Pointer, path string, local bool) bool
+	attach    func(device unsafe.Pointer, path string) bool
 	fallback
 }
 
@@ -82,24 +77,14 @@ func (l *Library) Start(options ...string) error {
 		return errors.New("netdvz: every option needs a value")
 	}
 	var lines strings.Builder
-	var sockets []string
 	for i := 0; i < len(options); i += 2 {
 		name, value := options[i], options[i+1]
 		if strings.ContainsAny(name+value, "\n\r\x00") {
 			return errors.New("netdvz: bad character in an option")
 		}
-		if name == "--net-vz" {
-			sockets = append(sockets, value)
-		}
 		lines.WriteString(name + " " + value + "\n")
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if err := failure(l.start(lines.String())); err != nil {
-		return err
-	}
-	l.embedded = sockets
-	return nil
+	return failure(l.start(lines.String()))
 }
 
 // failure is what one of netd's functions returned.
@@ -140,9 +125,7 @@ func (l *Library) NewDevice(socket string, mac net.HardwareAddr) (*vz.CustomVirt
 	if len(socket) == 0 || len(socket) > 103 {
 		return nil, errors.New("netdvz: the socket's path has to have 1 to 103 bytes")
 	}
-	l.mu.Lock()
-	c := &card{lib: l, socket: socket, embedded: slices.Contains(l.embedded, socket)}
-	l.mu.Unlock()
+	c := &card{lib: l, socket: socket}
 	provider, err := vz.NewCustomVirtioDeviceDelegateProvider(c)
 	if err != nil {
 		return nil, err
@@ -156,7 +139,7 @@ func (l *Library) NewDevice(socket string, mac net.HardwareAddr) (*vz.CustomVirt
 	}
 	features := func(d *vz.CustomVirtioDeviceConfiguration) error {
 		f := d.OptionalFeatures()
-		f.Subset0 |= l.features(c.embedded || !c.direct)
+		f.Subset0 |= l.features()
 		return vz.WithCustomVirtioOptionalFeatures(f)(d)
 	}
 	// Two queues, of a network card (1), as PCI class 2, network, Ethernet.
@@ -187,17 +170,16 @@ func native(o any) unsafe.Pointer {
 // card is the delegate of a device until the library takes it over, or for good
 // if that is not possible.
 type card struct {
-	lib      *Library
-	socket   string
-	embedded bool
-	direct   bool // expect to serve the device natively
+	lib    *Library
+	socket string
+	direct bool // expect to serve the device natively
 	served
 }
 
 // DidCreateDevice implements vz.CustomVirtioDeviceDelegate.
 func (c *card) DidCreateDevice(_ vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
 	if p := native(d); c.direct && p != nil {
-		ok := c.lib.attach(p, c.socket, c.embedded)
+		ok := c.lib.attach(p, c.socket)
 		runtime.KeepAlive(d)
 		if ok {
 			return // the last event that comes here
