@@ -5,13 +5,11 @@ package netd
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"runtime"
 	"syscall"
 )
 
-// Card is a VM's network card for a QEMU that is yet to be started. Most
-// programs want StartQEMU.
+// Card is a VM's network card for a QEMU that the program is about to start.
 type Card struct {
 	VM VM
 	// File is the connection to netd, which QEMU has to inherit. Close it here
@@ -22,7 +20,18 @@ type Card struct {
 
 // NewCard adds a VM that runs with QEMU, of any released version from 7.2 on.
 // memoryMB has to be the VM's memory size (-m), which QEMU on Linux shares with
-// netd. If that is not wanted, set the VM's Link to Stream.
+// netd. If that is not wanted, set the VM's Link to Stream. Without a MAC
+// address the VM gets a random one.
+//
+// Starting QEMU is up to the program:
+//
+//	card, err := n.NewCard(netd.VM{Name: "web"}, 2048)
+//	cmd := exec.Command("qemu-system-x86_64", append(args, card.Args(3)...)...)
+//	cmd.ExtraFiles = []*os.File{card.File}
+//	err = cmd.Start()
+//	card.File.Close()
+//
+// The VM is removed when QEMU ends.
 func (n *Network) NewCard(vm VM, memoryMB int) (*Card, error) {
 	if vm.Link == "" {
 		vm.Link = Stream
@@ -103,24 +112,4 @@ func (c *Card) Args(fd int) []string {
 	default:
 		return []string{"-netdev", fmt.Sprintf("stream,id=%s,addr.type=fd,addr.str=%d", id, fd), "-device", device + ",rx_queue_size=1024"}
 	}
-}
-
-// StartQEMU adds a VM and starts its QEMU, a command that has all options but
-// those for the network. memoryMB has to be the VM's memory size (-m); see
-// NewCard. The VM is removed when QEMU ends.
-//
-// If the VM shall have a certain MAC address, set it; otherwise it gets a new
-// one.
-func (n *Network) StartQEMU(cmd *exec.Cmd, vm VM, memoryMB int) (VM, error) {
-	c, err := n.NewCard(vm, memoryMB)
-	if err != nil {
-		return VM{}, err
-	}
-	defer c.File.Close()
-	cmd.Args = append(cmd.Args, c.Args(3+len(cmd.ExtraFiles))...)
-	cmd.ExtraFiles = append(cmd.ExtraFiles, c.File)
-	if err := cmd.Start(); err != nil {
-		return VM{}, err
-	}
-	return c.VM, nil
 }

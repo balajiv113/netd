@@ -193,8 +193,13 @@ func TestQEMU(t *testing.T) {
 	for i, link := range kinds {
 		name := string(rune('a' + i))
 		cmd := qemu(t, kernel, initrd)
-		vm, err := n.StartQEMU(cmd, VM{Name: name, Link: link}, 512)
+		card, err := n.NewCard(VM{Name: name, Link: link}, 512)
 		check(t, err)
+		cmd.Args = append(cmd.Args, card.Args(3)...)
+		cmd.ExtraFiles = []*os.File{card.File}
+		check(t, cmd.Start())
+		check(t, card.File.Close())
+		vm := card.VM
 		ended := make(chan struct{})
 		go func() { _ = cmd.Wait(); close(ended) }()
 		defer func() {

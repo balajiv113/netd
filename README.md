@@ -100,11 +100,16 @@ n, err := netd.Spawn(netd.Options{})   // a netd of its own, which ends with you
 defer n.Close()
 ```
 
-**QEMU**, on Linux and macOS. The package adds the fastest options for the system:
+**QEMU**, on Linux and macOS. The package gives you the fastest arguments for the
+system, and your program starts QEMU:
 
 ```go
-cmd := exec.Command("qemu-system-x86_64", "-m", "2048", ...)   // all but the network
-vm, err := n.StartQEMU(cmd, netd.VM{Name: "web"}, 2048)        // 2048: the same as -m
+card, err := n.NewCard(netd.VM{Name: "web"}, 2048)   // 2048: the same as -m
+
+cmd := exec.Command("qemu-system-x86_64", append(args, card.Args(3)...)...)
+cmd.ExtraFiles = []*os.File{card.File}               // the connection, as descriptor 3
+err = cmd.Start()
+card.File.Close()                                    // the VM is removed when QEMU ends
 ```
 
 **Code-Hex/vz**, on macOS 27:

@@ -7,8 +7,7 @@
 //	n, err := netd.Spawn(netd.Options{})
 //	defer n.Close()
 //
-//	cmd := exec.Command("qemu-system-x86_64", "-m", "2048", ...)
-//	vm, err := n.StartQEMU(cmd, netd.VM{Name: "web"}, 2048)
+//	card, err := n.NewCard(netd.VM{Name: "web"}, 2048) // card.Args are for QEMU
 //	host, err := n.Forward("127.0.0.1:8080", "web", 80)
 //
 // Virtual machines of github.com/Code-Hex/vz get their cards from the package
