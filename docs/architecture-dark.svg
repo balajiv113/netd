@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="On each host, one netd connects all VMs with each other, the host and the internet">
+<defs><linearGradient id="g" x1="0" x2="1"><stop stop-color="#1158c7"/><stop offset="1" stop-color="#7346c9"/></linearGradient></defs>
+<rect x="4" y="4" width="588" height="552" rx="20" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+<text x="32" y="46" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="start">macOS host</text>
+<rect x="32" y="70" width="168" height="92" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="116" y="109" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">VM 1</text>
+<text x="116" y="139" font-size="19" font-weight="400" fill="#9198a1" text-anchor="middle">vz, Go</text>
+<path d="M116 165V267" stroke="#4493f8" stroke-width="2.5"/>
+<path d="M110 172L116 165L122 172" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M110 260L116 267L122 260" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="40.0" y="198" width="152" height="34" rx="17" fill="#122d4f" stroke="#151b23" stroke-width="5"/>
+<text x="116" y="221" font-size="18" font-weight="600" fill="#4493f8" text-anchor="middle">shared memory</text>
+<rect x="214" y="70" width="168" height="92" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="298" y="109" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">VM 2</text>
+<text x="298" y="139" font-size="19" font-weight="400" fill="#9198a1" text-anchor="middle">vz, Swift</text>
+<path d="M298 165V267" stroke="#4493f8" stroke-width="2.5"/>
+<path d="M292 172L298 165L304 172" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M292 260L298 267L304 260" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="222.0" y="198" width="152" height="34" rx="17" fill="#122d4f" stroke="#151b23" stroke-width="5"/>
+<text x="298" y="221" font-size="18" font-weight="600" fill="#4493f8" text-anchor="middle">shared memory</text>
+<rect x="396" y="70" width="168" height="92" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="480" y="109" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">VM 3</text>
+<text x="480" y="139" font-size="19" font-weight="400" fill="#9198a1" text-anchor="middle">QEMU</text>
+<path d="M480 165V267" stroke="#9198a1" stroke-width="2.5" stroke-dasharray="5 5"/>
+<path d="M474 172L480 165L486 172" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M474 260L480 267L486 260" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="419.0" y="198" width="122" height="34" rx="17" fill="#262c36" stroke="#151b23" stroke-width="5"/>
+<text x="480" y="221" font-size="18" font-weight="600" fill="#9198a1" text-anchor="middle">Unix socket</text>
+<rect x="32" y="270" width="532" height="104" rx="18" fill="url(#g)"/>
+<text x="298" y="316" font-size="30" font-weight="700" fill="#ffffff" text-anchor="middle">netd</text>
+<text x="298" y="350" font-size="19" font-weight="400" fill="#ffffff" text-anchor="middle">VM to VM, DHCP, DNS, port forwards</text>
+<path d="M161.5 377V437" stroke="#9198a1" stroke-width="2.5"/>
+<path d="M155.5 384L161.5 377L167.5 384" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M155.5 430L161.5 437L167.5 430" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="32" y="440" width="259" height="88" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="161.5" y="477" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">Host</text>
+<text x="161.5" y="506" font-size="18" font-weight="400" fill="#9198a1" text-anchor="middle">services on this machine</text>
+<path d="M434.5 377V437" stroke="#9198a1" stroke-width="2.5"/>
+<path d="M428.5 384L434.5 377L440.5 384" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M428.5 430L434.5 437L440.5 430" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="305" y="440" width="259" height="88" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="434.5" y="477" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">Internet</text>
+<text x="434.5" y="506" font-size="18" font-weight="400" fill="#9198a1" text-anchor="middle">TCP and UDP, no root</text>
+<rect x="608" y="4" width="588" height="552" rx="20" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+<text x="636" y="46" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="start">Linux host</text>
+<rect x="636" y="70" width="168" height="92" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="720" y="109" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">VM 1</text>
+<text x="720" y="139" font-size="19" font-weight="400" fill="#9198a1" text-anchor="middle">QEMU</text>
+<path d="M720 165V267" stroke="#4493f8" stroke-width="2.5"/>
+<path d="M714 172L720 165L726 172" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M714 260L720 267L726 260" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="644.0" y="198" width="152" height="34" rx="17" fill="#122d4f" stroke="#151b23" stroke-width="5"/>
+<text x="720" y="221" font-size="18" font-weight="600" fill="#4493f8" text-anchor="middle">shared memory</text>
+<rect x="818" y="70" width="168" height="92" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="902" y="109" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">VM 2</text>
+<text x="902" y="139" font-size="19" font-weight="400" fill="#9198a1" text-anchor="middle">QEMU</text>
+<path d="M902 165V267" stroke="#4493f8" stroke-width="2.5"/>
+<path d="M896 172L902 165L908 172" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M896 260L902 267L908 260" fill="none" stroke="#4493f8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="826.0" y="198" width="152" height="34" rx="17" fill="#122d4f" stroke="#151b23" stroke-width="5"/>
+<text x="902" y="221" font-size="18" font-weight="600" fill="#4493f8" text-anchor="middle">shared memory</text>
+<rect x="1000" y="70" width="168" height="92" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="1084" y="109" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">VM 3</text>
+<text x="1084" y="139" font-size="19" font-weight="400" fill="#9198a1" text-anchor="middle">other</text>
+<path d="M1084 165V267" stroke="#9198a1" stroke-width="2.5" stroke-dasharray="5 5"/>
+<path d="M1078 172L1084 165L1090 172" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1078 260L1084 267L1090 260" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1023.0" y="198" width="122" height="34" rx="17" fill="#262c36" stroke="#151b23" stroke-width="5"/>
+<text x="1084" y="221" font-size="18" font-weight="600" fill="#9198a1" text-anchor="middle">Unix socket</text>
+<rect x="636" y="270" width="532" height="104" rx="18" fill="url(#g)"/>
+<text x="902" y="316" font-size="30" font-weight="700" fill="#ffffff" text-anchor="middle">netd</text>
+<text x="902" y="350" font-size="19" font-weight="400" fill="#ffffff" text-anchor="middle">VM to VM, DHCP, DNS, port forwards</text>
+<path d="M765.5 377V437" stroke="#9198a1" stroke-width="2.5"/>
+<path d="M759.5 384L765.5 377L771.5 384" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M759.5 430L765.5 437L771.5 430" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="636" y="440" width="259" height="88" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="765.5" y="477" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">Host</text>
+<text x="765.5" y="506" font-size="18" font-weight="400" fill="#9198a1" text-anchor="middle">services on this machine</text>
+<path d="M1038.5 377V437" stroke="#9198a1" stroke-width="2.5"/>
+<path d="M1032.5 384L1038.5 377L1044.5 384" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1032.5 430L1038.5 437L1044.5 430" fill="none" stroke="#9198a1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="909" y="440" width="259" height="88" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="1038.5" y="477" font-size="22" font-weight="600" fill="#f0f6fc" text-anchor="middle">Internet</text>
+<text x="1038.5" y="506" font-size="18" font-weight="400" fill="#9198a1" text-anchor="middle">TCP and UDP, no root</text>
+</svg>
