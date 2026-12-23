@@ -88,11 +88,9 @@ API_AVAILABLE(macos(27.0)) static void *map(void *ctx, uint64_t start, uint64_t 
     return m.mutableBytes;
 }
 
-API_AVAILABLE(macos(27.0)) static void run(void *ctx, void (*f)(void *), void *arg) { dispatch_sync_f(CARD->_queue, arg, f); }
-
 // The framework does not keep its delegates, so cards are never freed.
 API_AVAILABLE(macos(27.0)) static NetdVzCard *newCard(const char *path, bool rings, dispatch_queue_t queue) {
-    static const struct netd_vz_ops ops = {next, give_back, forget, readable, writable, readElement, writeElement, parts, map, run};
+    static const struct netd_vz_ops ops = {next, give_back, forget, readable, writable, readElement, writeElement, parts, map};
     NetdVzCard *card = [NetdVzCard new];
     card->_queue = queue;
     card->_card = netd_vz_card_new(path, rings, &ops, (void *)CFBridgingRetain(card), (__bridge void *)queue);

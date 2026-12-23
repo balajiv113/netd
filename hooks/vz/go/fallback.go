@@ -13,7 +13,7 @@ import (
 // fallback serves devices through the functions of vz alone. These are what
 // the library then needs of the framework; see hooks/vz/netd_vz_core.h.
 type fallback struct {
-	newCard  func(path string, rings bool, ops *[10]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
+	newCard  func(path string, rings bool, ops *[9]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
 	started  func(card unsafe.Pointer, features uint64, rx, tx uint16)
 	stopped  func(card unsafe.Pointer)
 	notified func(card unsafe.Pointer)
@@ -32,7 +32,6 @@ func (f *fallback) register(h uintptr) {
 // device's queue only.
 type served struct {
 	native   unsafe.Pointer
-	ctx      vz.CustomVirtioContext
 	device   *vz.CustomVirtioDevice
 	queues   [2]*vz.VirtioQueue
 	ram      *vz.GuestMemoryMapping
@@ -43,19 +42,19 @@ type served struct {
 var (
 	cards sync.Map // of *card, by the number that the library has for it
 	last  uintptr
-	ops   = sync.OnceValue(func() *[10]uintptr {
+	ops   = sync.OnceValue(func() *[9]uintptr {
 		// The order is that of netd_vz_ops.
-		return &[10]uintptr{
+		return &[9]uintptr{
 			purego.NewCallback(next), purego.NewCallback(giveBack), purego.NewCallback(forget),
 			purego.NewCallback(readable), purego.NewCallback(writable), purego.NewCallback(read), purego.NewCallback(write),
-			0, purego.NewCallback(mapMemory), purego.NewCallback(run),
+			0, purego.NewCallback(mapMemory),
 		}
 	})
 	newCards sync.Mutex
 )
 
-func (c *card) serve(ctx vz.CustomVirtioContext) {
-	c.ctx = ctx
+// serve is called on the device's queue, which the library remembers.
+func (c *card) serve() {
 	newCards.Lock()
 	last++
 	id := last
@@ -161,11 +160,4 @@ func mapMemory(id uintptr, start, n uint64) uintptr {
 	}
 	c.ram = m
 	return uintptr(m.MutableBytes())
-}
-
-func run(id, f, arg uintptr) {
-	_ = of(id).ctx.RunOnDeviceQueue(func() error {
-		purego.SyscallN(f, arg)
-		return nil
-	})
 }

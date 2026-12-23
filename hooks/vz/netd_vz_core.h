@@ -15,7 +15,7 @@ struct netd_vz_part {
     size_t len;
 };
 
-// All but `run` are called on the device's queue. Queue 0 is for packets to the
+// They are called on the device's queue. Queue 0 is for packets to the
 // guest, 1 for those from it.
 struct netd_vz_ops {
     // The next element of a queue, or NULL. It stays valid until it is given
@@ -34,14 +34,14 @@ struct netd_vz_ops {
     // Where the guest's memory from `start` on is in this program, or NULL. The
     // last address stays valid until the guest stops.
     void *(*map)(void *ctx, uint64_t start, uint64_t len);
-    // Calls f(arg) on the device's queue, and waits.
-    void (*run)(void *ctx, void (*f)(void *), void *arg);
 };
 
 // `path` is the socket of `netd --net-vz`. With `rings` the card uses the
 // guest's queues directly. That is fastest if netd is in this program, and
-// needed if there is no `parts`. `queue` is the device's dispatch queue if it
-// is known, or NULL. Cards are never freed.
+// needed if there is no `parts`. `queue` is the device's dispatch queue, or
+// NULL if this is called on it. The card enters it by itself: a program whose
+// threads wait for the queue in a call of their own may stop them all while one
+// has it, as Go does to collect garbage. Cards are never freed.
 struct netd_vz_card *netd_vz_card_new(const char *path, bool rings, const struct netd_vz_ops *ops, void *ctx, void *queue);
 
 // What the device offers: a network card (1) with two queues.

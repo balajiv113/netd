@@ -146,8 +146,7 @@ struct netd_vz_card {
     char *path;
     struct netd_vz_ops ops;
     void *ctx;
-    dispatch_queue_t queue; // the device's, or if that is out of reach, one for events
-    bool direct;            // it is the device's
+    dispatch_queue_t queue; // the device's
     uint64_t features;      // agreed with the guest
     uint16_t sizes[2];      // of the guest's queues
     bool up; // the guest's driver is ready
@@ -225,14 +224,6 @@ static void forget(struct netd_vz_card *c, void **e) {
     *e = NULL;
 }
 
-static void call(void *block) { ((dispatch_block_t)block)(); }
-
-// Enters the device's queue, from the one for events.
-static void enter(struct netd_vz_card *c, dispatch_block_t f) {
-    if (c->direct) f();
-    else c->ops.run(c->ctx, call, (void *)f);
-}
-
 // MARK: Life cycle
 
 struct netd_vz_card *netd_vz_card_new(const char *path, bool rings, const struct netd_vz_ops *ops, void *ctx, void *queue) {
@@ -240,9 +231,11 @@ struct netd_vz_card *netd_vz_card_new(const char *path, bool rings, const struct
     c->path = strdup(path);
     c->rings = rings;
     c->ops = *ops, c->ctx = ctx;
-    c->direct = queue != NULL;
-    c->queue = queue ?: dispatch_queue_create("netd_vz", DISPATCH_QUEUE_SERIAL);
-    if (queue) dispatch_retain(c->queue);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c->queue = queue ?: dispatch_get_current_queue();
+#pragma clang diagnostic pop
+    dispatch_retain(c->queue);
     c->life = OS_UNFAIR_LOCK_INIT;
     c->sock = -1;
     return c;
@@ -281,16 +274,14 @@ void netd_vz_card_stop(struct netd_vz_card *c) {
 void netd_vz_card_notified(struct netd_vz_card *c) { turn(c); }
 
 void netd_vz_card_resumed(struct netd_vz_card *c) {
-    dispatch_async(c->queue, ^{ enter(c, ^{ turn(c); }); });
+    dispatch_async(c->queue, ^{ turn(c); });
 }
 
 // MARK: Connection to netd
 
 static void retry(struct netd_vz_card *c) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), c->queue, ^{
-        enter(c, ^{
-            if (c->up && c->sock < 0) dial(c);
-        });
+        if (c->up && c->sock < 0) dial(c);
     });
 }
 
@@ -375,9 +366,7 @@ static void dial(struct netd_vz_card *c) {
     // Never waits for netd: its thread may be waiting for this queue.
     c->sockEvents = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)s, 0, c->queue);
     dispatch_source_set_event_handler(c->sockEvents, ^{
-        enter(c, ^{
-            if (session == c->session && c->sock >= 0) hear(c);
-        });
+        if (session == c->session && c->sock >= 0) hear(c);
     });
     dispatch_source_set_cancel_handler(c->sockEvents, ^{ close(s); });
     dispatch_resume(c->sockEvents);
@@ -437,9 +426,7 @@ static bool greet(struct netd_vz_card *c) {
     dispatch_source_set_event_handler(c->callEvents, ^{
         char b[512];
         while (read(call, b, sizeof b) == sizeof b) {}
-        enter(c, ^{
-            if (session == c->session) turn(c);
-        });
+        if (session == c->session) turn(c);
     });
     dispatch_source_set_cancel_handler(c->callEvents, ^{ close(call); });
     dispatch_resume(c->callEvents);
@@ -945,10 +932,8 @@ static bool lend(struct netd_vz_card *c, bool sleep) {
         c->timer = true;
         c->delay = MIN(MAX(2 * c->delay, 100), 10000);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(c->delay * NSEC_PER_USEC)), c->queue, ^{
-            enter(c, ^{
-                c->timer = false;
-                turn(c);
-            });
+            c->timer = false;
+            turn(c);
         });
     }
     return c->nlent > had;
@@ -1102,7 +1087,6 @@ static bool pump(void *card, bool sleep) {
         if (!any) return false;
     }
     __block bool any = false;
-    if (c->direct) dispatch_sync(c->queue, ^{ any = work(c, sleep); });
-    else c->ops.run(c->ctx, call, (void *)^{ any = work(c, sleep); });
+    dispatch_sync(c->queue, ^{ any = work(c, sleep); });
     return any;
 }

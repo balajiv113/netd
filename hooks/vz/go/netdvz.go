@@ -28,7 +28,7 @@ import (
 )
 
 // abi is what NETD_VZ_ABI in hooks/vz/netd_vz.h has to be.
-const abi = 1
+const abi = 2
 
 // Library is libnetdvz.dylib.
 type Library struct {
@@ -170,7 +170,7 @@ type card struct {
 }
 
 // DidCreateDevice implements vz.CustomVirtioDeviceDelegate.
-func (c *card) DidCreateDevice(ctx vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
+func (c *card) DidCreateDevice(_ vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
 	if p := native(d); c.direct && p != nil {
 		ok := c.lib.attach(p, c.socket, c.embedded)
 		runtime.KeepAlive(d)
@@ -178,5 +178,5 @@ func (c *card) DidCreateDevice(ctx vz.CustomVirtioContext, d *vz.CustomVirtioDev
 			return // the last event that comes here
 		}
 	}
-	c.serve(ctx)
+	c.serve()
 }
