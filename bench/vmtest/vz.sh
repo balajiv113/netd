@@ -7,6 +7,7 @@
 # NETD is another build to test.
 # LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
 # LINK=local does so with both guests and netd in one program.
+# With GO=go or another go command, these two use the Go package of hooks/vz.
 # LINK=qemu and LINK=stream boot the guests with QEMU ($QEMU) on `--net-dgram`
 # and `--net-stream`.
 # VCPUS (2) is the size of the guests, APPEND goes to their command line.
@@ -26,9 +27,15 @@ LINK=${LINK:-dgram}
 QEMU=${QEMU:-qemu-system-aarch64}
 case $LINK in hook | local) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
 clang -O2 -Wall -fobjc-arc -c -o "$W/hook.o" "$ROOT/hooks/vz/netd_vz.m"
+clang -O2 -Wall -c -o "$W/core.o" "$ROOT/hooks/vz/netd_vz_core.c"
 cat "$ROOT/hooks/vz/netd_vz.h" "$ROOT/crates/netd/include/netd.h" > "$W/vzguest.h"
-swiftc -O -o "$W/vzguest" -import-objc-header "$W/vzguest.h" "$ROOT/bench/vmtest/vzguest.swift" "$W/hook.o" "$N/libnetd.a"
-codesign -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
+swiftc -O -o "$W/vzguest" -import-objc-header "$W/vzguest.h" "$ROOT/bench/vmtest/vzguest.swift" "$W/hook.o" "$W/core.o" "$N/libnetd.a"
+if [ -n "${GO:-}" ]; then
+  export LIBNETDVZ=$W/libnetdvz.dylib
+  "$ROOT/hooks/vz/build.sh" "$LIBNETDVZ"
+  (cd "$ROOT/hooks/vz/go" && "$GO" build -o "$W/vzguest" ./example)
+fi
+codesign -f -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
 mkdir "$W/www"; echo small-file > "$W/www/small"
 head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5 -q "$W/www/blob")
 PIDS=()

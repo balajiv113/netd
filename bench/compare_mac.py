@@ -177,8 +177,9 @@ def build(w):
     v = ROOT / "bench" / "vmtest" / "vzguest.swift"
     h = ROOT / "hooks" / "vz"
     subprocess.run(["clang", "-O2", "-fobjc-arc", "-c", "-o", w / "hook.o", h / "netd_vz.m"], check=True)
+    subprocess.run(["clang", "-O2", "-c", "-o", w / "core.o", h / "netd_vz_core.c"], check=True)
     (w / "vzguest.h").write_text(f'#include "{h}/netd_vz.h"\n#include "{ROOT}/crates/netd/include/netd.h"\n')
-    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", "-import-objc-header", w / "vzguest.h", v, w / "hook.o", BIN / "libnetd.a"], check=True)
+    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", "-import-objc-header", w / "vzguest.h", v, w / "hook.o", w / "core.o", BIN / "libnetd.a"], check=True)
     subprocess.run(["codesign", "-s", "-", "--entitlements", w / "e.plist", w / "vzguest"], check=True, stderr=subprocess.DEVNULL)
     return w / "vzguest"
 

@@ -433,6 +433,9 @@ impl Piece {
     }
 }
 
+/// What the guest's address is until its first packet.
+const UNKNOWN: Mac = [0xff; 6];
+
 /// Guest address and port, remote address and port.
 type Key = (Ipv4Addr, u16, Ipv4Addr, u16);
 
@@ -470,6 +473,12 @@ struct Tcp {
     our_scale: u8,
     txq: VecDeque<Piece>,
     txq_bytes: usize,
+    /// How much of it was there at the last tick already.
+    old: usize,
+    /// The host is slow to take it: packets are copied until `old` is gone.
+    /// Guests limit what is in the queue, so a connection that nobody reads
+    /// from would keep all others from sending.
+    slow: bool,
     /// A writer thread is at work on the front of `txq`.
     writing: bool,
     /// The socket became writable during that write.
@@ -548,6 +557,8 @@ impl Tcp {
             our_scale: 0,
             txq: VecDeque::new(),
             txq_bytes: 0,
+            old: 0,
+            slow: false,
             writing: false,
             drained: false,
             writable: false,
@@ -783,6 +794,8 @@ impl Tcp {
             stats.tx_full += 1;
         }
         self.txq_bytes -= n;
+        self.old = self.old.saturating_sub(n);
+        self.slow &= self.old > 0;
         while let Some(p) = self.txq.front_mut() {
             if n < p.len {
                 // SAFETY: stays inside the piece.
@@ -830,9 +843,13 @@ impl Tcp {
         Ok(())
     }
 
+    fn holds(&self) -> bool {
+        self.txq.iter().any(|p| p.own.is_none())
+    }
+
     /// Copies guest packets held by the backlog, collecting their descriptors.
     fn unhold(&mut self, done: &mut Vec<(u16, u32)>) {
-        if self.txq.iter().all(|p| p.own.is_some()) {
+        if !self.holds() {
             return;
         }
         let mut data = Vec::with_capacity(self.txq_bytes);
@@ -928,6 +945,8 @@ struct Stats {
     /// them, and writes to host sockets, incl. how often one was full.
     tx_pkts: u64,
     tx_copied: u64,
+    /// Backlogs copied because the host took nothing or little.
+    tx_unheld: u64,
     tx_bytes: u64,
     tx_writes: u64,
     tx_full: u64,
@@ -1099,7 +1118,7 @@ impl Dev {
             tx_signalled: None,
             stopped: false,
             features: 0,
-            guest_mac: [0xff; 6],
+            guest_mac: UNKNOWN,
             mac_warned: false,
             poller,
             waker,
@@ -1123,7 +1142,8 @@ impl Dev {
             no_reserve: knob("NETD_NO_RESERVE", 0) != 0,
             late_irq: knob("NETD_LATE_IRQ", 0) != 0,
             next_tok: 1,
-            next_port: 0,
+            // The guest may still have connections of an earlier netd.
+            next_port: os::random() as u16,
             last_pair: MAX_PAIRS - 1,
             isn: os::random(),
             tcp: HashMap::new(),
@@ -1385,7 +1405,7 @@ impl Dev {
         if self.tick.is_some_and(|t| t.0 == FAST_TICK) {
             return;
         }
-        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && (c.readable || c.unsent() > 0));
+        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && (c.readable || c.unsent() > 0)) || c.holds();
         let want = if !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
             Some(FAST_TICK)
         } else if !self.udp.is_empty() {
@@ -1442,6 +1462,14 @@ impl Dev {
         let now = self.now;
         let mut dead = Vec::new();
         for (&tok, c) in &mut self.tcp {
+            if !c.writing {
+                if c.old > 0 && c.holds() {
+                    c.unhold(&mut self.orphans);
+                    c.slow = true;
+                    self.stats.tx_unheld += 1;
+                }
+                c.old = c.txq_bytes;
+            }
             let waited = now.saturating_duration_since(c.sent_at);
             if c.state == State::Connecting || waited < c.rto {
                 continue;
@@ -1756,6 +1784,12 @@ impl Dev {
             }
             self.guest_mac = src;
             self.port.guest.lock().unwrap().0 = src;
+            for (&tok, c) in &mut self.tcp {
+                if c.state == State::SynSent && c.snd_nxt == c.snd_una {
+                    c.need |= NEED_SYN;
+                    mark(&mut self.work, tok, c);
+                }
+            }
         }
         let dst: Mac = f[..6].try_into().unwrap();
         if dst != OUR_MAC && dst[0] & 1 == 0 {
@@ -2077,7 +2111,16 @@ impl Dev {
             }
             (0, _) | (_, State::Connecting) => return false,
             (f, State::SynSent) => {
-                if f & SYN == 0 || s.ack != c.snd_nxt || c.snd_nxt == c.snd_una {
+                if c.snd_nxt == c.snd_una {
+                    return false;
+                }
+                if s.ack != c.snd_nxt {
+                    // The guest still has a connection of an earlier netd.
+                    // Once that is reset, the repeated SYN gets through.
+                    self.refuse(key, s, len as u32 + u32::from(fin));
+                    return false;
+                }
+                if f & SYN == 0 {
                     return false;
                 }
                 c.syn(s);
@@ -2155,7 +2198,7 @@ impl Dev {
         }
         let mut held = false;
         if len > 0 {
-            if head.is_some() {
+            if head.is_some() && !c.slow {
                 segs_range(segs, off, len, |ptr, len| c.txq.push_back(Piece { ptr, len, head: None, own: None }));
                 c.txq.back_mut().unwrap().head = head;
                 held = true;
@@ -2435,6 +2478,14 @@ impl Dev {
             let seq = c.snd_una;
             if first {
                 c.mac = self.port.guest.lock().unwrap().0; // the guest may have shown up since
+                if c.mac == UNKNOWN {
+                    // It may have been there before netd, and have nothing to
+                    // say. It would ignore a packet for an address not its own.
+                    c.need &= !NEED_SYN;
+                    let ask = wire::arp_request((OUR_MAC, self.lease.gateway), c.key.0);
+                    self.push_frame(ask);
+                    return Ok(true);
+                }
             }
             if !self.send_ctl(tok, rxq, seq, flags, &opts) {
                 return Ok(false);

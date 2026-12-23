@@ -236,6 +236,18 @@ pub fn arp_reply(p: &[u8], us: Mac, ours: impl Fn(Ipv4Addr) -> bool) -> Option<V
     Some(b)
 }
 
+/// Asks who has `ip`.
+pub fn arp_request(us: (Mac, Ipv4Addr), ip: Ipv4Addr) -> Vec<u8> {
+    let mut b = vec![0u8; ETH + 28];
+    eth(&mut b, [0xff; 6], us.0, ETHERTYPE_ARP);
+    let a = &mut b[ETH..];
+    a[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+    a[8..14].copy_from_slice(&us.0);
+    a[14..18].copy_from_slice(&us.1.octets());
+    a[24..28].copy_from_slice(&ip.octets());
+    b
+}
+
 /// Answers an ICMP echo request.
 pub fn echo_reply(macs: (Mac, Mac), ip: &Ip, icmp: &[u8]) -> Option<Vec<u8>> {
     if icmp.len() < 8 || icmp[0] != 8 {

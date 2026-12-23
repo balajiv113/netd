@@ -110,13 +110,37 @@ netd --run /tmp/a.sock -- qemu-system-aarch64 ... \
 QEMU needs no changes for any of this. Its `vhost-user` network backend is not
 part of the macOS builds, so it cannot share the guest's memory there.
 
-`--net-vz` needs a small hook in the program that runs the VM: link
-`hooks/vz/netd_vz.m`, call `netd_vz_device_create(path, mac)` and add the result
-to the VM's `customVirtioDevices`. The hook shares the guest's memory with netd,
-which stays a separate process and can be restarted under a running guest
-(connections break). Uploads are written to host sockets straight from the
-guest's memory; downloads are copied by the hook, as the framework does not
-tell where the guest's receive buffers are.
+`--net-vz` needs a network card of ours in the program that runs the VM. It
+reconnects by itself, so netd can be restarted under a running guest
+(connections break). netd is either of these:
+
+* A process of its own, which also connects guests of different programs. It
+  shares the guest's memory. Uploads are written to host sockets straight from
+  there; downloads are copied by the card, as the framework does not tell where
+  the guest's receive buffers are.
+* A part of the program ([`netd.h`](crates/netd/include/netd.h)), which is
+  faster: the card finds the guest's queues in its memory, and netd fills the
+  receive buffers itself. Other programs' guests can still use its sockets. If
+  the program ends, so does the network, and the other way round.
+
+| Program | How |
+|---|---|
+| Go, [Code-Hex/vz](https://github.com/Code-Hex/vz) v4 | package [`hooks/vz/go`](hooks/vz/go/netdvz.go) |
+| Objective-C, Swift | link `hooks/vz/netd_vz.m`, `netd_vz_core.c` and, for netd in the program, `libnetd.a`; add the result of `netd_vz_device_create` or `netd_vz_device_create_local` to the VM's `customVirtioDevices` |
+
+```go
+lib, err := netdvz.Load("libnetdvz.dylib") // made by hooks/vz/build.sh
+err = lib.Start("--net-vz", "/tmp/a.sock") // or run netd by itself
+card, err := lib.NewDevice("/tmp/a.sock", mac)
+config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(card))
+```
+
+The package needs neither cgo nor changes to vz. Packets do not pass through Go:
+vz creates the device, and the library takes it over. For that the package looks
+up the native object in private fields of vz. Should they change, it uses vz's
+public functions instead, at two thirds of the speed or more. `hooks/vz/go/example`
+is a complete program. With the hardened runtime, the library has to be signed by
+the same team as the program.
 
 The other links cost an extra copy in the hypervisor, and checksums. A vz
 attachment should set `maximumTransmissionUnit` to 65535: the guest learns its
@@ -220,6 +244,14 @@ rounds; all readings are in `bench/baseline/macos-m1.json`:
 | QEMU 11.2, gvproxy, MTU 65520 | 16.8 | 16.6 | 3.5 | 3.7 | 99 | 45 |
 | QEMU 11.2, gvproxy, MTU 1500 | 3.4 | 3.4 | 3.0 | 2.5 | 99 | 45 |
 | QEMU 11.2, slirp | 2.9 | 2.9 | 8.0 | 13.9 | 72 | 2501 |
+
+netd in the same program as the VMs is faster. A single run of
+`bench/vmtest/vz.sh` with the Go package, as Gbit/s:
+
+| | up, 1 stream | up, 4 | down, 1 | down, 4 | guest to guest, 1 | latency µs |
+|---|---|---|---|---|---|---|
+| netd in the program (`LINK=local GO=go`) | 91.6 | 58.9 | 68.2 | 54.3 | 50.5 | 99 |
+| netd by itself (`LINK=hook GO=go`) | 59.3 | 55.6 | 47.4 | 40.6 | 41.1 | 85 |
 
 With gvproxy, the connection test stalls for about a minute. passt does not
 run on macOS, and QEMU's vmnet needs root.

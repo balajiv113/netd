@@ -415,7 +415,9 @@ fn download_to(features: u32, peek_off: bool, bounce: bool, mss: u16, lose_every
     assert_eq!(p.data.len(), data.len());
     assert!(p.data == data);
     let sent = g.dev.stats.rx_bytes as usize;
-    assert!(sent < 3 * data.len(), "{sent} bytes sent for {}", data.len());
+    // This guest drops all that follows a gap, which Linux does not. How much
+    // that is depends on the host's socket buffers, which are larger on macOS.
+    assert!(sent < 4 * data.len(), "{sent} bytes sent for {}", data.len());
     p.send(&mut g, FIN | ACK, &[], &[]);
     g.until(|g| g.dev.tcp.is_empty().then_some(()));
     writer.join().unwrap();
@@ -458,7 +460,7 @@ fn full_socket_holds_packets_and_closes_the_window() {
         // Send until the advertised window closes.
         let mut right = p.seq.wrapping_add(65535);
         let mut sent = Vec::new();
-        let mut quiet = 0;
+        let (mut quiet, mut held) = (0, 0);
         while quiet < 50 {
             for q in g.recv() {
                 let t = q.tcp().0;
@@ -475,14 +477,18 @@ fn full_socket_holds_packets_and_closes_the_window() {
                 quiet += 1;
             }
             g.run();
+            held = held.max(g.dev.held);
             assert!(sent.len() < 64 << 20);
         }
-        assert!(g.dev.held > 0 && g.dev.held <= usize::from(QSIZE) / 2);
+        assert!(held > 0 && held <= usize::from(QSIZE) / 2);
         if stop {
             // All descriptors return with the queue; the data must survive.
             g.dev.stop_vring(TXQ);
             g.run();
             assert_eq!((g.dev.held, g.tx_done), (0, usize::from(g.avail[TXQ])));
+        } else {
+            // Nobody reads, but the guest needs its buffers for others.
+            g.until(|g| (g.dev.held == 0 && g.tx_done == usize::from(g.avail[TXQ])).then_some(()));
         }
         let want = sent.len();
         let reader = std::thread::spawn(move || {
@@ -788,6 +794,13 @@ fn port_reuse_replaces_the_old_connection() {
     drop(l);
 }
 
+/// Netd asks a guest that it has not heard of for its address.
+fn introduce(g: &mut Guest) {
+    let ask = g.until(|g| g.recv().pop()).frame;
+    assert_eq!(ask, wire::arp_request((OUR_MAC, HOST), GUEST));
+    g.send_raw(&wire::arp_reply(&ask[ETH..], GUEST_MAC, |ip| ip == GUEST).unwrap());
+}
+
 #[test]
 fn forwards_reach_the_guest() {
     let (l, port) = listener();
@@ -795,6 +808,7 @@ fn forwards_reach_the_guest() {
     let mut g = Guest::new(ALL, vec![(l, 80)]);
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.write_all(b"hello").unwrap();
+    introduce(&mut g);
     let syn = g.until(|g| g.recv().first().map(|p| p.tcp().0));
     assert_eq!((syn.flags, syn.dport), (SYN, 80));
     let mut p = Peer::new(80, syn.sport);
@@ -809,6 +823,25 @@ fn forwards_reach_the_guest() {
     let mut b = [0; 5];
     s.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"world");
+}
+
+#[test]
+fn a_connection_left_by_an_earlier_netd_is_reset() {
+    let (l, port) = listener();
+    l.set_nonblocking(true).unwrap();
+    let mut g = Guest::new(ALL, vec![(l, 80)]);
+    let _s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    introduce(&mut g);
+    let syn = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+    let mut p = Peer::new(80, syn.sport);
+    // The guest's answer to a SYN in the middle of a connection.
+    p.ack = syn.seq.wrapping_sub(12345);
+    p.send(&mut g, ACK, &[], &[]);
+    let rst = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+    assert_eq!((rst.flags, rst.seq), (RST, p.ack));
+    // The next try finds the port free.
+    let again = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+    assert_eq!((again.flags, again.seq), (SYN, syn.seq));
 }
 
 #[test]
