@@ -15,6 +15,11 @@ concurrency:
 permissions:
   contents: read
 
+# With pipefail, unlike the default.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -42,6 +47,16 @@ jobs:
           lscpu | grep "Model name"
           bench/vmtest/vmtest.sh >/dev/null
           SECS=2 bench/vmtest/netvm.sh | tee out.txt
+      - name: Guest for the Mac
+        run: |
+          mkdir guest
+          INITRD_OUT=guest/initrd.gz bench/vmtest/netvm.sh
+          cp ~/.cache/netd-vmtest/x/boot/vmlinuz-*-generic guest/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest
+          path: guest
+          retention-days: 1
       - name: Summary
         if: always()
         run: |
@@ -65,7 +80,12 @@ jobs:
             ~/.cargo/registry
             target
           key: mac-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
-      - run: sw_vers; sysctl machdep.cpu.brand_string kern.hv_support hw.ncpu hw.memsize; xcrun --show-sdk-version; cargo --version; go version
+      - uses: actions/setup-go@v5
+        if: matrix.name == 'arm'
+        with:
+          go-version-file: hooks/vz/go/go.mod
+          cache-dependency-path: hooks/vz/go/go.sum
+      - run: sw_vers; sysctl machdep.cpu.brand_string kern.hv_support hw.ncpu; xcrun --show-sdk-version; cargo --version
       - run: cargo clippy -p netd -p nbench --all-targets -- -D warnings
       - run: cargo test -q -p netd
       - name: Library and Go package
@@ -73,3 +93,36 @@ jobs:
         run: |
           export LIBNETDVZ=$(hooks/vz/build.sh)
           cd hooks/vz/go && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+
+  # GitHub's ARM Macs cannot run VMs, its Intel ones can.
+  mac-intel-vms:
+    needs: linux
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: mac-vms-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: guest
+      - name: Install QEMU
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          cargo build --release -q -p netd -p nbench &
+          brew install -q qemu >/dev/null
+          wait $!
+          qemu-system-x86_64 --version
+      - name: Two guests, functions and speeds
+        run: KERNEL=guest/kernel INITRD=guest/initrd.gz LINK=qemu SECS=2 bench/vmtest/vz.sh | tee out.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### Intel Mac, QEMU, \`--net-dgram\`"; echo '```'; sysctl -n machdep.cpu.brand_string; grep -E "host (up|down|rr|crr)|perf|rr|FAIL|PASS" out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

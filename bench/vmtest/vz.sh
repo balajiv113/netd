@@ -12,6 +12,7 @@
 # and `--net-stream`.
 # VCPUS (2) is the size of the guests, APPEND goes to their command line.
 # KERNEL is an uncompressed arm64 kernel with virtio-pci, -net and -console.
+# On an Intel Mac, only the two with QEMU work, with any x86 kernel.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 : "${KERNEL:?}" "${INITRD:?}"
@@ -24,8 +25,12 @@ cat > "$W/e.plist" <<'EOS'
 <plist version="1.0"><dict><key>com.apple.security.virtualization</key><true/></dict></plist>
 EOS
 LINK=${LINK:-dgram}
-QEMU=${QEMU:-qemu-system-aarch64}
+case $(uname -m) in
+  arm64) QEMU=${QEMU:-qemu-system-aarch64}; M=virt; CON=ttyAMA0 ;;
+  *) QEMU=${QEMU:-qemu-system-x86_64}; M=q35; CON=ttyS0 ;;
+esac
 case $LINK in hook | local) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
+if [ $LINK != qemu ] && [ $LINK != stream ]; then
 clang -O2 -Wall -fobjc-arc -c -o "$W/hook.o" "$ROOT/hooks/vz/netd_vz.m"
 clang -O2 -Wall -c -o "$W/core.o" "$ROOT/hooks/vz/netd_vz_core.c"
 cat "$ROOT/hooks/vz/netd_vz.h" "$ROOT/crates/netd/include/netd.h" > "$W/vzguest.h"
@@ -36,6 +41,7 @@ if [ -n "${GO:-}" ]; then
   (cd "$ROOT/hooks/vz/go" && "$GO" build -o "$W/vzguest" ./example)
 fi
 codesign -f -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
+fi
 mkdir "$W/www"; echo small-file > "$W/www/small"
 head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5 -q "$W/www/blob")
 PIDS=()
@@ -64,9 +70,9 @@ guest() { # role mac
     qemu) dev="-netdev dgram,id=n0,local.type=fd,local.str={fd}" ;;
     stream) dev="-netdev stream,id=n0,addr.type=fd,addr.str={fd}" ;;
   esac
-  [ -z "$dev" ] || exec "$N/netd" --run "$W/$1.sock" -- "$QEMU" -M virt -accel hvf -cpu host -smp "${VCPUS:-2}" -m 1G -nodefaults -nographic -serial stdio \
+  [ -z "$dev" ] || exec "$N/netd" --run "$W/$1.sock" -- "$QEMU" -M $M -accel hvf -cpu host -smp "${VCPUS:-2}" -m 1G -nodefaults -nographic -serial stdio \
     $dev -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,romfile=" \
-    -kernel "$KERNEL" -initrd "$INITRD" -append "console=ttyAMA0 $args" >"$W/$1.log" 2>&1 </dev/null
+    -kernel "$KERNEL" -initrd "$INITRD" -append "console=$CON $args" >"$W/$1.log" 2>&1 </dev/null
   exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 $args" \
     "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" - >"$W/$1.log" 2>&1
 }
