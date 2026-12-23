@@ -6,8 +6,8 @@
   "qemu": "QEMU emulator version 11.2.0",
   "gvproxy": "gvproxy version v0.9.1",
   "iperf3": "iperf 3.22.2 (cJSON 1.7.15)",
-  "netd": "bac956e",
-  "note": "vz-gvproxy was run again after the others: iperf3's server was not ready in time for its down4; vz-netd-local and vz-netd-hook are of a later run, with netd 80c8a1a, in which vz-nat had 73.4/28.2/70.9/29.1",
+  "netd": "eb0610c",
+  "note": "vz-gvproxy was run again after the others: iperf3's server was not ready in time for its down4; vz-netd-local and vz-netd-hook are of a later run, with netd e7fb095, in which vz-nat had 73.4/28.2/70.9/29.1",
   "settings": "3 rounds of 2 s; guests with 2 vCPUs, 1 GiB, Linux; up/down in Gbit/s (iperf3), rr p50 in us, crr per second"
  },
  "median": {
