@@ -28,9 +28,6 @@ on:
         description: "for the stress job: settings to compare, such as NETD_NO_RESERVE=1"
         required: false
         default: ""
-  push:
-    branches: [main]
-    paths: ["crates/**", "bench/**", ".github/workflows/bench.yml"]
 
 jobs:
   test:

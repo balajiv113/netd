@@ -1,0 +1,75 @@
+# Quick checks and speeds for every push. The comparison with other networks
+# takes half an hour and is started by hand: bench.yml.
+name: ci
+
+on:
+  push:
+    paths-ignore: ["**.md", "bench/baseline/**"]
+  pull_request:
+    paths-ignore: ["**.md", "bench/baseline/**"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/netd-vmtest
+            target
+          key: linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null &
+          cargo clippy --all-targets -- -D warnings
+          cargo test -q
+          wait
+      - name: Two guests, functions and speeds
+        run: |
+          # Afterwards: installing QEMU resets the permissions.
+          sudo udevadm settle; sudo chmod 666 /dev/kvm
+          lscpu | grep "Model name"
+          bench/vmtest/vmtest.sh >/dev/null
+          SECS=2 bench/vmtest/netvm.sh | tee out.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### Linux, QEMU, \`--vhost-user-net\`"; echo '```'; lscpu | grep "Model name"; grep -E "perf|rr|FAIL|PASS" out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arm, os: xcode-27 }
+          - { name: intel, os: macos-26-intel }
+    name: mac-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: mac-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      - run: sw_vers; sysctl machdep.cpu.brand_string kern.hv_support hw.ncpu hw.memsize; xcrun --show-sdk-version; cargo --version; go version
+      - run: cargo clippy -p netd -p nbench --all-targets -- -D warnings
+      - run: cargo test -q -p netd
+      - name: Library and Go package
+        if: matrix.name == 'arm'
+        run: |
+          export LIBNETDVZ=$(hooks/vz/build.sh)
+          cd hooks/vz/go && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
