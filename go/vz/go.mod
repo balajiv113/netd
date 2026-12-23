@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/Code-Hex/vz/v4 v4.0.0
+	github.com/balajiv113/netd/go v0.0.0-20261223234822-be091bcfa59f
 	github.com/ebitengine/purego v0.11.3
 )
 
