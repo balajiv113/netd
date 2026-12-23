@@ -171,6 +171,7 @@ impl Link {
     pub fn accept(path: &str, dgram: bool) -> io::Result<Self> {
         let link = if dgram {
             let s = UnixDatagram::bind(path)?;
+            os::no_sigpipe(&s);
             set_buffers(s.as_raw_fd());
             // The first datagram tells who is there; if it is a frame, it
             // stays for later.
@@ -192,6 +193,7 @@ impl Link {
             Link::Dgram(s)
         } else {
             let (s, _) = UnixListener::bind(path)?.accept()?;
+            os::no_sigpipe(&s);
             set_buffers(s.as_raw_fd());
             Link::Stream(s)
         };

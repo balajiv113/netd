@@ -20,6 +20,13 @@ extern "C" {
 // Returns NULL, or what is wrong, which stays valid.
 const char *_Nullable netd_start(const char *_Nonnull options);
 
+// Adds a port forward while netd runs: "127.0.0.1:8080=192.168.5.16:80", or
+// "127.0.0.1:8080=80" for the first guest. Removes the one that listens on
+// "127.0.0.1:8080"; its connections stay. Both return like netd_start and can
+// be called from any thread.
+const char *_Nullable netd_forward(const char *_Nonnull forward);
+const char *_Nullable netd_unforward(const char *_Nonnull address);
+
 #ifdef __cplusplus
 }
 #endif

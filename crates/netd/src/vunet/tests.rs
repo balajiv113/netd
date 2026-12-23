@@ -56,11 +56,11 @@ fn ring(q: usize) -> u64 {
 }
 
 impl Guest {
-    fn new(features: u32, forwards: Forwards) -> Self {
+    fn new(features: u32, forwards: Vec<(TcpListener, u16)>) -> Self {
         Self::on(Net::new([GUEST]), 0, 0, features, forwards)
     }
 
-    fn on(net: Arc<Net>, index: usize, pair: usize, features: u32, forwards: Forwards) -> Self {
+    fn on(net: Arc<Net>, index: usize, pair: usize, features: u32, forwards: Vec<(TcpListener, u16)>) -> Self {
         let cfg = Config {
             gateway: HOST,
             dns: Ipv4Addr::new(192, 168, 5, 3),
@@ -68,7 +68,9 @@ impl Guest {
             aliases: vec![IpAddr::V4(HOST)],
             busy_poll: Duration::ZERO,
         };
-        let mut dev = Dev::new(&cfg, net, index, pair, Arc::new(forwards)).unwrap();
+        let shared = Arc::new(Forwards::default());
+        forwards.into_iter().for_each(|(l, p)| shared.add(l, p).unwrap());
+        let mut dev = Dev::new(&cfg, net, index, pair, shared).unwrap();
         let mem = Arc::new(Mem::anonymous(&[(0, 64 << 20)]).unwrap());
         dev.set_memory(mem.clone());
         dev.set_features(u64::from(features) | 1 << vn::F_EVENT_IDX);
@@ -826,6 +828,28 @@ fn forwards_reach_the_guest() {
 }
 
 #[test]
+fn forwards_come_and_go() {
+    let mut g = Guest::new(ALL, vec![]);
+    let forwards = g.dev.forwards.clone();
+    g.run();
+    let (l, port) = listener();
+    let addr = l.local_addr().unwrap();
+    forwards.add(l, 80).unwrap();
+    let _s = TcpStream::connect(addr).unwrap();
+    introduce(&mut g);
+    let syn = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+    assert_eq!((syn.flags, syn.dport), (SYN, 80));
+    assert!(forwards.remove(addr));
+    assert!(!forwards.remove(addr));
+    assert!(TcpStream::connect(addr).is_err());
+    // The port is free at once; what was accepted before stays.
+    forwards.add(TcpListener::bind(("127.0.0.1", port)).unwrap(), 81).unwrap();
+    assert_eq!(g.dev.tcp.len(), 1);
+    let _t = TcpStream::connect(addr).unwrap();
+    g.until(|g| g.recv().iter().any(|p| p.tcp().0.dport == 81).then_some(()));
+}
+
+#[test]
 fn a_connection_left_by_an_earlier_netd_is_reset() {
     let (l, port) = listener();
     l.set_nonblocking(true).unwrap();
@@ -1023,7 +1047,7 @@ fn guests_cannot_take_over_addresses() {
 }
 
 /// Two queue pairs of one guest.
-fn two_queues(forwards: Forwards) -> (Guest, Guest) {
+fn two_queues(forwards: Vec<(TcpListener, u16)>) -> (Guest, Guest) {
     let net = Net::new([GUEST]);
     let mut a = Guest::on(net.clone(), 0, 0, ALL, forwards);
     let mut b = Guest::on(net, 0, 1, ALL, vec![]);

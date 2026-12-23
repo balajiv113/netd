@@ -50,7 +50,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -155,7 +155,46 @@ pub struct Config {
 }
 
 /// Host listeners and the guest port each leads to.
-pub type Forwards = Vec<(TcpListener, u16)>;
+#[derive(Default)]
+pub struct Forwards {
+    list: Mutex<Vec<Arc<Forward>>>,
+    /// The number of the last one that was added.
+    last: AtomicU64,
+    /// The worker that accepts for all, while there is one.
+    waker: Mutex<Option<Arc<Waker>>>,
+}
+
+struct Forward {
+    id: u64,
+    listener: TcpListener,
+    port: u16,
+}
+
+impl Forwards {
+    /// Takes over a listener whose connections go to the guest's port `port`.
+    pub fn add(&self, listener: TcpListener, port: u16) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let mut list = self.list.lock().unwrap();
+        let id = self.last.load(Ordering::SeqCst) + 1;
+        list.push(Arc::new(Forward { id, listener, port }));
+        self.last.store(id, Ordering::SeqCst);
+        drop(list);
+        if let Some(w) = &*self.waker.lock().unwrap() {
+            w.wake();
+        }
+        Ok(())
+    }
+
+    /// Stops listening on `addr`; connections stay. Returns false if there is
+    /// no such forward.
+    pub fn remove(&self, addr: SocketAddr) -> bool {
+        let mut list = self.list.lock().unwrap();
+        let n = list.len();
+        // Closing it also ends the watch.
+        list.retain(|f| f.listener.local_addr().ok() != Some(addr));
+        list.len() < n
+    }
+}
 
 /// How the hypervisor hands over packets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,7 +223,7 @@ pub struct Guest {
     pub attach: Attach,
     pub socket: String,
     pub ip: Ipv4Addr,
-    pub forwards: Forwards,
+    pub forwards: Arc<Forwards>,
 }
 
 /// Netd is a part of the program that runs the guests.
@@ -909,7 +948,7 @@ impl Tcp {
 }
 
 /// A guest's packet on its way to another port, still in its TX buffers.
-struct Forward {
+struct Passing {
     port: usize,
     head: u16,
     segs: Vec<Seg>,
@@ -1016,7 +1055,7 @@ struct Dev {
     /// Connection that is to move there.
     moving: Option<u64>,
     balanced_at: Instant,
-    fwd: VecDeque<Forward>,
+    fwd: VecDeque<Passing>,
     /// When a packet was last passed to another guest or worker.
     fwd_at: Option<Instant>,
 
@@ -1028,7 +1067,8 @@ struct Dev {
     /// Signalled when the guest has added buffers to a queue.
     kicks: [Option<OwnedFd>; 2],
     /// Watching for forwarded connections.
-    listening: bool,
+    /// The last forward that is being watched.
+    listening: u64,
     tx_signalled: Option<u16>,
     /// The TX queue was stopped after processing some packets.
     stopped: bool,
@@ -1093,6 +1133,9 @@ impl Dev {
         let port = net.ports[index].clone();
         let vrings = [(); 2].map(|()| Arc::new(Mutex::new(Vring::default())));
         port.pairs[pair].inbox.reset(Some(waker.clone()));
+        if pair == 0 {
+            *forwards.waker.lock().unwrap() = Some(waker.clone());
+        }
         port.pairs[pair].rx.lock().unwrap().vring = Some(vrings[RXQ].clone());
         Ok(Dev {
             stats: Stats::default(),
@@ -1114,7 +1157,7 @@ impl Dev {
             held: 0,
             vrings,
             kicks: [None, None],
-            listening: false,
+            listening: 0,
             tx_signalled: None,
             stopped: false,
             features: 0,
@@ -1227,12 +1270,14 @@ impl Dev {
         self.handle_events(events);
         let Some(mem) = self.mem.clone() else { return false };
         // The first worker accepts for all.
-        if self.pair == 0 && !std::mem::replace(&mut self.listening, true) {
-            for (i, (l, _)) in self.forwards.clone().iter().enumerate() {
-                if let Err(e) = self.poller.add(l.as_raw_fd(), Watch::Read, LISTENER_BIT | i as u64) {
+        if self.pair == 0 && self.listening != self.forwards.last.load(Ordering::SeqCst) {
+            let list = self.forwards.list.lock().unwrap();
+            for f in list.iter().filter(|f| f.id > self.listening) {
+                if let Err(e) = self.poller.add(f.listener.as_raw_fd(), Watch::Read, LISTENER_BIT | f.id) {
                     eprintln!("netd: forward: {e}");
                 }
             }
+            self.listening = self.forwards.last.load(Ordering::SeqCst);
         }
         let mut sig = self.tx_signalled;
         let vrings = self.vrings.clone();
@@ -1556,7 +1601,7 @@ impl Dev {
             if tok == YIELD_TOK {
                 self.waker.clear();
             } else if tok & LISTENER_BIT != 0 {
-                self.accept_forward((tok & !LISTENER_BIT) as usize);
+                self.accept_forward(tok & !LISTENER_BIT);
             } else if tok & UDP_BIT != 0 {
                 self.udp_readable(tok);
             } else if tok & KICK_BIT != 0 {
@@ -1604,11 +1649,12 @@ impl Dev {
         Ok(tok)
     }
 
-    fn accept_forward(&mut self, idx: usize) {
-        let forwards = self.forwards.clone();
-        let (l, gport) = &forwards[idx];
+    fn accept_forward(&mut self, id: u64) {
+        // It may have been removed since the event.
+        let Some(f) = self.forwards.list.lock().unwrap().iter().find(|f| f.id == id).cloned() else { return };
+        let gport = &f.port;
         loop {
-            let (s, peer) = match l.accept() {
+            let (s, peer) = match f.listener.accept() {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) => {
@@ -1619,6 +1665,7 @@ impl Dev {
             if s.set_nonblocking(true).is_err() || self.tcp.len() >= MAX_TCP {
                 continue;
             }
+            os::no_sigpipe(&s);
             let fd: OwnedFd = s.into();
             set_nodelay(fd.as_raw_fd());
             set_buffers(fd.as_raw_fd(), peer.ip());
@@ -1798,7 +1845,7 @@ impl Dev {
                 self.stats.fwd_dropped += 1;
                 return false;
             }
-            self.fwd.push_back(Forward { port, head, segs: segs.to_vec(), since: self.now });
+            self.fwd.push_back(Passing { port, head, segs: segs.to_vec(), since: self.now });
             return true;
         }
         if dst != OUR_MAC && self.net.ports.len() > 1 && !wire::is_dhcp(&f[..n - VNET]) {
@@ -2824,9 +2871,8 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> std::convert::Infallible {
         for (i, g) in guests.into_iter().enumerate() {
             let (net, cfg) = (&net, &cfg);
             s.spawn(move || {
-                let forwards = Arc::new(g.forwards);
                 loop {
-                    if let Err(e) = serve_once(g.attach, &g.socket, cfg, net, i, forwards.clone()) {
+                    if let Err(e) = serve_once(g.attach, &g.socket, cfg, net, i, g.forwards.clone()) {
                         eprintln!("netd: {}: {e}", g.socket);
                         std::thread::sleep(Duration::from_millis(200));
                     }
@@ -2860,6 +2906,7 @@ fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index:
     // Only one frontend at a time; others are refused until it leaves.
     let run: Box<dyn FnOnce() -> io::Result<()>> = if attach == Attach::Vhost {
         let (qemu, _) = UnixListener::bind(socket)?.accept()?;
+        os::no_sigpipe(&qemu);
         let workers = &workers;
         Box::new(move || vhost::Session::new(workers).run(&qemu))
     } else if attach == Attach::Vz {
@@ -2868,6 +2915,7 @@ fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index:
         #[cfg(target_os = "macos")]
         {
             let (hook, _) = UnixListener::bind(socket)?.accept()?;
+            os::no_sigpipe(&hook);
             let worker = &workers[0];
             Box::new(move || vz::run(&hook, worker))
         }

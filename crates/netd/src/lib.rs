@@ -20,13 +20,13 @@ mod vunet;
 use std::convert::Infallible;
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::exit;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use netd_common::proto::{self, Msg, PROTO_TCP, Request};
@@ -62,6 +62,9 @@ const USAGE: &str = "usage: netd [options]
   --guest-port PORT        vsock port of the guest agent's inbound listener (default 1025)
   --forward ADDR=[IP:]PORT forward host TCP ADDR (e.g. 127.0.0.1:8080) to guest port PORT, with
                            --vhost-user-net of the guest at IP (default: the first)
+  --control PATH           with --vhost-user-net and --net-*: take commands on Unix socket PATH, one per line:
+                           `forward ADDR=[IP:]PORT` as above, and `unforward ADDR`, which leaves connections
+                           alone. The answer to each is OK, or error: and what is wrong
   --host-alias IP          guest-visible address that maps to host loopback (repeatable;
                            default 192.168.5.2 and fd00:5::2)
   --vsock-buf BYTES        vsock credit window for AF_VSOCK sockets (default 4194304)
@@ -83,7 +86,8 @@ struct Config {
     listen_vsock: Vec<u32>,
     guest: Option<GuestPath>,
     guest_port: u32,
-    forwards: Vec<(SocketAddr, Option<Ipv4Addr>, u16)>,
+    forwards: Vec<ForwardSpec>,
+    control: Option<String>,
     aliases: Vec<IpAddr>,
     vsock_buf: u64,
     busy_poll_us: u64,
@@ -105,6 +109,18 @@ fn parse<T: std::str::FromStr>(v: &str, what: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("bad {what}: {v}"))
 }
 
+/// Host address, guest, and its port.
+type ForwardSpec = (SocketAddr, Option<Ipv4Addr>, u16);
+
+fn parse_forward(v: &str) -> Result<ForwardSpec, String> {
+    let (h, g) = v.split_once('=').ok_or("a forward is ADDR=[IP:]PORT")?;
+    let (ip, port) = match g.split_once(':') {
+        Some((ip, port)) => (Some(parse(ip, "guest address")?), port),
+        None => (None, g),
+    };
+    Ok((parse(h, "forward address")?, ip, parse(port, "forward port")?))
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> {
     let mut c = Config {
         vhost_user: None,
@@ -116,6 +132,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
         guest: None,
         guest_port: 1025,
         forwards: vec![],
+        control: None,
         aliases: vec![],
         vsock_buf: 4 << 20,
         busy_poll_us: 50,
@@ -138,14 +155,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
             "--guest-uds" => c.guest = Some(GuestPath::Uds(v)),
             "--guest-vsock" => c.guest = Some(GuestPath::Vsock(parse(&v, "cid")?)),
             "--guest-port" => c.guest_port = parse(&v, "port")?,
-            "--forward" => {
-                let (h, g) = v.split_once('=').ok_or("--forward wants ADDR=PORT")?;
-                let (ip, port) = match g.split_once(':') {
-                    Some((ip, port)) => (Some(parse(ip, "guest address")?), port),
-                    None => (None, g),
-                };
-                c.forwards.push((parse(h, "forward address")?, ip, parse(port, "forward port")?));
-            }
+            "--forward" => c.forwards.push(parse_forward(&v)?),
+            "--control" => c.control = Some(v),
             "--host-alias" => c.aliases.push(parse(&v, "alias")?),
             "--vsock-buf" => c.vsock_buf = parse(&v, "size")?,
             "--busy-poll-us" => c.busy_poll_us = parse(&v, "microseconds")?,
@@ -163,6 +174,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
     }
     if let Some((_, Some(ip), _)) = c.forwards.iter().find(|f| f.1.is_some_and(|ip| guest_index(ip) >= c.vhost_user_net.len())) {
         return Err(format!("--forward: no guest at {ip}"));
+    }
+    if c.control.is_some() && c.vhost_user_net.is_empty() {
+        return Err("--control needs --vhost-user-net or --net-*".into());
     }
     if c.vhost_user.is_some() || !c.vhost_user_net.is_empty() {
         if !c.listen_uds.is_empty() || !c.listen_vsock.is_empty() || c.guest.is_some() {
@@ -273,13 +287,56 @@ fn bind_forwards(cfg: &Config, guest: usize) -> Result<Vec<(TcpListener, u16)>, 
     cfg.forwards
         .iter()
         .filter(|f| f.1.map_or(0, guest_index) == guest)
-        .map(|&(addr, _, gport)| {
-            let l = TcpListener::bind(addr).map_err(|e| format!("forward bind {addr}: {e}"))?;
-            l.set_nonblocking(true).expect("nonblocking listener");
-            eprintln!("netd: forwarding {addr} -> guest port {gport}");
-            Ok((l, gport))
-        })
+        .map(|&(addr, _, gport)| Ok((bind_forward(addr, gport)?, gport)))
         .collect()
+}
+
+fn bind_forward(addr: SocketAddr, gport: u16) -> Result<TcpListener, String> {
+    let l = TcpListener::bind(addr).map_err(|e| format!("forward bind {addr}: {e}"))?;
+    l.set_nonblocking(true).expect("nonblocking listener");
+    eprintln!("netd: forwarding {addr} -> guest port {gport}");
+    Ok(l)
+}
+
+/// Those of each guest, once they are served.
+static FORWARDS: OnceLock<Vec<Arc<vunet::Forwards>>> = OnceLock::new();
+
+fn forward(spec: &str) -> Result<(), String> {
+    let (addr, ip, gport) = parse_forward(spec)?;
+    let guests = FORWARDS.get().ok_or("netd is not running")?;
+    let guest = guests.get(ip.map_or(0, guest_index)).ok_or_else(|| format!("no guest at {}", ip.unwrap()))?;
+    guest.add(bind_forward(addr, gport)?, gport).map_err(|e| format!("forward {addr}: {e}"))
+}
+
+fn unforward(addr: &str) -> Result<(), String> {
+    let addr = parse(addr, "forward address")?;
+    let guests = FORWARDS.get().ok_or("netd is not running")?;
+    if guests.iter().any(|g| g.remove(addr)) { Ok(()) } else { Err(format!("{addr} is not forwarded")) }
+}
+
+/// Serves `--control`.
+fn control(l: UnixListener) {
+    os::block_sigpipe();
+    for s in l.incoming() {
+        let Ok(s) = s else {
+            thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        };
+        os::no_sigpipe(&s);
+        let _ = thread::Builder::new().name("netd-control".into()).spawn(move || -> io::Result<()> {
+            for line in BufReader::new(&s).lines() {
+                let line = line?;
+                let res = match line.trim().split_once(' ') {
+                    Some(("forward", v)) => forward(v.trim()),
+                    Some(("unforward", v)) => unforward(v.trim()),
+                    _ => Err(format!("unknown command {line:?}")),
+                };
+                let answer = res.map_or_else(|e| format!("error: {}\n", e.replace('\n', " ")), |()| "OK\n".into());
+                (&s).write_all(answer.as_bytes())?;
+            }
+            Ok(())
+        });
+    }
 }
 
 fn fail(m: String) -> ! {
@@ -298,10 +355,23 @@ fn vhost_user_net(cfg: &Config) -> Result<impl FnOnce() -> Infallible + Send + '
                 attach: *attach,
                 socket: socket.clone(),
                 ip: Ipv4Addr::from(u32::from(FIRST_GUEST) + i as u32),
-                forwards: bind_forwards(cfg, i)?,
+                forwards: {
+                    let all = vunet::Forwards::default();
+                    for (l, port) in bind_forwards(cfg, i)? {
+                        all.add(l, port).map_err(|e| format!("forward: {e}"))?;
+                    }
+                    Arc::new(all)
+                },
             })
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
+    let commands = match &cfg.control {
+        Some(path) => {
+            let _ = std::fs::remove_file(path);
+            Some(UnixListener::bind(path).map_err(|e| format!("--control {path}: {e}"))?)
+        }
+        None => None,
+    };
     let cfg = vunet::Config {
         gateway: Ipv4Addr::new(192, 168, 5, 2),
         dns: Ipv4Addr::new(192, 168, 5, 3),
@@ -309,6 +379,10 @@ fn vhost_user_net(cfg: &Config) -> Result<impl FnOnce() -> Infallible + Send + '
         aliases: cfg.aliases.clone(),
         busy_poll: std::time::Duration::from_micros(cfg.busy_poll_us),
     };
+    let _ = FORWARDS.set(guests.iter().map(|g| g.forwards.clone()).collect());
+    if let Some(l) = commands {
+        thread::Builder::new().name("netd-control".into()).spawn(move || control(l)).map_err(|e| format!("starting a thread: {e}"))?;
+    }
     Ok(move || vunet::serve(guests, cfg))
 }
 
@@ -332,8 +406,7 @@ fn start(options: &str) -> Result<(), String> {
     let serve = vhost_user_net(&parse_lines(options)?)?;
     vunet::EMBEDDED.store(true, Ordering::SeqCst);
     let main = thread::Builder::new().name("netd".into()).spawn(move || {
-        // All other threads inherit it. A closed connection is an error here,
-        // and must not end the program that we are a part of.
+        // All other threads inherit it.
         os::block_sigpipe();
         serve()
     });
@@ -349,10 +422,32 @@ fn start(options: &str) -> Result<(), String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn netd_start(options: *const libc::c_char) -> *const libc::c_char {
     let options = unsafe { CStr::from_ptr(options) }.to_string_lossy();
-    match start(&options) {
+    answer(start(&options))
+}
+
+fn answer(res: Result<(), String>) -> *const libc::c_char {
+    match res {
         Ok(()) => std::ptr::null(),
         Err(e) => CString::new(e.replace('\0', " ")).unwrap().into_raw(),
     }
+}
+
+/// See include/netd.h.
+///
+/// # Safety
+/// `spec` must be a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netd_forward(spec: *const libc::c_char) -> *const libc::c_char {
+    answer(forward(&unsafe { CStr::from_ptr(spec) }.to_string_lossy()))
+}
+
+/// See include/netd.h.
+///
+/// # Safety
+/// `addr` must be a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netd_unforward(addr: *const libc::c_char) -> *const libc::c_char {
+    answer(unforward(&unsafe { CStr::from_ptr(addr) }.to_string_lossy()))
 }
 
 #[cfg(target_os = "linux")]

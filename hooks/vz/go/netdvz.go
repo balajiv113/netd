@@ -28,17 +28,19 @@ import (
 )
 
 // abi is what NETD_VZ_ABI in hooks/vz/netd_vz.h has to be.
-const abi = 2
+const abi = 3
 
 // Library is libnetdvz.dylib.
 type Library struct {
 	mu       sync.Mutex
 	embedded []string // sockets of the netd in this program
 
-	start    func(options string) *byte
-	features func(local bool) uint32
-	config   func(mac, config *byte)
-	attach   func(device unsafe.Pointer, path string, local bool) bool
+	start     func(options string) *byte
+	forward   func(spec string) *byte
+	unforward func(address string) *byte
+	features  func(local bool) uint32
+	config    func(mac, config *byte)
+	attach    func(device unsafe.Pointer, path string, local bool) bool
 	fallback
 }
 
@@ -59,6 +61,8 @@ func Load(path string) (*Library, error) {
 	}
 	l := &Library{}
 	purego.RegisterLibFunc(&l.start, h, "netd_start")
+	purego.RegisterLibFunc(&l.forward, h, "netd_forward")
+	purego.RegisterLibFunc(&l.unforward, h, "netd_unforward")
 	purego.RegisterLibFunc(&l.features, h, "netd_vz_device_features")
 	purego.RegisterLibFunc(&l.config, h, "netd_vz_device_config")
 	purego.RegisterLibFunc(&l.attach, h, "netd_vz_device_attach")
@@ -91,15 +95,36 @@ func (l *Library) Start(options ...string) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e := l.start(lines.String()); e != nil {
-		n := 0
-		for *(*byte)(unsafe.Add(unsafe.Pointer(e), n)) != 0 {
-			n++
-		}
-		return errors.New("netd: " + string(unsafe.Slice(e, n)))
+	if err := failure(l.start(lines.String())); err != nil {
+		return err
 	}
 	l.embedded = sockets
 	return nil
+}
+
+// failure is what one of netd's functions returned.
+func failure(e *byte) error {
+	if e == nil {
+		return nil
+	}
+	n := 0
+	for *(*byte)(unsafe.Add(unsafe.Pointer(e), n)) != 0 {
+		n++
+	}
+	return errors.New("netd: " + string(unsafe.Slice(e, n)))
+}
+
+// Forward has the netd in this program pass connections to a TCP address of
+// the host, "127.0.0.1:8080", on to a port of a guest, "192.168.5.16:80". A
+// netd outside takes the same as commands on the socket of its option
+// --control.
+func (l *Library) Forward(host, guest string) error {
+	return failure(l.forward(host + "=" + guest))
+}
+
+// Unforward ends that. Connections that were made stay.
+func (l *Library) Unforward(host string) error {
+	return failure(l.unforward(host))
 }
 
 // NewDevice returns a network card for one virtual machine; pass it to

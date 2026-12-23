@@ -180,12 +180,28 @@ pub(crate) fn signal() -> io::Result<(OwnedFd, OwnedFd)> {
         set_nonblocking(fd.as_raw_fd())?;
         cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
     }
+    #[cfg(target_os = "macos")]
+    cvt(unsafe { libc::fcntl(tx.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) })?;
     Ok((rx, tx))
 }
 
-/// Waits for a `signal` and resets it.
-/// For this thread and those that it starts.
+/// A write to a socket whose other end is gone is an error and no more. By
+/// default the system would end the program, which need not be ours; macOS
+/// signals the whole of it, so blocking SIGPIPE in our threads is no help.
+pub(crate) fn no_sigpipe(s: &impl AsRawFd) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let one: libc::c_int = 1;
+        libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const one).cast(), 4);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = s;
+}
+
+/// For all that this thread and those that it starts write. On Linux the
+/// signal goes to the thread.
 pub(crate) fn block_sigpipe() {
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -202,6 +218,7 @@ pub(crate) fn prefer_fast_cores() {
     }
 }
 
+/// Waits for a `signal` and resets it.
 pub(crate) fn wait_signal(fd: RawFd) {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut p, 1, -1) };
@@ -307,6 +324,7 @@ pub(crate) fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
         fd
     };
     set_nodelay(fd.as_raw_fd());
+    no_sigpipe(&fd);
     let r = unsafe { libc::connect(fd.as_raw_fd(), (&ss as *const libc::sockaddr_storage).cast(), len as u32) };
     if r == 0 {
         return Ok((fd, false));
@@ -381,6 +399,33 @@ mod tests {
         let mut v = Vec::new();
         p.wait(&mut v, Some(Duration::from_secs(2)));
         v
+    }
+
+    /// Rust's own programs ignore SIGPIPE, others that netd is a part of do not.
+    #[test]
+    fn closed_peers_do_not_end_the_program() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fd, _) = connect_nb(l.local_addr().unwrap()).unwrap();
+        drop(l.accept().unwrap());
+        let (rx, tx) = signal().unwrap();
+        drop(rx);
+        // SAFETY: the child makes nothing but system calls.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                block_sigpipe();
+                for _ in 0..3 {
+                    libc::write(fd.as_raw_fd(), c"x".as_ptr().cast(), 1);
+                    libc::write(tx.as_raw_fd(), c"12345678".as_ptr().cast(), 8);
+                    libc::usleep(10_000);
+                }
+                libc::_exit(0);
+            }
+            let mut status = -1;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
     }
 
     #[test]

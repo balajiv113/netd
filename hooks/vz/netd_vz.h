@@ -25,7 +25,7 @@ void *_Nullable netd_vz_device_create_local(const char *_Nonnull path, const uin
 // PCI class 2, these optional features in the first word, and this
 // configuration. `local` is as above.
 // NETD_VZ_ABI changes when a function here does.
-#define NETD_VZ_ABI 2
+#define NETD_VZ_ABI 3
 uint32_t netd_vz_abi(void);
 uint32_t netd_vz_device_features(_Bool local);
 void netd_vz_device_config(const uint8_t mac[_Nonnull 6], uint8_t config[_Nonnull 12]);

@@ -51,7 +51,7 @@ if [ -z "${NO_HOST:-}" ]; then
   host "rr $("$N/nbench" rr 127.0.0.1:7000 2000)"
   host "crr $("$N/nbench" crr 127.0.0.1:7000 2)"
 fi
-OPTIONS=($O "$W/a.sock" $O "$W/b.sock" --dns 127.0.0.1:7053 --forward 127.0.0.1:15302=192.168.5.16:7000)
+OPTIONS=($O "$W/a.sock" $O "$W/b.sock" --dns 127.0.0.1:7053 --forward 127.0.0.1:15302=192.168.5.16:7000 --control "$W/control.sock")
 if [ $LINK != local ]; then
   NETD_STATS=1 "${NETD:-$N/netd}" "${OPTIONS[@]}" >"$W/netd.log" 2>&1 & PIDS+=($!)
   for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
@@ -85,6 +85,32 @@ for _ in $(seq "${TIMEOUT:-90}"); do
 done
 [ -z "${ROUNDS:-}" ] || { tr -d '\r' < "$W/a.log" | grep perf; echo "logs: $W"; exit; }
 { ! grep -q DONE "$W/a.log" || host "to guest b $("$N/nbench" up 127.0.0.1:15302 "$SECS")"; } > "$W/fwd.txt" 2>&1 || true
+# A forward that comes and goes while the guests run.
+if grep -q DONE "$W/a.log"; then
+  python3 -I -B - "$W/control.sock" >> "$W/fwd.txt" 2>&1 <<'EOS' || echo "VZ: FAIL control" >> "$W/fwd.txt"
+import socket, sys
+c = socket.socket(socket.AF_UNIX)
+c.connect(sys.argv[1])
+def ask(line):
+    c.sendall(line.encode() + b"\n")
+    return c.recv(999).decode().strip()
+for _ in range(2):
+    assert ask("forward 127.0.0.1:15303=192.168.5.16:7000") == "OK"
+    old = socket.create_connection(("127.0.0.1", 15303), 3)
+    old.sendall(b"R\0\0\0\1x")  # nbench's echo
+    assert old.recv(9) == b"x"
+    assert ask("unforward 127.0.0.1:15303") == "OK"
+    try:
+        socket.create_connection(("127.0.0.1", 15303), 3)
+        raise SystemExit("still listens")
+    except ConnectionRefusedError:
+        pass
+    old.sendall(b"y")  # still there
+    assert old.recv(9) == b"y"
+assert ask("unforward 127.0.0.1:15303") != "OK"
+print("VZ: ok forwards at run time")
+EOS
+fi
 { cat "$W/a.log" "$W/fwd.txt"; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt"
 echo "logs: $W"
 if grep -q DONE "$W/out.txt" && ! grep -qE 'FAIL|error' <(grep -v refused "$W/out.txt" | sed 's/"errors":0//'); then echo "VZ: PASS"; else echo "VZ: FAIL"; exit 1; fi
