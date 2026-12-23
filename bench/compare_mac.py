@@ -85,23 +85,52 @@ def wait_for(what, timeout=20):
     raise RuntimeError("timeout")
 
 
-def servers(procs, w, ip):
+def servers(procs, w, ip, pre=()):
     # iperf3's server has been seen to exit after a test.
-    procs.add(["sh", "-c", 'trap "kill \\$! 2>/dev/null; exit" TERM; while :; do "$0" -s -B "$1" & wait $!; done', IPERF3, ip],
+    procs.add([*pre, "sh", "-c", 'trap "kill \\$! 2>/dev/null; exit" TERM; while :; do "$0" -s -B "$1" & wait $!; done', IPERF3, ip],
               w / "iperf.log")
-    procs.add([BIN / "nbench", "server", f"{ip}:7000"], w / "nbench.log")
+    procs.add([*pre, BIN / "nbench", "server", f"{ip}:7000"], w / "nbench.log")
 
 
-def native(secs):
+def native(secs, pre=()):
     out = {}
     for t in TESTS:
         if t in ("rr", "crr"):
             argv = [BIN / "nbench", t, "127.0.0.1:7000", "5000" if t == "rr" else "2"]
         else:
             argv = [IPERF3, "-c", "127.0.0.1", "-t", str(secs), "-O", "1", "-f", "m", "-P", t[-1]] + ["-R"] * t.startswith("down")
-        lines = subprocess.run(argv, capture_output=True, text=True).stdout.splitlines()
+        lines = subprocess.run([*pre, *argv], capture_output=True, text=True).stdout.splitlines()
         out[t] = value(t, ([x for x in lines if "receiver" in x or "{" in x] or [""])[-1])
     return out
+
+
+def results(log):
+    """What the guest has printed."""
+    text = log.read_text(errors="replace")
+    res = {}
+    for t in TESTS:
+        m = re.search(rf"cmp {t} (.*)", text)
+        res[t] = value(t, m[1]) if m else None
+    if m := re.search(r'cmp crr .*"secs":([\d.]+)', text):
+        res["crr_secs"] = float(m[1])
+    return res
+
+
+def median(runs):
+    return {n: {t: statistics.median(v) if (v := [r[t] for r in rs if r[t] is not None]) else None for t in TESTS}
+            for n, rs in runs.items()}
+
+
+def table(med, notes):
+    base = med.get("native", {})
+    print("| | up1 | down1 | up4 | down4 | rr p50 µs | conn/s | |\n|---|---|---|---|---|---|---|---|")
+    for n, m in med.items():
+        cells = []
+        for t in TESTS:
+            v, b = m[t], base.get(t)
+            share = f" ({v / b:.0%})" if v and b and n != "native" and t not in ("rr", "crr") else ""
+            cells.append("failed" if v is None else f"{v:.1f}{share}" if t not in ("rr", "crr") else f"{v:.0f}")
+        print(f"| {n} | " + " | ".join(cells) + f" | {notes[n]} |")
 
 
 def measure(name, vzguest, secs, crr=True):
@@ -152,13 +181,7 @@ def measure(name, vzguest, secs, crr=True):
             vm.wait(8 * secs + 130)
         except subprocess.TimeoutExpired:
             pass
-        text = log.read_text(errors="replace")
-        res = {}
-        for t in TESTS:
-            m = re.search(rf"cmp {t} (.*)", text)
-            res[t] = value(t, m[1]) if m else None
-        if m := re.search(r'cmp crr .*"secs":([\d.]+)', text):
-            res["crr_secs"] = float(m[1])
+        res = results(log)
         if any(res[t] is None for t in TESTS if crr or t != "crr"):
             print(f"{name}: incomplete, see {w}", file=sys.stderr)
         return res
@@ -205,8 +228,7 @@ def main():
         for n in a.ways:
             runs[n].append(measure(n, vzguest, a.secs, all(r.get("crr_secs", 0) < 10 for r in runs[n])))
             print(f"round {i + 1} {n}: {runs[n][-1]}", file=sys.stderr, flush=True)
-    med = {n: {t: statistics.median(v) if (v := [r[t] for r in rs if r[t] is not None]) else None for t in TESTS}
-           for n, rs in runs.items()}
+    med = median(runs)
     if a.out:
         about = {
             "date": time.strftime("%Y-%m-%d"),
@@ -218,15 +240,7 @@ def main():
             "netd": first_line(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"]),
         }
         Path(a.out).write_text(json.dumps({"about": about, "median": med, "runs": runs}, indent=1) + "\n")
-    base = med.get("native", {})
-    print("| | up1 | down1 | up4 | down4 | rr p50 µs | conn/s | |\n|---|---|---|---|---|---|---|---|")
-    for n, m in med.items():
-        cells = []
-        for t in TESTS:
-            v, b = m[t], base.get(t)
-            share = f" ({v / b:.0%})" if v and b and n != "native" and t not in ("rr", "crr") else ""
-            cells.append("failed" if v is None else f"{v:.1f}{share}" if t not in ("rr", "crr") else f"{v:.0f}")
-        print(f"| {n} | " + " | ".join(cells) + f" | {WAYS[n][4]} |")
+    table(med, {n: w[4] for n, w in WAYS.items()})
 
 
 if __name__ == "__main__":

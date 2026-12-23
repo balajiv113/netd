@@ -40,7 +40,8 @@ export role=$(grep -o 'role=[^ ]*' /proc/cmdline | cut -d= -f2)
 export S=$(grep -o 'secs=[^ ]*' /proc/cmdline | cut -d= -f2)
 say() { echo "NETVM: $role $*"; }
 ip link set lo up; ip link set eth0 up
-udhcpc -i eth0 -q -n -t 5 -T 1 -O mtu -s /dhcp.sh >/tmp/dhcp.log 2>&1 || { say "FAIL dhcp"; cat /tmp/dhcp.log; ip addr; cat /proc/net/dev; poweroff -f; }
+A=$(grep -o 'addr=[^ ]*' /proc/cmdline | cut -d= -f2)
+if [ -n "$A" ]; then ip addr add $A/24 dev eth0; else udhcpc -i eth0 -q -n -t 5 -T 1 -O mtu -s /dhcp.sh >/tmp/dhcp.log 2>&1 || { say "FAIL dhcp"; cat /tmp/dhcp.log; ip addr; cat /proc/net/dev; poweroff -f; }; fi
 grep NETVM /tmp/dhcp.log
 if [ "$role" = b ]; then
   iperf3 -s >/dev/null 2>&1 &

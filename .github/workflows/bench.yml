@@ -3,6 +3,14 @@ name: bench
 on:
   workflow_dispatch:
     inputs:
+      ways:
+        description: "only compare these with bench/compare_linux.py, in a few minutes, e.g. 'native netd netd:queues=1'"
+        required: false
+        default: ""
+      rounds:
+        description: "interleaved rounds of that"
+        required: false
+        default: "3"
       contenders:
         description: "space separated (empty = native + netd, others from the frozen baseline; 'all' = rerun everything)"
         required: false
@@ -30,14 +38,49 @@ on:
         default: ""
 
 jobs:
+  compare:
+    if: ${{ inputs.ways }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/netd-vmtest
+            target
+          key: linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null
+          sudo udevadm settle; sudo chmod 666 /dev/kvm
+          lscpu | grep -E "Model name|Thread|Core|L3"
+          [ -d ~/.cache/netd-vmtest/x ] || bench/vmtest/vmtest.sh >/dev/null
+      - name: Build base ref
+        if: inputs.base_ref != ''
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          git fetch -q --depth 1 origin "$BASE_REF"
+          git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
+          cargo build --release -q -p netd --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --target-dir target/base
+      - name: Compare
+        shell: bash
+        env:
+          WAYS: ${{ inputs.ways }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: python3 bench/compare_linux.py --rounds "$ROUNDS" $WAYS | tee -a "$GITHUB_STEP_SUMMARY"
+
   test:
+    if: ${{ !inputs.ways }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: cargo clippy --all-targets -- -D warnings && cargo test
 
   stress:
-    if: ${{ inputs.stress }}
+    if: ${{ inputs.stress && !inputs.ways }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -52,7 +95,7 @@ jobs:
           for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress }} "$e" bench/vmtest/netvm.sh || r=1; done; test -w /dev/kvm; exit ${r:-0}
 
   linux-kvm:
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.ways }}
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -47,6 +47,8 @@ jobs:
           lscpu | grep "Model name"
           bench/vmtest/vmtest.sh >/dev/null
           SECS=2 bench/vmtest/netvm.sh | tee out.txt
+      - name: Compared with the host and other networks
+        run: python3 bench/compare_linux.py --out compare.json | tee compare.md
       - name: Guest for the Mac
         run: |
           mkdir guest
@@ -60,7 +62,7 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          { echo "### Linux, QEMU, \`--vhost-user-net\`"; echo '```'; lscpu | grep "Model name"; grep -E "perf|rr|FAIL|PASS" out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### Linux, QEMU, \`--vhost-user-net\`"; echo '```'; lscpu | grep "Model name"; grep -E "perf|rr|FAIL|PASS" out.txt; echo '```'; echo; cat compare.md; } >> "$GITHUB_STEP_SUMMARY"
 
   mac:
     strategy:
