@@ -6,7 +6,8 @@
 
 The guest is that of bench/vmtest/netvm.sh, with 2 CPUs. Tests are those of
 compare_mac.py. Rounds are interleaved, as the machines of a CI differ a lot:
-only results of one run can be compared. tap-vhost needs sudo.
+only results of one run can be compared. tap-vhost needs sudo, those of passt
+and gvproxy need $PASST and $GVPROXY.
 
 For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
 --busy-poll-us=0,bin=/path/to/netd
@@ -33,9 +34,18 @@ NOTES = {
     "native": "host loopback, all CPUs",
     "native-2cpu": "host loopback on as many CPUs as the guest has",
     "tap-vhost": "the kernel's own vhost-net; needs root",
+    "passt": "over a socket",
+    "passt-vu": "vhost-user",
+    "gvproxy": "its default MTU, 1500",
+    "gvproxy-jumbo": "MTU 65520, set by hand",
     "slirp": "QEMU's default",
     "netd": "--vhost-user-net",
+    "netd-stream": "--net-stream",
 }
+
+
+def possible(name):
+    return ("passt" not in name or "PASST" in E) and ("gvproxy" not in name or "GVPROXY" in E)
 
 
 def cpu():
@@ -44,7 +54,7 @@ def cpu():
     return sum(v) - v[3] - v[4], sum(v)
 
 
-def measure(name, initrd, secs):
+def measure(name, initrd, secs, crr=True):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
@@ -65,26 +75,42 @@ def measure(name, initrd, secs):
             net, host, more = ["-netdev", f"tap,id=n0,ifname={TAP},script=no,downscript=no,vhost=on"], ip, " addr=172.30.0.2"
         elif kind == "slirp":
             net, host = ["-netdev", "user,id=n0"], "10.0.2.2"
+        elif kind.startswith("passt"):
+            # The guest's router is the host.
+            s, host = w / "p.sock", "router"
+            procs.add([E["PASST"], "-f", "-q", *["--vhost-user"] * (kind == "passt-vu"), "--socket", s], w / "net.log")
+            wait_for(s.exists)
+            net = (["-chardev", f"socket,id=c0,path={s}", "-netdev", "vhost-user,id=n0,chardev=c0"] if kind == "passt-vu"
+                   else ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={s}"])
+        elif kind.startswith("gvproxy"):
+            s, host, mtu = w / "g.sock", "192.168.127.254", 65520 if kind == "gvproxy-jumbo" else 1500
+            procs.add([E["GVPROXY"], "-mtu", mtu, "-ssh-port", "-1", "-listen", f"unix://{w}/api.sock", "-listen-qemu", f"unix://{s}"], w / "net.log")
+            wait_for(s.exists)
+            net, more = ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={s}"], f" mtu={mtu}"
+            dev += f",host_mtu={mtu}"
         else:
             s = w / "a.sock"
             args = [x for k, v in opts.items() if k.startswith("--") for x in (k, v)]
             env = {**E, **{k: v for k, v in opts.items() if k.isupper() or k.startswith("NETD_")}}
-            procs.add([opts.get("bin", BIN / "netd"), "--vhost-user-net", s, *args], w / "net.log", env=env)
+            procs.add([opts.get("bin", BIN / "netd"), "--net-stream" if kind == "netd-stream" else "--vhost-user-net", s, *args], w / "net.log", env=env)
             wait_for(s.exists)
-            net = ["-chardev", f"socket,id=c0,path={s}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={queues}"]
-            dev += ",rx_queue_size=1024,tx_queue_size=1024" + (f",mq=on,vectors={2 * queues + 2}" if queues > 1 else "")
+            if kind == "netd-stream":
+                net = ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={s}"]
+            else:
+                net = ["-chardev", f"socket,id=c0,path={s}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={queues}"]
+                dev += ",rx_queue_size=1024,tx_queue_size=1024" + (f",mq=on,vectors={2 * queues + 2}" if queues > 1 else "")
         log = w / "guest.log"
         vm = procs.add(["qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", vcpus, "-m", "1G",
                         "-object", "memory-backend-memfd,id=mem,size=1G,share=on", "-numa", "node,memdev=mem",
                         "-nodefaults", "-display", "none", "-serial", f"file:{log}", "-no-reboot", *net, "-device", dev,
                         "-kernel", KERNEL, "-initrd", initrd,
-                        "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}"], w / "qemu.log")
+                        "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}{'' if crr else ' nocrr'}"], w / "qemu.log")
         try:
-            vm.wait(8 * secs + 60)
+            vm.wait(8 * secs + 130)
         except subprocess.TimeoutExpired:
             pass
         res = results(log)
-        if any(res[t] is None for t in TESTS):
+        if any(res[t] is None for t in TESTS if crr or t != "crr"):
             print(f"{name}: incomplete\n" + "\n".join(f.read_text(errors="replace")[-600:] for f in w.glob("*.log")), file=sys.stderr)
         return res
     finally:
@@ -95,11 +121,12 @@ def measure(name, initrd, secs):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("ways", nargs="*", default=list(NOTES), metavar="CONTENDER", help=", ".join(NOTES))
+    ap.add_argument("ways", nargs="*", metavar="CONTENDER", help=", ".join(NOTES))
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--secs", type=int, default=2)
     ap.add_argument("--out")
     a = ap.parse_args()
+    a.ways = a.ways or [n for n in NOTES if possible(n)]
     initrd = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")) / "initrd.gz"
     # Builds netd as well.
     subprocess.run([ROOT / "bench" / "vmtest" / "netvm.sh"], env={**E, "INITRD_OUT": str(initrd)}, check=True)
@@ -107,7 +134,7 @@ def main():
     for i in range(a.rounds):
         for n in a.ways:
             b0, t0 = cpu()
-            r = measure(n, initrd, a.secs)
+            r = measure(n, initrd, a.secs, all(r.get("crr_secs", 0) < 10 for r in runs[n]))
             b1, t1 = cpu()
             runs[n].append(r)
             print(f"round {i + 1} {n}: {r} busy {(b1 - b0) / (t1 - t0):.0%}", file=sys.stderr, flush=True)

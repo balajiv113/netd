@@ -30,6 +30,7 @@ if [ ! -f "$C/x/boot/vmlinuz-$KVER-generic" ]; then
   fetch main/l/linux "linux-modules-$KVER-generic"
   fetch main/b/busybox busybox-static
 fi
+[ -z "${FETCH_ONLY:-}" ] || exit 0
 cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=$ROOT/target/release
 R=$W/rootfs; mkdir -p $R/{bin,proc,sys,dev,tmp,mod}

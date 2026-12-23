@@ -1,47 +1,54 @@
+# By hand: netd's variants against other networks, all on one machine per system.
+#   gh workflow run bench -f linux="native netd passt-vu" -f mac=none
 name: bench
 
 on:
   workflow_dispatch:
     inputs:
-      ways:
-        description: "only compare these with bench/compare_linux.py, in a few minutes, e.g. 'native netd netd:queues=1'"
-        required: false
+      linux:
+        description: "Linux: contenders of bench/compare_linux.py, such as 'native netd netd:queues=1 tap-vhost'; empty = all, or none"
         default: ""
+      mac:
+        description: "Mac: contenders of bench/compare_mac.py, such as 'native qemu-netd vz-netd vz-nat'; empty = all that the machine can run, or none"
+        default: ""
+      mac_runner:
+        description: "Mac to use. GitHub's cannot run the vz variants with shared memory; a self-hosted one with macOS 27 can"
+        default: "macos-15-intel"
       rounds:
-        description: "interleaved rounds of that"
-        required: false
+        description: "interleaved rounds"
         default: "3"
-      contenders:
-        description: "space separated (empty = native + netd, others from the frozen baseline; 'all' = rerun everything)"
-        required: false
-        default: ""
       base_ref:
-        description: "git ref built as the 'netd-base' contender, for A/B runs on the same runner"
-        required: false
+        description: "git ref to build as well: target/base/release/netd, for netd:bin=..."
+        default: ""
+      what:
+        description: "compare, or one of the longer runs on Linux"
+        type: choice
+        options: ["compare", "cloud image", "tune", "stress"]
+        default: "compare"
+      contenders:
+        description: "cloud image: contenders of bench/run.py"
         default: ""
       secs:
-        description: "iperf3 seconds per test"
-        required: false
+        description: "cloud image: seconds per test"
         default: "10"
-      tune:
-        description: "run bench/tune.py (settings sweep and profiles) instead of the benchmark"
-        type: boolean
-        required: false
-        default: false
       stress:
-        description: "only repeat this many short downloads on a minimal guest"
-        required: false
-        default: ""
+        description: "stress: number of short downloads"
+        default: "40"
       stress_env:
-        description: "for the stress job: settings to compare, such as NETD_NO_RESERVE=1"
-        required: false
+        description: "stress: settings to compare, such as NETD_NO_RESERVE=1"
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
-  compare:
-    if: ${{ inputs.ways }}
+  linux:
+    if: ${{ inputs.what == 'compare' && inputs.linux != 'none' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -51,12 +58,19 @@ jobs:
             ~/.cache/netd-vmtest
             target
           key: linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
-      - run: |
+      - name: Install the other networks
+        run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null
           sudo udevadm settle; sudo chmod 666 /dev/kvm
-          lscpu | grep -E "Model name|Thread|Core|L3"
-          [ -d ~/.cache/netd-vmtest/x ] || bench/vmtest/vmtest.sh >/dev/null
+          FETCH_ONLY=1 bench/vmtest/vmtest.sh
+          curl -fsSL -o "$RUNNER_TEMP/gvproxy" https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-linux-amd64
+          chmod +x "$RUNNER_TEMP/gvproxy"; echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
+          echo "57130c0ca7f7d26e6980a8065afb097b7081bda81f866c87357b3eb614b8b4e3  $RUNNER_TEMP/gvproxy" | sha256sum -c
+          # Ubuntu's has no vhost-user. It needs user namespaces.
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          git clone -q --depth 1 https://passt.top/passt "$RUNNER_TEMP/passt" && make -s -C "$RUNNER_TEMP/passt" -j4 passt >/dev/null &&
+            echo "PASST=$RUNNER_TEMP/passt/passt" >> "$GITHUB_ENV"
       - name: Build base ref
         if: inputs.base_ref != ''
         env:
@@ -66,21 +80,84 @@ jobs:
           git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
           cargo build --release -q -p netd --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --target-dir target/base
       - name: Compare
-        shell: bash
         env:
-          WAYS: ${{ inputs.ways }}
+          WAYS: ${{ inputs.linux }}
           ROUNDS: ${{ inputs.rounds }}
-        run: python3 bench/compare_linux.py --rounds "$ROUNDS" $WAYS | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
+            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: linux.json
+
+  # The Linux guest that the Mac runs.
+  guest:
+    if: ${{ inputs.what == 'compare' && inputs.mac != 'none' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/netd-vmtest
+            target
+          key: guest-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends iperf3 cpio zstd >/dev/null
+          FETCH_ONLY=1 bench/vmtest/vmtest.sh
+          mkdir guest
+          INITRD_OUT=guest/initrd.gz bench/vmtest/netvm.sh
+          cp ~/.cache/netd-vmtest/x/boot/vmlinuz-*-generic guest/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest
+          path: guest
+          retention-days: 1
+
+  mac:
+    if: ${{ inputs.what == 'compare' && inputs.mac != 'none' }}
+    needs: guest
+    runs-on: ${{ inputs.mac_runner }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: guest
+      - name: Install the other networks
+        run: |
+          [ "$(uname -m)" != x86_64 ] || bench/install-mac.sh
+          curl -fsSL -o "$RUNNER_TEMP/gvproxy" https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-darwin
+          chmod +x "$RUNNER_TEMP/gvproxy"; echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
+      - name: Compare
+        env:
+          WAYS: ${{ inputs.mac }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo
+            KERNEL=guest/kernel INITRD=guest/initrd.gz python3 bench/compare_mac.py --rounds "$ROUNDS" --out mac.json $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: mac.json
 
   test:
-    if: ${{ !inputs.ways }}
+    if: ${{ inputs.what != 'compare' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: cargo clippy --all-targets -- -D warnings && cargo test
 
   stress:
-    if: ${{ inputs.stress && !inputs.ways }}
+    if: ${{ inputs.what == 'stress' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -92,10 +169,10 @@ jobs:
           sudo udevadm settle; sudo chmod 666 /dev/kvm; test -w /dev/kvm
           lscpu | grep "Model name"
           bench/vmtest/vmtest.sh >/dev/null
-          for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress }} "$e" bench/vmtest/netvm.sh || r=1; done; test -w /dev/kvm; exit ${r:-0}
+          for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress || '40' }} "$e" bench/vmtest/netvm.sh || r=1; done; test -w /dev/kvm; exit ${r:-0}
 
   linux-kvm:
-    if: ${{ !inputs.stress && !inputs.ways }}
+    if: ${{ inputs.what == 'cloud image' || inputs.what == 'tune' }}
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -144,9 +221,9 @@ jobs:
           cargo build --release
 
       - name: Build base ref (netd-base)
-        if: github.event.inputs.base_ref != ''
+        if: inputs.base_ref != ''
         env:
-          BASE_REF: ${{ github.event.inputs.base_ref }}
+          BASE_REF: ${{ inputs.base_ref }}
         run: |
           git fetch -q --depth 1 origin "$BASE_REF"
           git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
@@ -169,15 +246,15 @@ jobs:
         run: bench/provision.sh
 
       - name: Tune
-        if: github.event.inputs.tune == 'true'
+        if: inputs.what == 'tune'
         run: |
           sudo apt-get install -y -qq linux-tools-$(uname -r) >/dev/null || true
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           python3 bench/tune.py
 
       - name: Run benchmark
-        if: github.event.inputs.tune != 'true'
-        run: python3 bench/run.py ${{ github.event.inputs.contenders }} --secs ${{ github.event.inputs.secs || '10' }}
+        if: inputs.what != 'tune'
+        run: python3 bench/run.py ${{ inputs.contenders }} --secs ${{ inputs.secs || '10' }}
 
       - name: Upload results
         if: always()

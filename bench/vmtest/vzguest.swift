@@ -35,7 +35,9 @@ func call(_ f: (Int32, UnsafePointer<sockaddr>, socklen_t) -> Int32, _ s: Int32,
 let args = CommandLine.arguments
 let env = ProcessInfo.processInfo.environment
 guard args.count >= 8, args.count % 5 == 3 else { fail("wrong arguments") }
+#if !NO_HOOK
 if let options = env["NETD_OPTIONS"], let e = netd_start(options) { fail("netd: \(String(cString: e))") }
+#endif
 
 func configuration(_ cmdline: String, _ mac: String, _ path: String, _ link: String, _ log: String) -> VZVirtualMachineConfiguration {
     let c = VZVirtualMachineConfiguration()
@@ -46,12 +48,16 @@ func configuration(_ cmdline: String, _ mac: String, _ path: String, _ link: Str
     c.cpuCount = Int(env["VCPUS"] ?? "") ?? 2
     c.memorySize = UInt64(env["MEMORY_MB"] ?? "").map { $0 << 20 } ?? 1 << 30
     if link == "hook" || link == "local" {
+        #if NO_HOOK
+        fail("built without the hook")
+        #else
         let bytes = mac.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard bytes.count == 6 else { fail("bad MAC address") }
         guard #available(macOS 27.0, *), let p = link == "hook" ? netd_vz_device_create(path, bytes) : netd_vz_device_create_local(path, bytes) else {
             fail("the hook needs macOS 27")
         }
         c.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(p).takeRetainedValue()]
+        #endif
     } else {
         let net = VZVirtioNetworkDeviceConfiguration()
         guard let address = VZMACAddress(string: mac) else { fail("bad MAC address") }

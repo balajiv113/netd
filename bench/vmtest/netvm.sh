@@ -30,7 +30,7 @@ cat > "$R/dhcp.sh" <<'EOS'
 [ "$1" = bound ] || exit 0
 M=$(grep -o 'mtu=[^ ]*' /proc/cmdline | cut -d= -f2); mtu=${M:-${mtu:-1500}}
 ip addr add "$ip/24" dev "$interface"; ip link set "$interface" mtu "$mtu"
-ip route add default via "$router"; echo "nameserver $dns" > /etc/resolv.conf
+ip route add default via "$router" dev "$interface" onlink; echo "nameserver $dns" > /etc/resolv.conf
 echo "NETVM: $role lease $ip mtu $mtu dns $dns router $router"
 EOS
 cat > "$R/init" <<'EOS'

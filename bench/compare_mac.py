@@ -4,7 +4,8 @@
   KERNEL=Image INITRD=initrd.gz GVPROXY=gvproxy-darwin IPERF3=iperf3 \\
     python3 bench/compare_mac.py [--rounds 3] [--secs 2] [--out FILE.json] [CONTENDER...]
 
-KERNEL and INITRD are those of bench/vmtest/vz.sh. All contenders boot the same
+KERNEL and INITRD are those of bench/vmtest/vz.sh. Those that need another
+macOS or a program that is not there are left out if none are named. All contenders boot the same
 guest (2 vCPUs, 1 GiB) and reach servers on the host: iperf3 with one and four
 streams each way, and nbench for the latency of 64-byte requests (rr) and for
 connections per second (crr). Rounds are interleaved; the median is reported.
@@ -15,7 +16,9 @@ Nothing needs root, which leaves out QEMU's vmnet.
 import argparse
 import json
 import os
+import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -26,10 +29,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release"
 E = os.environ
-QEMU = E.get("QEMU", "qemu-system-aarch64")
+ARM = os.uname().machine == "arm64"
+QEMU = E.get("QEMU", "qemu-system-aarch64" if ARM else "qemu-system-x86_64")
 IPERF3 = E.get("IPERF3", "iperf3")
 MAC = "52:54:00:00:00:0a"
 TESTS = ["up1", "down1", "up4", "down4", "rr", "crr"]
+
+# Custom devices came with macOS 27.
+CARDS = platform.system() == "Darwin" and int(platform.mac_ver()[0].split(".")[0]) >= 27
 
 # name: hypervisor, network, address of the host in the guest, MTU, note
 WAYS = {
@@ -152,7 +159,7 @@ def measure(name, vzguest, secs, crr=True):
             procs.add([BIN / "netd", net, s], w / "net.log")
         if net not in ("nat", "slirp", "local"):
             wait_for(s.exists)
-        args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0'} rdinit=/init quiet role=a secs={secs} compare={host}{'' if crr else ' nocrr'}"
+        args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0' if ARM else 'ttyS0'} rdinit=/init quiet role=a secs={secs} compare={host}{'' if crr else ' nocrr'}"
         args += f" mtu={mtu}" if mtu else ""
         log = w / "guest.log"
         if hyp == "vz":
@@ -171,7 +178,7 @@ def measure(name, vzguest, secs, crr=True):
                 run = [BIN / "netd", "--run", s, "--"]
                 nd = "stream,id=n0,addr.type=fd,addr.str={fd}" if net == "gvproxy" else "dgram,id=n0,local.type=fd,local.str={fd}"
                 dev += f",host_mtu={mtu}" if mtu else ""
-            vm = procs.add([*run, QEMU, "-M", "virt", "-accel", "hvf", "-cpu", "host", "-smp", "2", "-m", "1G", "-nodefaults",
+            vm = procs.add([*run, QEMU, "-M", "virt" if ARM else "q35", "-accel", "hvf", "-cpu", "host", "-smp", "2", "-m", "1G", "-nodefaults",
                             "-nographic", "-serial", "stdio", "-netdev", nd, "-device", dev, "-kernel", E["KERNEL"],
                             "-initrd", E["INITRD"], "-append", args], log)
         if host == "router":
@@ -192,20 +199,31 @@ def measure(name, vzguest, secs, crr=True):
         procs.stop()
 
 
-def build(w):
+def build(w, vz):
+    """Netd, and a program that runs a guest with vz, if that is wanted."""
     subprocess.run(["cargo", "build", "--release", "-q", "-p", "netd", "-p", "nbench"], cwd=ROOT, check=True,
                    stderr=subprocess.DEVNULL)
+    if not vz:
+        return None
     (w / "e.plist").write_text('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
                                "<key>com.apple.security.virtualization</key><true/></dict></plist>")
     v = ROOT / "bench" / "vmtest" / "vzguest.swift"
     h = ROOT / "hooks" / "vz"
-    subprocess.run(["clang", "-O2", "-fobjc-arc", "-c", "-o", w / "hook.o", h / "netd_vz.m"], check=True)
-    subprocess.run(["clang", "-O2", "-c", "-o", w / "core.o", h / "netd_vz_core.c"], check=True)
-    (w / "vzguest.h").write_text(f'#include "{h}/netd_vz.h"\n#include "{ROOT}/crates/netd/include/netd.h"\n')
-    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", "-import-objc-header", w / "vzguest.h", v, w / "hook.o", w / "core.o", BIN / "libnetd.a"], check=True)
+    how = ["-D", "NO_HOOK"]
+    if CARDS:
+        subprocess.run(["clang", "-O2", "-fobjc-arc", "-c", "-o", w / "hook.o", h / "netd_vz.m"], check=True)
+        subprocess.run(["clang", "-O2", "-c", "-o", w / "core.o", h / "netd_vz_core.c"], check=True)
+        (w / "vzguest.h").write_text(f'#include "{h}/netd_vz.h"\n#include "{ROOT}/crates/netd/include/netd.h"\n')
+        how = ["-import-objc-header", w / "vzguest.h", w / "hook.o", w / "core.o", BIN / "libnetd.a"]
+    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", v, *how], check=True)
     subprocess.run(["codesign", "-s", "-", "--entitlements", w / "e.plist", w / "vzguest"], check=True, stderr=subprocess.DEVNULL)
     return w / "vzguest"
 
+
+def possible(name):
+    hyp, net, *_ = WAYS[name]
+    return ((net not in ("local", "--net-vz") or CARDS) and (net != "gvproxy" or "GVPROXY" in E)
+            and (hyp != "qemu" or shutil.which(QEMU) is not None))
 
 def first_line(argv):
     try:
@@ -217,12 +235,13 @@ def first_line(argv):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("ways", nargs="*", default=list(WAYS), metavar="CONTENDER", help=", ".join(WAYS))
+    ap.add_argument("ways", nargs="*", metavar="CONTENDER", help=", ".join(WAYS))
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--secs", type=int, default=2)
     ap.add_argument("--out")
     a = ap.parse_args()
-    vzguest = build(Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")))
+    a.ways = a.ways or [n for n in WAYS if possible(n)]
+    vzguest = build(Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")), any(WAYS[n][0] == "vz" for n in a.ways))
     runs = {n: [] for n in a.ways}
     for i in range(a.rounds):
         for n in a.ways:

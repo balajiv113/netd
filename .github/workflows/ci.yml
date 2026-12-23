@@ -1,12 +1,12 @@
-# Quick checks and speeds for every push. The comparison with other networks
-# takes half an hour and is started by hand: bench.yml.
+# For every push, on Linux and on a Mac: build, test, and compare netd with the
+# machine's own loopback. Other networks and variants: bench.yml, by hand.
 name: ci
 
 on:
   push:
-    paths-ignore: ["**.md", "bench/baseline/**"]
+    paths-ignore: ["**.md", "docs/**", "bench/baseline/**"]
   pull_request:
-    paths-ignore: ["**.md", "bench/baseline/**"]
+    paths-ignore: ["**.md", "docs/**", "bench/baseline/**"]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -33,24 +33,42 @@ jobs:
             ~/.cache/netd-vmtest
             target
           key: linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
-      - name: Install QEMU
+      - name: Build and test
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null &
+          { sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null; } &
           cargo clippy --all-targets -- -D warnings
           cargo test -q
-          wait
-      - name: Two guests, functions and speeds
+          cargo build --release -q
+          wait $!
+      - name: Two guests
         run: |
           # Afterwards: installing QEMU resets the permissions.
           sudo udevadm settle; sudo chmod 666 /dev/kvm
-          lscpu | grep "Model name"
           bench/vmtest/vmtest.sh >/dev/null
-          SECS=2 bench/vmtest/netvm.sh | tee out.txt
-      - name: Compared with the host and other networks
-        run: python3 bench/compare_linux.py --out compare.json | tee compare.md
-      - name: Guest for the Mac
+          SECS=1 bench/vmtest/netvm.sh
+      - name: Benchmark against the host's loopback
         run: |
+          { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
+            python3 bench/compare_linux.py native netd; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The Linux guest that the Mac runs.
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/netd-vmtest
+            target
+          key: guest-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends iperf3 cpio zstd >/dev/null
+          FETCH_ONLY=1 bench/vmtest/vmtest.sh
           mkdir guest
           INITRD_OUT=guest/initrd.gz bench/vmtest/netvm.sh
           cp ~/.cache/netd-vmtest/x/boot/vmlinuz-*-generic guest/kernel
@@ -59,20 +77,11 @@ jobs:
           name: guest
           path: guest
           retention-days: 1
-      - name: Summary
-        if: always()
-        run: |
-          { echo "### Linux, QEMU, \`--vhost-user-net\`"; echo '```'; lscpu | grep "Model name"; grep -E "perf|rr|FAIL|PASS" out.txt; echo '```'; echo; cat compare.md; } >> "$GITHUB_STEP_SUMMARY"
 
+  # GitHub's Intel Macs can run VMs.
   mac:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: arm, os: xcode-27 }
-          - { name: intel, os: macos-26-intel }
-    name: mac-${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    needs: guest
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -81,26 +90,29 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: mac-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
-      - uses: actions/setup-go@v5
-        if: matrix.name == 'arm'
+          key: mac-intel-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/download-artifact@v4
         with:
-          go-version-file: hooks/vz/go/go.mod
-          cache-dependency-path: hooks/vz/go/go.sum
-      - run: sw_vers; sysctl machdep.cpu.brand_string kern.hv_support hw.ncpu; xcrun --show-sdk-version; cargo --version
-      - run: cargo clippy -p netd -p nbench --all-targets -- -D warnings
-      - run: cargo test -q -p netd
-      - name: Library and Go package
-        if: matrix.name == 'arm'
+          name: guest
+          path: guest
+      - name: Build and test
         run: |
-          export LIBNETDVZ=$(hooks/vz/build.sh)
-          cd hooks/vz/go && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+          bench/install-mac.sh & B=$!
+          cargo clippy -p netd -p nbench --all-targets -- -D warnings
+          cargo test -q -p netd
+          cargo build --release -q -p netd -p nbench
+          wait $B
+      - name: Two guests
+        run: KERNEL=guest/kernel INITRD=guest/initrd.gz LINK=qemu SECS=1 NO_HOST=1 bench/vmtest/vz.sh
+      - name: Benchmark against the host's loopback
+        run: |
+          { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo
+            KERNEL=guest/kernel INITRD=guest/initrd.gz python3 bench/compare_mac.py --rounds 1 native qemu-netd; } | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # GitHub's ARM Macs cannot run VMs, its Intel ones can.
-  mac-intel-vms:
-    needs: linux
-    runs-on: macos-15-intel
-    timeout-minutes: 10
+  # Its ARM ones cannot, but have macOS 27, which the cards for vz need.
+  mac-arm:
+    runs-on: xcode-27
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -108,36 +120,16 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: mac-vms-${{ hashFiles('Cargo.lock') }}
-      - uses: actions/download-artifact@v4
+          key: mac-arm-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/setup-go@v5
         with:
-          name: guest
-          path: guest
-      # Homebrew has no binaries for Intel Macs anymore, and would compile QEMU
-      # and all it needs. Its last list of packages that has them, with a
-      # Homebrew that takes that list, as in Lima's CI (hack/brew-pin.sh).
-      - name: Install QEMU
-        env:
-          HOMEBREW_NO_INSTALL_FROM_API: 1
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-          BREW: 7.0.19
-          CORE: 4851c1f19466880a685aafb3241e4b20328a0c72 # 2026-08-27, QEMU 11.1.0
+          go-version-file: hooks/vz/go/go.mod
+          cache-dependency-path: hooks/vz/go/go.sum
+      - name: Build and test
         run: |
-          cargo build --release -q -p netd -p nbench & B=$!
-          R=$(brew --repository); T=$R/Library/Taps/homebrew/homebrew-core
-          git -C "$R" fetch -q https://github.com/Homebrew/brew "refs/tags/$BREW:refs/tags/$BREW"
-          git -C "$R" checkout -q "refs/tags/$BREW"
-          rm -rf "$T"; git init -q "$T"
-          git -C "$T" fetch -q --depth=1 https://github.com/Homebrew/homebrew-core "$CORE"
-          git -C "$T" checkout -q -B master FETCH_HEAD
-          brew install qemu >brew.log 2>&1 || { tail -80 brew.log; exit 1; }
-          grep -c Pouring brew.log
-          wait $B
-          qemu-system-x86_64 --version; sysctl kern.hv_support
-      - name: Two guests, functions and speeds
-        run: KERNEL=guest/kernel INITRD=guest/initrd.gz LINK=qemu SECS=2 bench/vmtest/vz.sh | tee out.txt
-      - name: Summary
-        if: always()
+          cargo clippy -p netd -p nbench --all-targets -- -D warnings
+          cargo test -q -p netd
+      - name: Library and Go package
         run: |
-          { echo "### Intel Mac, QEMU, \`--net-dgram\`"; echo '```'; sysctl -n machdep.cpu.brand_string; grep -E "host (up|down|rr|crr)|perf|rr|FAIL|PASS" out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          export LIBNETDVZ=$(hooks/vz/build.sh)
+          cd hooks/vz/go && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
