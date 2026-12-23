@@ -6,8 +6,8 @@
 # With ROUNDS=n one guest measures speeds n times, and nothing else is tested.
 # NETD is another build to test.
 # LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
-# LINK=vhost and LINK=stream boot the guests with QEMU ($QEMU) on
-# `--vhost-user-net` (see hooks/qemu) and `--net-stream`.
+# LINK=qemu and LINK=stream boot the guests with QEMU ($QEMU) on `--net-dgram`
+# and `--net-stream`.
 # VCPUS (2) is the size of the guests, APPEND goes to their command line.
 # KERNEL is an uncompressed arm64 kernel with virtio-pci, -net and -console.
 set -euo pipefail
@@ -23,7 +23,7 @@ cat > "$W/e.plist" <<'EOS'
 EOS
 LINK=${LINK:-dgram}
 QEMU=${QEMU:-qemu-system-aarch64}
-case $LINK in hook) O=--net-vz ;; vhost) O=--vhost-user-net ;; *) O=--net-$LINK ;; esac
+case $LINK in hook) O=--net-vz ;; qemu) O=--net-dgram ;; *) O=--net-$LINK ;; esac
 clang -O2 -Wall -fobjc-arc -c -o "$W/hook.o" "$ROOT/hooks/vz/netd_vz.m"
 swiftc -O -o "$W/vzguest" -import-objc-header "$ROOT/hooks/vz/netd_vz.h" "$ROOT/bench/vmtest/vzguest.swift" "$W/hook.o"
 codesign -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
@@ -46,13 +46,13 @@ NETD_STATS=1 "${NETD:-$N/netd}" $O "$W/a.sock" $O "$W/b.sock" --dns 127.0.0.1:70
   --forward 127.0.0.1:15302=192.168.5.16:7000 >"$W/netd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 guest() { # role mac
-  local args="rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}" dev= tx=256 # the most for other links
+  local args="rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}" dev=
   case $LINK in
-    vhost) dev="-chardev socket,id=c0,path=$W/$1.sock -netdev vhost-user,id=n0,chardev=c0" tx=1024 ;;
-    stream) dev="-netdev stream,id=n0,addr.type=unix,addr.path=$W/$1.sock" ;;
+    qemu) dev="-netdev dgram,id=n0,local.type=fd,local.str={fd}" ;;
+    stream) dev="-netdev stream,id=n0,addr.type=fd,addr.str={fd}" ;;
   esac
-  [ -z "$dev" ] || exec "$QEMU" -M virt,memory-backend=mem -accel hvf -cpu host -smp "${VCPUS:-2}" -m 1G -nodefaults -nographic -serial stdio \
-    -object memory-backend-shm,id=mem,size=1G,share=on $dev -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,tx_queue_size=$tx,romfile=" \
+  [ -z "$dev" ] || exec "$N/netd" --run "$W/$1.sock" -- "$QEMU" -M virt -accel hvf -cpu host -smp "${VCPUS:-2}" -m 1G -nodefaults -nographic -serial stdio \
+    $dev -device "virtio-net-pci,netdev=n0,mac=$2,rx_queue_size=1024,romfile=" \
     -kernel "$KERNEL" -initrd "$INITRD" -append "console=ttyAMA0 $args" >"$W/$1.log" 2>&1 </dev/null
   exec "$W/vzguest" "$KERNEL" "$INITRD" "console=hvc0 $args" \
     "$2" "$W/$1.sock" "$([ $LINK = hook ] && echo hook || echo "$W/$1-vm.sock")" >"$W/$1.log" 2>&1

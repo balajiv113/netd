@@ -34,6 +34,7 @@
 
 mod kept;
 mod link;
+pub(crate) use link::run;
 mod mem;
 mod net;
 mod ring;

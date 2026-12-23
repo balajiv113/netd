@@ -44,6 +44,11 @@ const USAGE: &str = "usage: netd [options]
   --net-dgram PATH         same over a Unix datagram socket, for Apple's Virtualization framework
                            (vfkit: --device virtio-net,unixSocketPath=PATH); macOS only
   --net-vz PATH            same for programs with hooks/vz, which share the guest's memory; faster; macOS 27 only
+  --run PATH -- COMMAND... start COMMAND, a hypervisor, connected to the --net-stream or --net-dgram socket PATH
+                           of a running netd, through a file descriptor that replaces {fd} in its arguments.
+                           Five times faster uploads from QEMU on macOS than if it connects itself
+                           (QEMU: -netdev dgram,id=n0,local.type=fd,local.str={fd}
+                           or -netdev stream,id=n0,addr.type=fd,addr.str={fd})
   --dns ADDR:PORT          with --vhost-user-net: where guest DNS queries go (default: first
                            nameserver in /etc/resolv.conf)
   --guest-cid CID          guest CID for --vhost-user (default 3)
@@ -120,6 +125,17 @@ fn parse_args() -> Config {
         }
         let v = args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
+            "--run" => {
+                if args.next().as_deref() != Some("--") {
+                    die("--run wants PATH -- COMMAND");
+                }
+                let cmd: Vec<_> = args.collect();
+                if cmd.is_empty() {
+                    die("--run wants PATH -- COMMAND");
+                }
+                eprintln!("netd: {}", vunet::run(&v, &cmd));
+                exit(1)
+            }
             "--vhost-user" => c.vhost_user = Some(v),
             "--vhost-user-net" => c.vhost_user_net.push((vunet::Attach::Vhost, v)),
             "--net-stream" => c.vhost_user_net.push((vunet::Attach::Stream, v)),

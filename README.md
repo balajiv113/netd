@@ -85,9 +85,9 @@ guests are on one network.
 | Linux | QEMU | `--vhost-user-net` | tested, fastest |
 | Linux | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested |
 | macOS 27 | Virtualization framework (vz) with [`hooks/vz`](hooks/vz/netd_vz.h) | `--net-vz` | tested with Linux guests |
-| macOS | QEMU 11.2 with [a small patch](hooks/qemu/README.md) | `--vhost-user-net` | tested with Linux guests, fastest on macOS |
 | macOS | Virtualization framework (vz) | `--net-dgram` | tested with Linux guests |
-| macOS | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested with Linux guests |
+| macOS | QEMU 7.2+ `-netdev dgram`, started by `netd --run` | `--net-dgram` | tested with Linux guests |
+| macOS | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested with Linux guests, slower |
 | Windows | QEMU, Hyper-V | | not supported yet |
 
 ```sh
@@ -95,6 +95,20 @@ netd --net-stream /tmp/a.sock
 qemu-system-aarch64 ... -netdev stream,id=n0,addr.type=unix,addr.path=/tmp/a.sock \
   -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a
 ```
+
+On macOS, let netd start QEMU. QEMU leaves the socket's buffers at the system's
+8 KiB, and a guest then uploads at a fifth of the speed. `netd --run` connects a
+socket with large buffers and puts its descriptor in place of `{fd}`:
+
+```sh
+netd --net-dgram /tmp/a.sock
+netd --run /tmp/a.sock -- qemu-system-aarch64 ... \
+  -netdev dgram,id=n0,local.type=fd,local.str={fd} \
+  -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0a
+```
+
+QEMU needs no changes for any of this. Its `vhost-user` network backend is not
+part of the macOS builds, so it cannot share the guest's memory there.
 
 `--net-vz` needs a small hook in the program that runs the VM: link
 `hooks/vz/netd_vz.m`, call `netd_vz_device_create(path, mac)` and add the result

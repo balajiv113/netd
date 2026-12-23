@@ -9,6 +9,8 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering, fence};
 use std::time::Duration;
@@ -413,4 +415,43 @@ pub(super) fn set_buffers(fd: RawFd) {
             size /= 2;
         }
     }
+}
+
+/// Becomes `cmd`, a hypervisor, with a socket connected to netd's `path`;
+/// `{fd}` in its arguments stands for the descriptor. Returns if that fails.
+///
+/// A hypervisor that connects by itself leaves the buffers at the system's
+/// size. On macOS that is 8 KiB, an eighth of a packet, and QEMU waits for
+/// room up to eight times per packet.
+pub(crate) fn run(path: &str, cmd: &[String]) -> io::Error {
+    let connected = || -> io::Result<OwnedFd> {
+        match UnixStream::connect(path) {
+            Ok(s) => Ok(s.into()),
+            Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => {
+                // Needs a name for netd to answer to.
+                let own = format!("{path}-vm");
+                match std::fs::remove_file(&own) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                let s = UnixDatagram::bind(own)?;
+                s.connect(path)?;
+                // Has netd connect its side now, not with the first packet.
+                s.send(VFKIT_MAGIC)?;
+                Ok(s.into())
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let fd = match connected() {
+        Ok(fd) => fd,
+        Err(e) => return io::Error::new(e.kind(), format!("{path}: {e}")),
+    };
+    set_buffers(fd.as_raw_fd());
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+        return io::Error::last_os_error();
+    }
+    let n = fd.as_raw_fd().to_string();
+    let e = Command::new(&cmd[0]).args(cmd[1..].iter().map(|a| a.replace("{fd}", &n))).exec();
+    io::Error::new(e.kind(), format!("{}: {e}", cmd[0]))
 }
