@@ -47,7 +47,8 @@ TAP = "nbtap0"
 ARGS_VCPUS = 2
 NATIVE_CPU_IPERF_PORT = 5202
 NATIVE_CPU_NBENCH_PORT = 7001
-ALL = ["native", "native-cpu", "guest-lo", "tap-vhost", "slirp", "gvproxy", "passt", "passt-vu", "netd", "netd-net"]
+ALL = ["native", "native-cpu", "guest-lo", "tap-vhost", "slirp", "gvproxy", "gvproxy-jumbo", "passt", "passt-vu", "netd",
+       "netd-net", "netd-net-1q", "netd-stream"]
 NETD = ["netd", "netd-net"]
 BASELINE = Path(__file__).resolve().parent / "baseline" / "linux-kvm.json"
 
@@ -268,12 +269,13 @@ class Gvproxy(Contender):
     name = "gvproxy"
     host_ip = "192.168.127.254"
     mtu_note = "1500 (gvproxy default)"
+    mtu = 1500
 
     def start_backend(self):
         for s in ("gv.sock", "gv-api.sock"):
             (W / s).unlink(missing_ok=True)
         self.spawn([os.environ.get("GVPROXY", "gvproxy"), "-listen-qemu", f"unix://{W}/gv.sock",
-                    "-listen", f"unix://{W}/gv-api.sock", "-ssh-port", "-1"], "gvproxy")
+                    "-listen", f"unix://{W}/gv-api.sock", "-ssh-port", "-1", "-mtu", str(self.mtu)], self.name)
         wait_path(W / "gv.sock")
 
     def qemu_net(self):
@@ -287,6 +289,22 @@ class Gvproxy(Contender):
         sh(["curl", "-fsS", "--unix-socket", f"{W}/gv-api.sock", "http://gv/services/forwarder/expose",
             "-X", "POST", "-d", body])
         return "127.0.0.1", FWD_HOST_PORT
+
+
+class GvproxyJumbo(Gvproxy):
+    """gvproxy with the MTU that passt and netd use, set in the guest too."""
+    name = "gvproxy-jumbo"
+    mtu_note = "65520 (set by hand)"
+    mtu = 65520
+
+    def qemu_net(self):
+        n = super().qemu_net()
+        n[-1] += f",host_mtu={self.mtu}"
+        return n
+
+    def guest_setup(self, g):
+        super().guest_setup(g)
+        g.run("for d in /sys/class/net/e*; do ip link set ${d##*/} mtu 65520; done")
 
 
 def default_gw():
@@ -385,13 +403,14 @@ class NetdNet(Contender):
     mtu_note = "65520 (agentless, vhost-user-net, unprivileged)"
     queues = None  # one queue pair per vCPU
     ring = 1024
+    option = "--vhost-user-net"
 
     def start_backend(self):
         socks = [W / "netd-net.sock", W / "netd-net-peer.sock"]
         argv = [self.bin / "netd", "--forward", f"127.0.0.1:{FWD_HOST_PORT}={GUEST_IPERF_PORT}"]
         for s in socks:
             s.unlink(missing_ok=True)
-            argv += ["--vhost-user-net", s]
+            argv += [self.option, s]
         self.spawn(argv + variant_args(self.variant, 1), "netd", env={"NETD_STATS": "1"})
         for s in socks:
             wait_path(s)
@@ -423,6 +442,17 @@ class NetdNet1Q(NetdNet):
     queues = 1
 
 
+class NetdStream(NetdNet):
+    """netd over a plain Unix socket, as gvproxy and passt without vhost-user."""
+    name = "netd-stream"
+    mtu_note = "65520 (agentless, frames over a socket, unprivileged)"
+    option = "--net-stream"
+
+    def net(self, sock, mac):
+        return ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={W}/{sock}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={mac}"]
+
+
 class NetdNetBase(NetdNet1Q):
     """netd-net built from the workflow's base_ref; one queue pair."""
     name = "netd-net-base"
@@ -452,7 +482,7 @@ class GuestLo(Contender):
         raise RuntimeError("not applicable")
 
 
-CLASSES = {c.name: c for c in [TapVhost, Slirp, Gvproxy, Passt, PasstVU, Netd, NetdNet, NetdNet1Q, NetdNetBase, NetdBase, GuestLo]}
+CLASSES = {c.name: c for c in [TapVhost, Slirp, Gvproxy, GvproxyJumbo, Passt, PasstVU, Netd, NetdNet, NetdNet1Q, NetdStream, NetdNetBase, NetdBase, GuestLo]}
 
 
 def iperf_gbps(js):
