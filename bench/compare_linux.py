@@ -54,7 +54,24 @@ def cpu():
     return sum(v) - v[3] - v[4], sum(v)
 
 
-def measure(name, initrd, secs, crr=True):
+def profile(vm, log, out):
+    """What the host's CPUs do during the transfers with four connections."""
+    for after, test in (("down1", "up4"), ("up4", "down4")):
+        while f"cmp {after} " not in log.read_text(errors="replace"):
+            if vm.poll() is not None:
+                return
+            time.sleep(0.05)
+        time.sleep(1)
+        data = out.with_suffix(".data")
+        subprocess.run(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "1999", "-a", "-o", data, "--", "sleep", "1"], stderr=subprocess.DEVNULL)
+        rep = ["sudo", "perf", "report", "-i", data, "--stdio", "-q", "--percent-limit", "0.4", "--sort"]
+        with open(out, "a") as f:
+            for keys in ("comm", "comm,sym"):
+                r = subprocess.run([*rep, keys], capture_output=True, text=True).stdout
+                f.write(f"== {test} {keys}\n" + "\n".join(x for x in r.splitlines() if x.strip() and x[0] != "#") + "\n")
+
+
+def measure(name, initrd, secs, crr=True, perf=None):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
@@ -105,6 +122,9 @@ def measure(name, initrd, secs, crr=True):
                         "-nodefaults", "-display", "none", "-serial", f"file:{log}", "-no-reboot", *net, "-device", dev,
                         "-kernel", KERNEL, "-initrd", initrd,
                         "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}{'' if crr else ' nocrr'}"], w / "qemu.log")
+        if perf:
+            wait_for(log.exists)
+            profile(vm, log, perf)
         try:
             vm.wait(8 * secs + 130)
         except subprocess.TimeoutExpired:
@@ -112,6 +132,8 @@ def measure(name, initrd, secs, crr=True):
         res = results(log)
         if any(res[t] is None for t in TESTS if crr or t != "crr"):
             print(f"{name}: incomplete\n" + "\n".join(f.read_text(errors="replace")[-600:] for f in w.glob("*.log")), file=sys.stderr)
+        if "NETD_STATS" in opts:
+            print("\n".join(x for x in (w / "net.log").read_text().splitlines() if "stats" in x), file=sys.stderr)
         return res
     finally:
         procs.stop()
@@ -125,6 +147,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--secs", type=int, default=2)
     ap.add_argument("--out")
+    ap.add_argument("--profile", help="prefix of files for profiles of the host, of one more round; needs perf")
     a = ap.parse_args()
     a.ways = a.ways or [n for n in NOTES if possible(n)]
     initrd = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")) / "initrd.gz"
@@ -138,6 +161,9 @@ def main():
             b1, t1 = cpu()
             runs[n].append(r)
             print(f"round {i + 1} {n}: {r} busy {(b1 - b0) / (t1 - t0):.0%}", file=sys.stderr, flush=True)
+    for n in a.ways if a.profile else ():
+        if not n.startswith("native"):
+            measure(n, initrd, max(a.secs, 4), False, Path(a.profile + re.sub(r"[^\w.-]", "_", n) + ".txt"))
     med = median(runs)
     if a.out:
         model = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())

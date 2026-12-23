@@ -17,6 +17,10 @@ on:
       rounds:
         description: "interleaved rounds"
         default: "3"
+      profile:
+        description: "Linux: also profile the host during transfers"
+        type: boolean
+        default: false
       base_ref:
         description: "git ref to build as well: target/base/release/netd, for netd:bin=..."
         default: ""
@@ -79,17 +83,24 @@ jobs:
           git fetch -q --depth 1 origin "$BASE_REF"
           git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
           cargo build --release -q -p netd --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --target-dir target/base
+      - if: inputs.profile
+        run: |
+          sudo apt-get install -y -qq linux-tools-$(uname -r) >/dev/null
+          sudo sysctl -qw kernel.kptr_restrict=0
+          echo "PROFILE=--profile perf-" >> "$GITHUB_ENV"
       - name: Compare
         env:
           WAYS: ${{ inputs.linux }}
           ROUNDS: ${{ inputs.rounds }}
         run: |
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
-            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json ${PROFILE:-} $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: linux.json
+          path: |
+            linux.json
+            perf-*.txt
 
   # The Linux guest that the Mac runs.
   guest:
