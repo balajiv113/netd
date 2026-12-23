@@ -109,7 +109,7 @@ fn work(s: &Shared) {
         match s.state.load(Ordering::Acquire) {
             QUEUED => {
                 let mut job = s.job.lock().unwrap();
-                let n = unsafe { libc::writev(job.fd, job.iov.as_ptr(), job.iov.len() as i32) };
+                let n = super::write_guest(job.fd, &job.iov);
                 job.res = if n < 0 { Err(errno()) } else { Ok(n as usize) };
                 drop(job);
                 s.state.store(DONE, Ordering::Release);
