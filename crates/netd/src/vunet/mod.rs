@@ -1802,7 +1802,10 @@ impl Dev {
         let csum = h[0] & vn::HDR_F_NEEDS_CSUM != 0;
         // Linux guests take everything the sender may produce; a receiver
         // that does not is only given what it can digest.
-        let digestible = (h[1] == 0 || has(vn::F_GUEST_TSO4)) && (!csum || has(vn::F_GUEST_CSUM));
+        // Checksums can be completed on the way, as sockets carry no metadata.
+        let (from, at) = (VNET + usize::from(u16::from_le_bytes([h[6], h[7]])), usize::from(u16::from_le_bytes([h[8], h[9]])));
+        let complete = csum && h[1] == 0 && !has(vn::F_GUEST_CSUM);
+        let digestible = if complete { from + at + 2 <= len } else { (h[1] == 0 || has(vn::F_GUEST_TSO4)) && (!csum || has(vn::F_GUEST_CSUM)) };
         if !fits || !digestible {
             q.st.next_avail = start;
             self.stats.fwd_dropped += 1;
@@ -1810,6 +1813,13 @@ impl Dev {
         }
         h[10..12].copy_from_slice(&(chains.len() as u16).to_le_bytes());
         segs_copy(src, &segs, len);
+        if complete {
+            // The field holds the sum of the pseudo header. For UDP, zero
+            // would mean that there is none.
+            let sum = !wire::fold(wire::segs_sum(&segs, from, len - from));
+            segs_write(&segs, from + at, &(if sum == 0 { 0xffff } else { sum }).to_be_bytes());
+            h[..10].fill(0);
+        }
         segs_write(&segs, 0, &h);
         q.publish(&fill(&chains, len));
         self.stats.fwd_pkts += 1;

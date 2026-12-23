@@ -3,6 +3,8 @@
 
 use std::net::Ipv4Addr;
 
+use crate::seg::{self, segs_range};
+
 pub type Mac = [u8; 6];
 
 pub const ETH: usize = 14;
@@ -55,6 +57,18 @@ pub fn fold(mut acc: u64) -> u16 {
         acc = (acc & 0xffff) + (acc >> 16);
     }
     acc as u16
+}
+
+/// `sum` of the byte range `off..off + len` of `segs`.
+pub fn segs_sum(segs: &[seg::Seg], off: usize, len: usize) -> u64 {
+    let (mut acc, mut odd) = (0, false);
+    segs_range(segs, off, len, |p, n| {
+        // SAFETY: guest memory, mapped while there are pieces of it.
+        let part = fold(sum(0, unsafe { std::slice::from_raw_parts(p, n) }));
+        acc += u64::from(if odd { part.swap_bytes() } else { part });
+        odd ^= n % 2 == 1;
+    });
+    acc
 }
 
 /// Unfolded sum of the pseudo header; folded, it is what a checksum field

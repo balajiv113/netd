@@ -257,7 +257,8 @@ static bool receive(int s, struct netd_vz_hello *h, int fds[4]) {
         [self unmap];
         return [self retry];
     }
-    for (int i = 1; i < 4; i++) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    // Netd may leave at any time, which must not end this program.
+    for (int i = 1; i < 4; i++) fcntl(fds[i], F_SETFD, FD_CLOEXEC), fcntl(fds[i], F_SETNOSIGPIPE, 1);
     _sock = s;
     int kickTx = fds[1], kickRx = fds[2], call = fds[3];
     uint32_t session = ++_session;

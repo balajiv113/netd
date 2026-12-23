@@ -896,6 +896,39 @@ fn guests_exchange_packets() {
     assert!(a.recv().is_empty() && a.dev.udp.is_empty());
 }
 
+/// A guest behind a socket link gets checksums that the sender left open.
+#[test]
+fn checksums_are_completed_for_guests_without_offloads() {
+    let (mut a, mut b) = pair(ALL & !(1 << vn::F_GUEST_CSUM));
+    for n in [0, 1, 1000, 5001, 60_000] {
+        let mut f = to_peer(n);
+        let l4 = ETH + IP4;
+        let pseudo = wire::pseudo(GUEST, PEER_IP, wire::PROTO_UDP, UDP + n);
+        f[l4 + 6..l4 + 8].copy_from_slice(&wire::fold(pseudo).to_be_bytes());
+        let id = a.avail[TXQ] % QSIZE;
+        a.send_raw(&f);
+        let mut h = [0; VNET];
+        (h[0], h[6], h[8]) = (vn::HDR_F_NEEDS_CSUM, l4 as u8, 6);
+        a.mem.write_slice(&h, TX_BUFS + u64::from(id) * TX_SLOT);
+        a.run();
+        let got = b.recv();
+        assert_eq!((got.len(), got[0].vnet[0], got[0].frame.len()), (1, 0, f.len()));
+        assert_eq!(wire::fold(wire::sum(pseudo, &got[0].frame[l4..])), 0xffff);
+        f[l4 + 6..l4 + 8].copy_from_slice(&got[0].frame[l4 + 6..l4 + 8]);
+        assert!(got[0].frame == f, "nothing else changes");
+    }
+}
+
+#[test]
+fn sums_do_not_depend_on_the_pieces() {
+    let mut d = pattern(5000);
+    let whole = wire::fold(wire::sum(0, &d[7..4990]));
+    for n in [1, 2, 3, 64, 999, 4096] {
+        let segs: Vec<_> = d.chunks_mut(n).map(|c| crate::seg::Seg { ptr: c.as_mut_ptr(), len: c.len() }).collect();
+        assert_eq!(wire::fold(wire::segs_sum(&segs, 7, 4983)), whole, "{n}");
+    }
+}
+
 #[test]
 fn packets_wait_for_a_guest_without_buffers() {
     let (mut a, mut b) = pair(ALL);
