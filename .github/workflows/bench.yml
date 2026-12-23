@@ -1,279 +1,99 @@
-# By hand: netd's variants against other networks, all on one machine per system.
-#   gh workflow run bench -f linux="native netd passt-vu" -f mac=none
+# By hand: netd's variants and other networks, on Linux and on a Mac. It uses the
+# build of the last ci run on the branch. The fastest variants for vz need an ARM
+# Mac with macOS 27 that can run VMs, which GitHub does not have; run
+# bench/compare_mac.py on one.
 name: bench
 
 on:
   workflow_dispatch:
     inputs:
-      linux:
-        description: "Linux: contenders of bench/compare_linux.py, such as 'native netd netd:queues=1 tap-vhost'; empty = all, or none"
-        default: ""
-      mac:
-        description: "Mac: contenders of bench/compare_mac.py, such as 'native qemu-netd vz-netd vz-nat'; empty = all that the machine can run, or none"
-        default: ""
-      mac_runner:
-        description: "Mac to use. GitHub's cannot run the vz variants with shared memory; a self-hosted one with macOS 27 can"
-        default: "macos-15-intel"
       rounds:
-        description: "interleaved rounds"
-        default: "3"
-      profile:
-        description: "Linux: also profile the host during transfers"
-        type: boolean
-        default: false
-      base_ref:
-        description: "git ref to build as well: target/base/release/netd, for netd:bin=..."
-        default: ""
-      what:
-        description: "compare, or one of the longer runs on Linux"
-        type: choice
-        options: ["compare", "cloud image", "tune", "stress"]
-        default: "compare"
-      contenders:
-        description: "cloud image: contenders of bench/run.py"
-        default: ""
-      secs:
-        description: "cloud image: seconds per test"
-        default: "10"
-      stress:
-        description: "stress: number of short downloads"
-        default: "40"
-      stress_env:
-        description: "stress: settings to compare, such as NETD_NO_RESERVE=1"
-        default: ""
+        description: "Rounds, in which all take turns"
+        default: "2"
+
+# One at a time.
+concurrency: bench
 
 permissions:
   contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NO_BUILD: 1
+  KERNEL: guest/kernel
+  INITRD: guest/initrd.gz
+  ROUNDS: ${{ inputs.rounds }}
 
 jobs:
   linux:
-    if: ${{ inputs.what == 'compare' && inputs.linux != 'none' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cache/netd-vmtest
-            target
-          key: linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
-      - name: Install the other networks
+      - name: Build and guest of the last ci run here
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in linux:target/release guest:guest; do
+            read -r run sha < <(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${n%:*}&per_page=100" --jq "[.artifacts[] | select(.workflow_run.head_branch == \"$GITHUB_REF_NAME\" and (.expired | not))][0].workflow_run | \"\(.id) \(.head_sha)\"")
+            [ "$run" != null ] || { echo "no build of $GITHUB_REF_NAME; push a commit first"; exit 1; }
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "${n%:*}" -D "${n#*:}"
+            echo "${n%:*} of commit $sha"
+          done
+          chmod +x target/release/*
+      - name: QEMU and other networks
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null
+          # Afterwards: installing QEMU resets the permissions.
           sudo udevadm settle; sudo chmod 666 /dev/kvm
-          FETCH_ONLY=1 bench/vmtest/vmtest.sh
           curl -fsSL -o "$RUNNER_TEMP/gvproxy" https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-linux-amd64
-          chmod +x "$RUNNER_TEMP/gvproxy"; echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
           echo "57130c0ca7f7d26e6980a8065afb097b7081bda81f866c87357b3eb614b8b4e3  $RUNNER_TEMP/gvproxy" | sha256sum -c
-          # Ubuntu's has no vhost-user. It needs user namespaces.
+          chmod +x "$RUNNER_TEMP/gvproxy"; echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
+          # Ubuntu's passt has no vhost-user. It needs user namespaces.
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
-          git clone -q --depth 1 https://passt.top/passt "$RUNNER_TEMP/passt" && make -s -C "$RUNNER_TEMP/passt" -j4 passt >/dev/null &&
-            echo "PASST=$RUNNER_TEMP/passt/passt" >> "$GITHUB_ENV"
-      - name: Build base ref
-        if: inputs.base_ref != ''
-        env:
-          BASE_REF: ${{ inputs.base_ref }}
-        run: |
-          git fetch -q --depth 1 origin "$BASE_REF"
-          git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
-          cargo build --release -q -p netd --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --target-dir target/base
-      - if: inputs.profile
-        run: |
-          sudo apt-get install -y -qq linux-tools-$(uname -r) >/dev/null
-          sudo sysctl -qw kernel.kptr_restrict=0
-          echo "PROFILE=--profile perf-" >> "$GITHUB_ENV"
+          git clone -q --depth 1 https://passt.top/passt "$RUNNER_TEMP/passt"
+          make -s -C "$RUNNER_TEMP/passt" -j4 passt >/dev/null
+          echo "PASST=$RUNNER_TEMP/passt/passt" >> "$GITHUB_ENV"
       - name: Compare
-        env:
-          WAYS: ${{ inputs.linux }}
-          ROUNDS: ${{ inputs.rounds }}
         run: |
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
-            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json ${PROFILE:-} $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json; } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: |
-            linux.json
-            perf-*.txt
-
-  # The Linux guest that the Mac runs.
-  guest:
-    if: ${{ inputs.what == 'compare' && inputs.mac != 'none' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cache/netd-vmtest
-            target
-          key: guest-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
-      - run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends iperf3 cpio zstd >/dev/null
-          FETCH_ONLY=1 bench/vmtest/vmtest.sh
-          mkdir guest
-          INITRD_OUT=guest/initrd.gz bench/vmtest/netvm.sh
-          cp ~/.cache/netd-vmtest/x/boot/vmlinuz-*-generic guest/kernel
-      - uses: actions/upload-artifact@v4
-        with:
-          name: guest
-          path: guest
-          retention-days: 1
+          path: linux.json
 
   mac:
-    if: ${{ inputs.what == 'compare' && inputs.mac != 'none' }}
-    needs: guest
-    runs-on: ${{ inputs.mac_runner }}
+    runs-on: macos-15-intel
     timeout-minutes: 40
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: guest
-          path: guest
-      - name: Install the other networks
+      - name: Build and guest of the last ci run here
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          [ "$(uname -m)" != x86_64 ] || bench/install-mac.sh
+          for n in mac-intel:target/release guest:guest; do
+            read -r run sha < <(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${n%:*}&per_page=100" --jq "[.artifacts[] | select(.workflow_run.head_branch == \"$GITHUB_REF_NAME\" and (.expired | not))][0].workflow_run | \"\(.id) \(.head_sha)\"")
+            [ "$run" != null ] || { echo "no build of $GITHUB_REF_NAME; push a commit first"; exit 1; }
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "${n%:*}" -D "${n#*:}"
+            echo "${n%:*} of commit $sha"
+          done
+          chmod +x target/release/*
+      - name: QEMU and other networks
+        run: |
+          bench/install-mac.sh
           curl -fsSL -o "$RUNNER_TEMP/gvproxy" https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-darwin
           chmod +x "$RUNNER_TEMP/gvproxy"; echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
       - name: Compare
-        env:
-          WAYS: ${{ inputs.mac }}
-          ROUNDS: ${{ inputs.rounds }}
         run: |
           { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo
-            KERNEL=guest/kernel INITRD=guest/initrd.gz python3 bench/compare_mac.py --rounds "$ROUNDS" --out mac.json $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 bench/compare_mac.py --rounds "$ROUNDS" --out mac.json; } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: mac
           path: mac.json
-
-  test:
-    if: ${{ inputs.what != 'compare' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: cargo clippy --all-targets -- -D warnings && cargo test
-
-  stress:
-    if: ${{ inputs.what == 'stress' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 iperf3 cpio zstd python3 >/dev/null
-          # Afterwards: installing QEMU resets the permissions.
-          sudo udevadm settle; sudo chmod 666 /dev/kvm; test -w /dev/kvm
-          lscpu | grep "Model name"
-          bench/vmtest/vmtest.sh >/dev/null
-          for e in ${{ inputs.stress_env || 'NETD_STATS=1' }}; do echo "== $e"; env STRESS=${{ inputs.stress || '40' }} "$e" bench/vmtest/netvm.sh || r=1; done; test -w /dev/kvm; exit ${r:-0}
-
-  linux-kvm:
-    if: ${{ inputs.what == 'cloud image' || inputs.what == 'tune' }}
-    needs: test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      DEBIAN_FRONTEND: noninteractive
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-          nproc; free -g; uname -r
-          lscpu | grep -E "Model name|Thread|Core|Socket|L3"
-
-      - name: Install packages
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils iperf3 passt build-essential git >/dev/null
-          # passt sandboxes itself with user namespaces; Ubuntu restricts them via AppArmor by default.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          qemu-system-x86_64 --version | head -1
-
-      - name: Build passt (upstream, for vhost-user support)
-        run: |
-          if git clone --depth 1 https://passt.top/passt "$RUNNER_TEMP/passt" && make -C "$RUNNER_TEMP/passt" -j"$(nproc)" passt >/dev/null; then
-            echo "PASST=$RUNNER_TEMP/passt/passt" >> "$GITHUB_ENV"
-          else
-            # Copy outside /usr/bin so the distro AppArmor profile does not confine it.
-            cp /usr/bin/passt "$RUNNER_TEMP/passt-distro"
-            echo "PASST=$RUNNER_TEMP/passt-distro" >> "$GITHUB_ENV"
-          fi
-          echo "passt: $( ( $RUNNER_TEMP/passt/passt --version 2>/dev/null || /usr/bin/passt --version ) | head -1)"
-
-      - name: Fetch gvproxy
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/gvproxy" https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-linux-amd64
-          echo "57130c0ca7f7d26e6980a8065afb097b7081bda81f866c87357b3eb614b8b4e3  $RUNNER_TEMP/gvproxy" | sha256sum -c
-          chmod +x "$RUNNER_TEMP/gvproxy"
-          echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
-
-      - name: Build netd
-        run: |
-          cargo build --release
-
-      - name: Build base ref (netd-base)
-        if: inputs.base_ref != ''
-        env:
-          BASE_REF: ${{ inputs.base_ref }}
-        run: |
-          git fetch -q --depth 1 origin "$BASE_REF"
-          git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
-          cargo build --release --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --target-dir target/base
-
-      - name: Smoke test (netd, minimal guest)
-        run: |
-          sudo apt-get install -y -q cpio zstd python3 >/dev/null
-          bench/vmtest/vmtest.sh
-          bench/vmtest/netvm.sh
-          LINK=stream bench/vmtest/netvm.sh
-
-      - name: Cache cloud image
-        uses: actions/cache@v4
-        with:
-          path: bench/work/cloud.img
-          key: noble-cloudimg-v1
-
-      - name: Provision guest image
-        run: bench/provision.sh
-
-      - name: Tune
-        if: inputs.what == 'tune'
-        run: |
-          sudo apt-get install -y -qq linux-tools-$(uname -r) >/dev/null || true
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          python3 bench/tune.py
-
-      - name: Run benchmark
-        if: inputs.what != 'tune'
-        run: python3 bench/run.py ${{ inputs.contenders }} --secs ${{ inputs.secs || '10' }}
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-results
-          path: |
-            bench/work/*.json
-            bench/work/*.md
-            bench/work/*.log
-            bench/work/*.txt

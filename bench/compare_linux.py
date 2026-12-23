@@ -150,9 +150,10 @@ def main():
     ap.add_argument("--profile", help="prefix of files for profiles of the host, of one more round; needs perf")
     a = ap.parse_args()
     a.ways = a.ways or [n for n in NOTES if possible(n)]
-    initrd = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")) / "initrd.gz"
+    initrd = Path(E.get("INITRD") or Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")) / "initrd.gz")
     # Builds netd as well.
-    subprocess.run([ROOT / "bench" / "vmtest" / "netvm.sh"], env={**E, "INITRD_OUT": str(initrd)}, check=True)
+    if not E.get("INITRD"):
+        subprocess.run([ROOT / "bench" / "vmtest" / "netvm.sh"], env={**E, "INITRD_OUT": str(initrd)}, check=True)
     runs = {n: [] for n in a.ways}
     for i in range(a.rounds):
         for n in a.ways:

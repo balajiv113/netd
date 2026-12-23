@@ -31,7 +31,7 @@ if [ ! -f "$C/x/boot/vmlinuz-$KVER-generic" ]; then
   fetch main/b/busybox busybox-static
 fi
 [ -z "${FETCH_ONLY:-}" ] || exit 0
-cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
+[ -n "${NO_BUILD:-}" ] || cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=$ROOT/target/release
 R=$W/rootfs; mkdir -p $R/{bin,proc,sys,dev,tmp,mod}
 cp "$C/x/usr/bin/busybox" $R/bin/

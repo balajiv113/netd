@@ -333,44 +333,6 @@ pub fn host_resolver() -> SocketAddr {
     SocketAddr::new(ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)), 53)
 }
 
-/// EXPERIMENT, to be removed: with NETD_SPLICE=1 the socket gets references to
-/// the guest's pages. Not safe: nothing tells when the reader is done with them.
-fn write_guest(fd: RawFd, iov: &[libc::iovec]) -> isize {
-    #[cfg(target_os = "linux")]
-    {
-        static ON: LazyLock<bool> = LazyLock::new(|| knob("NETD_SPLICE", 0) != 0);
-        thread_local!(static PIPE: [RawFd; 2] = {
-            let mut p = [0; 2];
-            unsafe {
-                libc::pipe2(p.as_mut_ptr(), libc::O_NONBLOCK);
-                libc::fcntl(p[1], libc::F_SETPIPE_SZ, 1 << 20);
-            }
-            p
-        });
-        if *ON {
-            let [r, w] = PIPE.with(|p| *p);
-            unsafe {
-                let n = libc::vmsplice(w, iov.as_ptr(), iov.len().min(1024), libc::SPLICE_F_NONBLOCK);
-                if n <= 0 {
-                    return n;
-                }
-                let m = libc::splice(r, std::ptr::null_mut(), fd, std::ptr::null_mut(), n as usize, libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE);
-                let e = errno();
-                let mut left = n - m.max(0);
-                let mut junk = [0u8; 65536];
-                while left > 0 {
-                    left -= libc::read(r, junk.as_mut_ptr().cast(), junk.len().min(left as usize)).max(1);
-                }
-                if m < 0 {
-                    *libc::__errno_location() = e;
-                }
-                return m;
-            }
-        }
-    }
-    unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as i32) }
-}
-
 fn mark(work: &mut Vec<u64>, tok: u64, c: &mut Tcp) {
     if !c.queued {
         c.queued = true;
@@ -885,7 +847,7 @@ impl Tcp {
         }
         while self.writable && self.txq_bytes > 0 {
             let want = self.gather(batch, iov);
-            let n = write_guest(self.fd.as_raw_fd(), iov);
+            let n = unsafe { libc::writev(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32) };
             let res = if n < 0 { Err(errno()) } else { Ok(n as usize) };
             self.written(want, res, done, stats)?;
         }

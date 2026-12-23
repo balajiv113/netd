@@ -44,13 +44,14 @@ WAYS = {
     "vz-nat": ("vz", "nat", "router", 1500, "Apple's own NAT, in the kernel"),
     "vz-gvproxy": ("vz", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
     "vz-gvproxy-jumbo": ("vz", "gvproxy", "192.168.127.254", 65520, "MTU set by hand"),
-    "vz-netd": ("vz", "--net-dgram", "192.168.5.2", None, "MTU 65520"),
+    "vz-netd": ("vz", "--net-dgram", "192.168.5.2", None, "MTU 65520, --net-dgram"),
     "vz-netd-local": ("vz", "local", "192.168.5.2", None, "MTU 65520, hooks/vz with netd in the VM's program"),
     "vz-netd-hook": ("vz", "--net-vz", "192.168.5.2", None, "MTU 65520, hooks/vz"),
     "qemu-slirp": ("qemu", "slirp", "10.0.2.2", 1500, "-netdev user"),
     "qemu-gvproxy": ("qemu", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
     "qemu-gvproxy-jumbo": ("qemu", "gvproxy", "192.168.127.254", 65520, "MTU set by hand, socket from netd --run"),
-    "qemu-netd": ("qemu", "--net-dgram", "192.168.5.2", None, "MTU 65520, netd --run"),
+    "qemu-netd": ("qemu", "--net-dgram", "192.168.5.2", None, "MTU 65520, --net-dgram, netd --run"),
+    "qemu-netd-stream": ("qemu", "--net-stream", "192.168.5.2", None, "MTU 65520, --net-stream, netd --run"),
 }
 
 
@@ -176,7 +177,7 @@ def measure(name, vzguest, secs, crr=True):
                 nd = f"stream,id=n0,addr.type=unix,addr.path={s}"
             else:
                 run = [BIN / "netd", "--run", s, "--"]
-                nd = "stream,id=n0,addr.type=fd,addr.str={fd}" if net == "gvproxy" else "dgram,id=n0,local.type=fd,local.str={fd}"
+                nd = "stream,id=n0,addr.type=fd,addr.str={fd}" if net in ("gvproxy", "--net-stream") else "dgram,id=n0,local.type=fd,local.str={fd}"
                 dev += f",host_mtu={mtu}" if mtu else ""
             vm = procs.add([*run, QEMU, "-M", "virt" if ARM else "q35", "-accel", "hvf", "-cpu", "host", "-smp", "2", "-m", "1G", "-nodefaults",
                             "-nographic", "-serial", "stdio", "-netdev", nd, "-device", dev, "-kernel", E["KERNEL"],
@@ -201,8 +202,9 @@ def measure(name, vzguest, secs, crr=True):
 
 def build(w, vz):
     """Netd, and a program that runs a guest with vz, if that is wanted."""
-    subprocess.run(["cargo", "build", "--release", "-q", "-p", "netd", "-p", "nbench"], cwd=ROOT, check=True,
-                   stderr=subprocess.DEVNULL)
+    if not E.get("NO_BUILD"):
+        subprocess.run(["cargo", "build", "--release", "-q", "-p", "netd", "-p", "nbench"], cwd=ROOT, check=True,
+                       stderr=subprocess.DEVNULL)
     if not vz:
         return None
     (w / "e.plist").write_text('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'

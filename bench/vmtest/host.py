@@ -1,4 +1,4 @@
-import http.server, os, socket, sys, threading
+import http.server, os, socket, socketserver, sys, threading
 os.chdir(sys.argv[1])
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -19,4 +19,6 @@ def dns():
         if q[end - 3] == 1: s.sendto(q[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + q[12:end] + b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4\x0a\x09\x08\x07", a)
         else: s.sendto(q[:2] + b"\x81\x80\0\1\0\0\0\0\0\0" + q[12:end], a)
 for f in (upload, dns): threading.Thread(target=f, daemon=True).start()
-http.server.ThreadingHTTPServer(("127.0.0.1", 7080), H).serve_forever()
+# Not an HTTPServer, which first looks up the host's name; that can take seconds.
+class S(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True
+S(("127.0.0.1", 7080), H).serve_forever()

@@ -15,7 +15,7 @@ SECS=${SECS:-3}
 QUEUES=${QUEUES:-2} # queue pairs per guest
 LINK=${LINK:-vhost} # or stream: frames over a socket, as on hosts without vhost-user
 [ -r "$KERNEL" ] && [ -x "$BUSYBOX" ] || { echo "no KERNEL or BUSYBOX; run bench/vmtest/vmtest.sh first" >&2; exit 1; }
-cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
+[ -n "${NO_BUILD:-}" ] || cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=${CARGO_TARGET_DIR:-$ROOT/target}/release
 W=$(mktemp -d)
 R=$W/rootfs
