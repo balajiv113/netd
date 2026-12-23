@@ -226,6 +226,10 @@ pub(crate) fn set_buffer(fd: RawFd, which: libc::c_int, size: usize) {
 /// The largest receive buffer that a socket may ask for, where one that is
 /// fixed is known to help.
 pub(crate) fn max_rcvbuf() -> Option<usize> {
+    if cfg!(target_os = "macos") {
+        // It refuses sizes over kern.ipc.maxsockbuf instead of cutting them.
+        return Some(usize::MAX);
+    }
     if !cfg!(target_os = "linux") {
         return None;
     }

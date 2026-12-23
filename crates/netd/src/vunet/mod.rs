@@ -32,6 +32,7 @@
 //! Everything in guest memory is untrusted: descriptors are bounds-checked by
 //! `ring`, and headers are copied out before they are looked at.
 
+mod kept;
 mod link;
 mod mem;
 mod net;
@@ -54,6 +55,7 @@ use std::time::{Duration, Instant};
 
 use crate::os::{self, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
 use crate::seg::{Seg, segs_iov, segs_len, segs_range, segs_read, segs_write};
+use kept::{Kept, Spare};
 use mem::Mem;
 use net::{Msg, Net, Pair, Port};
 use ring::{Popped, Ring, Vring};
@@ -171,9 +173,11 @@ pub struct Guest {
 /// Receive window offered to the guest.
 static WINDOW: LazyLock<u32> = LazyLock::new(|| knob("NETD_WINDOW", DEFAULT_WINDOW as usize) as u32);
 
-/// Receive buffer of sockets to the host itself. In benchmarks, larger ones
-/// made single downloads erratic on AMD hosts, and smaller ones were slower.
-const LOCAL_RCVBUF: usize = 1 << 20;
+/// Receive buffer of sockets to the host itself. In benchmarks on Linux,
+/// larger ones made single downloads erratic on AMD hosts, and smaller ones
+/// were slower. On an M1, what fits the cache is up to twice as fast as what
+/// the system picks, and 128 KB to 512 KB did equally well.
+const LOCAL_RCVBUF: usize = if cfg!(target_os = "macos") { 256 << 10 } else { 1 << 20 };
 
 /// Buffer sizes of sockets to the host itself; 0 leaves them to the system.
 static RCVBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_RCVBUF", local_rcvbuf(os::max_rcvbuf())));
@@ -470,7 +474,7 @@ struct Tcp {
     discard_acks: u32,
     /// Without a peek offset: what has been sent from there on. The socket's
     /// queue would have to be read again from its start every time.
-    kept: VecDeque<u8>,
+    kept: Kept,
     /// The socket's peek offset does not match snd_nxt.
     peek_fix: bool,
     dupacks: u32,
@@ -539,7 +543,7 @@ impl Tcp {
             fin_acked: false,
             discard: 0,
             discard_acks: 0,
-            kept: VecDeque::new(),
+            kept: Kept::default(),
             peek_fix: true, // off until it is set once
             dupacks: 0,
             refused: false,
@@ -578,6 +582,11 @@ impl Tcp {
 
     fn inflight(&self) -> u32 {
         self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    /// Bytes that have been read from the socket, but not sent (again).
+    fn unsent(&self) -> usize {
+        self.kept.len().saturating_sub(self.discard + self.inflight() as usize)
     }
 
     fn max_window(&self) -> u32 {
@@ -765,16 +774,13 @@ impl Tcp {
     }
 
     /// Takes acknowledged data off the socket and repairs its peek offset.
-    fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize, junk: &mut Vec<u8>) -> io::Result<()> {
+    fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize, junk: &mut Vec<u8>, spare: &mut Spare) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
         if !peek_off {
-            self.kept.drain(..self.discard.min(self.kept.len()));
+            self.kept.drop_first(self.discard, spare);
             self.discard = 0;
             self.discard_acks = 0;
             self.peek_fix = false;
-            if now && self.kept.is_empty() && self.kept.capacity() > 1 << 20 {
-                self.kept = VecDeque::new();
-            }
             return Ok(());
         }
         let due = now || self.peek_fix || self.discard >= batch || (batch == DISCARD_BYTES && self.discard_acks >= DISCARD_ACKS);
@@ -994,6 +1000,8 @@ struct Dev {
     tick: Option<(Duration, Instant)>,
     now: Instant,
     peek_off: bool,
+    /// Buffers are not the guest's own memory; someone copies from them next.
+    bounce: bool,
     tx_batch: usize,
     rx_batch: usize,
     discard: usize,
@@ -1024,6 +1032,9 @@ struct Dev {
     segs: Vec<Seg>,
     iov: Vec<libc::iovec>,
     junk: Vec<u8>,
+    spare: Spare,
+    /// Where to read what is kept.
+    room: Vec<libc::iovec>,
 }
 
 // SAFETY: raw pointers refer to guest memory kept mapped by `mem`, or to
@@ -1070,6 +1081,7 @@ impl Dev {
             tick: None,
             now: Instant::now(),
             peek_off: os::probe_peek_off(),
+            bounce: false,
             writers: Vec::new(),
             max_writers: knob("NETD_WRITERS", WRITERS),
             offload: OFFLOAD,
@@ -1099,6 +1111,8 @@ impl Dev {
             segs: Vec::with_capacity(1024),
             iov: Vec::with_capacity(1100),
             junk: Vec::new(),
+            spare: Spare::default(),
+            room: Vec::new(),
         })
     }
 
@@ -1338,7 +1352,7 @@ impl Dev {
         if self.tick.is_some_and(|t| t.0 == FAST_TICK) {
             return;
         }
-        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && c.readable);
+        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && (c.readable || c.unsent() > 0));
         let want = if !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
             Some(FAST_TICK)
         } else if !self.udp.is_empty() {
@@ -1414,7 +1428,7 @@ impl Dev {
                     // window and the report been overtaken by an older one.
                     c.need |= NEED_PROBE;
                 }
-            } else if c.snd_wnd == 0 && c.readable {
+            } else if c.snd_wnd == 0 && (c.readable || c.unsent() > 0) {
                 c.need |= NEED_PROBE;
             } else {
                 continue;
@@ -2309,7 +2323,7 @@ impl Dev {
             return;
         }
         if c.state != State::SynSent
-            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk)).is_err()
+            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk, &mut self.spare)).is_err()
         {
             self.abort(tok, true);
             return;
@@ -2326,7 +2340,7 @@ impl Dev {
         let Some(c) = self.tcp.get_mut(&tok) else { return };
         if c.fin_acked && c.wr_shut && c.acked == c.rcv_nxt {
             // Closing a socket with unread data would reset the peer.
-            let _ = c.sync_socket(true, self.peek_off, 0, &mut self.junk);
+            let _ = c.sync_socket(true, self.peek_off, 0, &mut self.junk, &mut self.spare);
             self.remove(tok);
         } else if !c.later && (c.acked != c.rcv_nxt || c.discard > 0) {
             c.later = true;
@@ -2461,7 +2475,7 @@ impl Dev {
         let merge = self.has(vn::F_MRG_RXBUF);
         let tso = self.has(vn::F_GUEST_TSO4) && self.has(vn::F_GUEST_CSUM);
         let c = self.tcp.get_mut(&tok).unwrap();
-        if !c.readable || c.eof || c.fin_acked {
+        if !c.readable && c.unsent() == 0 || c.eof || c.fin_acked {
             return Ok(true);
         }
         let inflight = c.inflight() as usize;
@@ -2490,7 +2504,7 @@ impl Dev {
         iov.clear();
         // Sent before, and lost.
         let at = c.discard + inflight;
-        let again = if self.peek_off { 0 } else { c.kept.len().saturating_sub(at) };
+        let again = c.unsent();
         if again > 0 {
             want = want.min(again);
         }
@@ -2524,12 +2538,19 @@ impl Dev {
         let mut used = Vec::with_capacity(chains.len());
         if !packets.is_empty() {
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_iov = iov.as_mut_ptr();
-            msg.msg_iovlen = iov.len().min(1024) as _;
+            // What is to be kept is read into blocks and copied from there to
+            // the guest's scattered pages; that is faster than the other way
+            // round, unless the buffers had better be left in the caches.
+            let direct = self.peek_off || self.bounce;
+            let to = if direct { &mut iov } else { &mut self.room };
+            if !direct && again == 0 {
+                c.kept.room(total, to, &mut self.spare);
+            }
+            msg.msg_iov = to.as_mut_ptr();
+            msg.msg_iovlen = to.len().min(1024) as _;
             let peek = if self.peek_off { libc::MSG_PEEK } else { 0 };
             let n = loop {
                 if again > 0 {
-                    copy_kept(&c.kept, at, &iov);
                     break total as isize;
                 }
                 let n = unsafe { libc::recvmsg(c.fd.as_raw_fd(), &mut msg, peek | libc::MSG_DONTWAIT) };
@@ -2548,9 +2569,20 @@ impl Dev {
                 left = n as usize;
                 // Edge-triggered: a short read drained the socket, unless the
                 // end of the stream is still to be read.
-                c.readable = left == total || c.hup;
-                if !self.peek_off && again == 0 {
-                    keep(&mut c.kept, &iov, left);
+                if again == 0 {
+                    c.readable = left == total || c.hup;
+                }
+                // SAFETY: the buffers taken above, with `left` bytes in them if
+                // they were read into.
+                unsafe {
+                    if again == 0 && !self.peek_off && self.bounce {
+                        c.kept.save(left, &iov, &mut self.room, &mut self.spare);
+                    } else if !self.peek_off {
+                        if again == 0 {
+                            c.kept.add(left);
+                        }
+                        c.kept.copy(at, &iov);
+                    }
                 }
             } else {
                 c.eof = true;
@@ -2560,7 +2592,7 @@ impl Dev {
             if left > 0 && c.snd_una == c.snd_max {
                 c.sent_at = self.now;
             }
-            if left > 0 && c.readable {
+            if left > 0 && (c.readable || again > left) {
                 mark(&mut self.work, tok, c);
             }
             for &(s0, c0, c1, cap) in &packets {
@@ -2587,45 +2619,12 @@ impl Dev {
         // Hand unused buffers back to the queue.
         rxq.st.next_avail = start.wrapping_add(used.len() as u16);
         rxq.publish(&used);
-        if dry && res.is_ok() && self.tcp[&tok].readable {
+        if dry && res.is_ok() && (self.tcp[&tok].readable || self.tcp[&tok].unsent() > 0) {
             res = Ok(false);
         }
         self.segs = segs;
         self.iov = iov;
         res
-    }
-}
-
-/// Appends the first `len` bytes of the buffers.
-fn keep(kept: &mut VecDeque<u8>, iov: &[libc::iovec], mut len: usize) {
-    kept.reserve(len);
-    for v in iov {
-        let n = v.iov_len.min(len);
-        // SAFETY: just written by the caller, and not in the guest's hands.
-        kept.extend(unsafe { std::slice::from_raw_parts(v.iov_base.cast::<u8>(), n) });
-        len -= n;
-        if len == 0 {
-            break;
-        }
-    }
-}
-
-/// Fills the buffers from `at` on.
-fn copy_kept(kept: &VecDeque<u8>, at: usize, iov: &[libc::iovec]) {
-    let (a, b) = kept.as_slices();
-    let mut rest = [a.get(at..).unwrap_or_default(), &b[at.saturating_sub(a.len())..]];
-    for v in iov {
-        let (mut to, mut len) = (v.iov_base.cast::<u8>(), v.iov_len);
-        for r in &mut rest {
-            let n = r.len().min(len);
-            // SAFETY: the buffer has room for iov_len bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(r.as_ptr(), to, n);
-                to = to.add(n);
-            }
-            *r = &r[n..];
-            len -= n;
-        }
     }
 }
 
@@ -2713,7 +2712,13 @@ pub fn serve(guests: Vec<Guest>, cfg: Config) -> ! {
 fn serve_once(attach: Attach, socket: &str, cfg: &Config, net: &Arc<Net>, index: usize, forwards: Arc<Forwards>) -> io::Result<()> {
     // Sockets carry a single queue.
     let pairs = if attach == Attach::Vhost { MAX_PAIRS } else { 1 };
-    let workers = (0..pairs).map(|p| Dev::new(cfg, net.clone(), index, p, forwards.clone()).map(Worker::new)).collect::<io::Result<Vec<_>>>()?;
+    let workers = (0..pairs)
+        .map(|p| {
+            let mut dev = Dev::new(cfg, net.clone(), index, p, forwards.clone())?;
+            dev.bounce = attach != Attach::Vhost;
+            Ok(Worker::new(dev))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let _ = std::fs::remove_file(socket);
     let ip = net.ports[index].ip;
     let name = match attach {

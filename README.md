@@ -84,9 +84,10 @@ guests are on one network.
 |---|---|---|---|
 | Linux | QEMU | `--vhost-user-net` | tested, fastest |
 | Linux | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested |
-| macOS 27 | Virtualization framework (vz) with [`hooks/vz`](hooks/vz/netd_vz.h) | `--net-vz` | tested with Linux guests, fastest on macOS |
+| macOS 27 | Virtualization framework (vz) with [`hooks/vz`](hooks/vz/netd_vz.h) | `--net-vz` | tested with Linux guests |
+| macOS | QEMU 11.2 with [a small patch](hooks/qemu/README.md) | `--vhost-user-net` | tested with Linux guests, fastest on macOS |
 | macOS | Virtualization framework (vz) | `--net-dgram` | tested with Linux guests |
-| macOS | QEMU 7.2+ `-netdev stream` | `--net-stream` | not tested with a real QEMU |
+| macOS | QEMU 7.2+ `-netdev stream` | `--net-stream` | tested with Linux guests |
 | Windows | QEMU, Hyper-V | | not supported yet |
 
 ```sh
