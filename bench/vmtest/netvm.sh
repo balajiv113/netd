@@ -17,6 +17,7 @@ LINK=${LINK:-vhost} # or stream: frames over a socket, as on hosts without vhost
 [ -r "$KERNEL" ] && [ -x "$BUSYBOX" ] || { echo "no KERNEL or BUSYBOX; run bench/vmtest/vmtest.sh first" >&2; exit 1; }
 [ -n "${NO_BUILD:-}" ] || cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=${CARGO_TARGET_DIR:-$ROOT/target}/release
+ulimit -n "$(ulimit -Hn)"
 W=$(mktemp -d)
 R=$W/rootfs
 mkdir -p "$R"/{bin,proc,sys,dev,tmp,etc}
@@ -44,7 +45,7 @@ mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
 export role=$(grep -o 'role=[^ ]*' /proc/cmdline | cut -d= -f2)
 export S=$(grep -o 'secs=[^ ]*' /proc/cmdline | cut -d= -f2)
 say() { echo "NETVM: $role $*"; }
-ip link set lo up; ip link set eth0 up
+ip link set lo up; ip link set eth0 up; ulimit -n 65536
 A=$(grep -o 'addr=[^ ]*' /proc/cmdline | cut -d= -f2)
 if [ -n "$A" ]; then ip addr add $A/24 dev eth0; else udhcpc -i eth0 -q -n -t 5 -T 1 -O mtu -s /dhcp.sh >/tmp/dhcp.log 2>&1 || { say "FAIL dhcp"; cat /tmp/dhcp.log; ip addr; cat /proc/net/dev; poweroff -f; }; fi
 grep NETVM /tmp/dhcp.log
@@ -155,6 +156,19 @@ for b in $B6 fd6e:6574:6400:0:5054:ff:fe00:b; do ping -c1 -W5 $b >/dev/null && s
 say "ipv6 g2g-up1 $(nbench up [$B6]:7000 $S 1 2>&1)"
 say "g2g-rr $(nbench rr $B:7000 2000 2>&1)"
 say "g2g-crr $(nbench crr $B:7000 2 2>&1)"
+# Contents, over all ways there are. With the usual MTU, datagrams and pings travel in pieces.
+check() { local n=$1 r; shift; r=$("$@" 2>&1) && say "ok $n $r" || say "FAIL $n $r"; }
+X=$(grep -o 'beyond=[^ ]*' /proc/cmdline | cut -d= -f2 | tr , ' ')
+for t in $G:7000 [$G6]:7000 $B:7000 [$B6]:7000 $X; do check "contents $t" nbench verify $t 24 4; done
+for mtu in 65520 1500; do
+  ip link set eth0 mtu $mtu; ip route replace default via 192.168.5.2 dev eth0 onlink
+  for t in $G:7000 [$G6]:7000 $B:7000 [$B6]:7000 $X; do check "udp mtu $mtu $t" nbench udp $t 1 1400 1472 1473 2000 9000 20000 65507; done
+  for t in $G $G6 $B $B6 $O; do check "ping mtu $mtu $t" sh -c "ping -c3 -W2 -s 3000 $t | grep -o '[1-3] packets received'"; done
+done
+check "contents mtu 1500" nbench verify $G:7000 24 4
+check "contents mtu 1500 $B" nbench verify $B:7000 24 4
+check "connections $G" nbench many $G:7000 1000
+check "connections $B" nbench many $B:7000 1000
 grep -q tool=nbench /proc/cmdline && { say DONE; sleep 1; poweroff -f; }
 iperf3 -s -1 -p 5301 >/dev/null 2>&1 & fwd=$!
 # Port 5301 in state LISTEN.
@@ -176,6 +190,8 @@ python3 -B "$ROOT/bench/vmtest/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!
 iperf3 -s -p 5201 >"$W/iperf.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server [::1]:7000 >"$W/nb6.log" 2>&1 & PIDS+=($!)
+# Addresses beyond the gateway, which the caller has given to this host.
+for b in ${BEYOND:-}; do "$N/nbench" server "$b" >>"$W/nbx.log" 2>&1 & PIDS+=($!); done
 # Another address of the host than the loopback, if pings are allowed.
 PING=$(ip route get 192.0.2.1 2>/dev/null | grep -o 'src [0-9.]*' | cut -d' ' -f2 || true)
 python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 1)' 2>/dev/null || PING=
@@ -200,7 +216,7 @@ guest() { # role mac
   fi
   exec timeout "${TIMEOUT:-240}" "qemu-system-$ARCH" "${M[@]}" -accel $ACCEL -smp 2 -m 512 -nodefaults -display none \
     "${NET[@]}" \
-    -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM${PING:+ ping=$PING}${STRESS:+ stress=$STRESS}" \
+    -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM${PING:+ ping=$PING}${BEYOND:+ beyond=${BEYOND// /,}}${STRESS:+ stress=$STRESS}" \
     -serial "file:$W/$1.log" -no-reboot
 }
 guest b 52:54:00:00:00:0b 2>"$W/qemu-b.log" & PIDS+=($!)

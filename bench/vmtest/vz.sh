@@ -20,6 +20,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SECS=${SECS:-3}
 [ -n "${NO_BUILD:-}" ] || cargo build --release -q --manifest-path "$ROOT/Cargo.toml" -p netd -p nbench
 N=${CARGO_TARGET_DIR:-$ROOT/target}/release
+ulimit -n 10240
 W=$(mktemp -d /tmp/netd-vz.XXXXXX)
 cat > "$W/e.plist" <<'EOS'
 <?xml version="1.0" encoding="UTF-8"?>

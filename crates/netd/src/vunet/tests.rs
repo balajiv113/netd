@@ -949,6 +949,46 @@ fn udp_over_ipv6() {
     assert_eq!(r.frame, wire::udp_frame((GUEST_MAC, OUR_MAC), (NET6.gateway, port), (GUEST6, 5000), b"pong"));
 }
 
+/// Datagrams that exceed the MTU of the guest, whose pieces come through two
+/// queues, and answers of the same size.
+#[test]
+fn large_datagrams_travel_in_pieces() {
+    for (features, limit) in [(ALL, 65520), (0, 1500)] {
+        for (six, n) in [(false, 1473), (false, 9500), (false, 65507), (true, 2000), (true, 65507)] {
+            let (mut a, mut b) = two_queues(vec![]);
+            (a.dev.features, b.dev.features) = (features.into(), features.into());
+            let s = UdpSocket::bind(if six { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
+            os::large_datagrams(&s);
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let port = s.local_addr().unwrap().port();
+            let (guest, host): (IpAddr, IpAddr) = if six { (GUEST6.into(), NET6.gateway.into()) } else { (GUEST.into(), HOST.into()) };
+            let data = pattern(n);
+            let f = wire::udp_frame((OUR_MAC, GUEST_MAC), (guest, 5000), (host, port), &data);
+            for (i, p) in frag::split(f, 1500, 9).iter().enumerate() {
+                let g = if i % 3 == 1 { &mut b } else { &mut a };
+                g.send_raw(p);
+                g.run();
+            }
+            let mut d = vec![0; 65536];
+            let (len, from) = s.recv_from(&mut d).unwrap();
+            assert!(d[..len] == data);
+            s.send_to(&data, from).unwrap();
+            let want = wire::udp_frame((GUEST_MAC, OUR_MAC), (host, port), (guest, 5000), &data);
+            let mut pieces = frag::Pieces::default();
+            let got = a.until(|a| {
+                b.run();
+                a.recv().into_iter().chain(b.recv()).find_map(|p| {
+                    assert!(p.frame.len() <= ETH + limit);
+                    let Some(h) = frag::parse(wire::be16(&p.frame, 12), &p.frame[ETH..]) else { return Some(p.frame) };
+                    let d = pieces.add(&h, p.frame[ETH + h.at..][..h.len].to_vec(), Instant::now())?;
+                    frag::whole(&h, &d, (GUEST_MAC, OUR_MAC))
+                })
+            });
+            assert!(got == want);
+        }
+    }
+}
+
 /// Two on the host use a forwarded UDP port of the guest, which answers
 /// through another queue.
 #[test]

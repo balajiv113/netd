@@ -32,6 +32,7 @@
 //! Everything in guest memory is untrusted: descriptors are bounds-checked by
 //! `ring`, and headers are copied out before they are looked at.
 
+mod frag;
 mod kept;
 mod link;
 pub(crate) use link::{run, set_buffers as set_link_buffers};
@@ -83,6 +84,8 @@ const HDRS: usize = VNET + ETH + IP4 + TCP;
 pub const MTU: u16 = 65520;
 /// With IPv4.
 const OUR_MSS: u16 = MTU - (IP4 + TCP) as u16;
+/// Of guests that cannot take more.
+const SMALL_MTU: usize = 1500;
 const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
 
 /// Receive window per connection, and its scale.
@@ -276,7 +279,10 @@ impl Forwards {
         let (listener, to) = (listener.into(), to.into());
         match &listener {
             Listener::Tcp(l) => l.set_nonblocking(true)?,
-            Listener::Udp(s) => s.set_nonblocking(true)?,
+            Listener::Udp(s) => {
+                os::large_datagrams(s);
+                s.set_nonblocking(true)?;
+            }
         }
         let mut list = self.list.lock().unwrap();
         let id = self.last.load(Ordering::SeqCst) + 1;
@@ -575,6 +581,11 @@ fn segs_sum(segs: &[Seg], off: usize, len: usize, mut acc: u64) -> u64 {
         odd ^= n % 2 == 1;
     });
     acc
+}
+
+/// A datagram for the guest as it goes to it.
+fn to_guest(u: &Udp, data: &[u8]) -> Vec<u8> {
+    wire::udp_frame((u.mac, OUR_MAC), (u.key.2, u.key.3), (u.key.0, u.key.1), data)
 }
 
 /// Distributes `len` written bytes over the buffers of a packet.
@@ -1311,6 +1322,8 @@ struct Dev {
     segs: Vec<Seg>,
     iov: Vec<libc::iovec>,
     junk: Vec<u8>,
+    /// Tells apart packets that go to the guest in pieces.
+    ip_id: u32,
     spare: Spare,
     /// Where to read what is kept.
     room: Vec<libc::iovec>,
@@ -1402,6 +1415,7 @@ impl Dev {
             segs: Vec::with_capacity(1024),
             iov: Vec::with_capacity(1100),
             junk: Vec::new(),
+            ip_id: os::random(),
             spare: Spare::default(),
             room: Vec::new(),
         })
@@ -2160,6 +2174,10 @@ impl Dev {
         if dst != OUR_MAC && !wire::is_dhcp(&f[..n - VNET]) {
             self.flood(segs);
         }
+        if let Some(p) = frag::parse(wire::be16(f, 12), &f[ETH..]) {
+            self.piece_in(&p, segs);
+            return false;
+        }
         let ip = match wire::be16(f, 12) {
             wire::ETHERTYPE_ARP => {
                 if let Some(r) = wire::arp_reply(&f[ETH..], OUR_MAC, |ip| self.is_us(ip.into())) {
@@ -2198,6 +2216,34 @@ impl Dev {
         }
     }
 
+    /// Handles a packet once all its pieces are there.
+    fn piece_in(&mut self, p: &frag::Piece, segs: &[Seg]) {
+        let at = VNET + ETH + p.at;
+        if at + p.len > segs_len(segs) || p.src.is_ipv6() && self.net6.is_none() {
+            return;
+        }
+        let mut data = vec![0u8; p.len];
+        segs_read(segs, at, &mut data);
+        // Another worker may have got the others.
+        let all = self.port.pieces.lock().unwrap().add(p, data, self.now);
+        if let Some(f) = all.and_then(|d| frag::whole(p, &d, (OUR_MAC, self.guest_mac))) {
+            let mut b = [&[0u8; VNET][..], &f].concat();
+            self.on_packet(&[Seg { ptr: b.as_mut_ptr(), len: b.len() }], 0, false);
+        }
+    }
+
+    /// Sends the guest an IP packet, in pieces if it is too large for it.
+    fn push_ip(&mut self, frame: Vec<u8>) {
+        // Without either, its buffers are for packets of the usual size.
+        let large = self.has(vn::F_MRG_RXBUF) || self.has(vn::F_GUEST_TSO4);
+        let mtu = if large { usize::from(MTU) } else { SMALL_MTU };
+        if frame.len() - ETH <= mtu {
+            return self.push_frame(frame);
+        }
+        self.ip_id = self.ip_id.wrapping_add(1);
+        frag::split(frame, mtu, self.ip_id).into_iter().for_each(|f| self.push_frame(f));
+    }
+
     /// Answers what is for us, and passes other pings on. The packet is done
     /// with then, so this returns false.
     fn icmp_in(&mut self, ip: &wire::Ip, segs: &[Seg], l4: usize, len: usize) -> bool {
@@ -2223,7 +2269,7 @@ impl Dev {
             (kind, _) if kind != wire::echo(&ip.src).0 => {}
             _ if self.is_us(ip.dst) => {
                 if let Some(r) = wire::echo_reply(macs, ip, &p) {
-                    self.push_frame(r);
+                    self.push_ip(r);
                 }
             }
             _ => {
@@ -2729,7 +2775,7 @@ impl Dev {
             Sock::Ping(os::ping_socket(dst).ok()?, self.next_tok as u16)
         } else {
             let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
-            Sock::Udp(UdpSocket::bind(any).and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s)).ok()?)
+            Sock::Udp(UdpSocket::bind(any).and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s)).inspect(os::large_datagrams).ok()?)
         };
         self.add_udp(Udp { key, mac: self.guest_mac, sock, used: self.now, foreign: 0 })
     }
@@ -2761,17 +2807,11 @@ impl Dev {
             });
             if let Some(u) = tok.and_then(|t| self.udp.get_mut(&t)) {
                 (u.used, u.mac) = (self.now, mac);
-                Self::to_guest(&mut self.frames, u, &junk[..n]);
+                let f = to_guest(u, &junk[..n]);
+                self.push_ip(f);
             }
         }
         self.junk = junk;
-    }
-
-    fn to_guest(frames: &mut VecDeque<Vec<u8>>, u: &Udp, data: &[u8]) {
-        if data.len() + wire::ip_len(&u.key.0) + UDP <= usize::from(MTU) && frames.len() < MAX_FRAMES {
-            let (guest, remote) = ((u.key.0, u.key.1), (u.key.2, u.key.3));
-            frames.push_back(wire::udp_frame((u.mac, OUR_MAC), remote, guest, data));
-        }
     }
 
     fn add_udp(&mut self, u: Udp) -> Option<u64> {
@@ -2806,26 +2846,28 @@ impl Dev {
     }
 
     fn udp_readable(&mut self, tok: u64) {
-        let Some(u) = self.udp.get_mut(&tok) else { return };
-        u.used = self.now;
         self.junk.resize(self.junk.len().max(65536), 0);
         for _ in 0..32 {
+            let Some(u) = self.udp.get_mut(&tok) else { return };
+            u.used = self.now;
             // An error is consumed by reading it; the flow stays usable.
-            match &u.sock {
+            let f = match &u.sock {
                 Sock::Udp(s) => {
                     let Ok(n) = s.recv(&mut self.junk) else { break };
-                    Self::to_guest(&mut self.frames, u, &self.junk[..n]);
+                    to_guest(u, &self.junk[..n])
                 }
                 Sock::Ping(s, id) => {
                     let Ok(n) = s.recv(&mut self.junk) else { break };
                     let Some(p) = os::ping_reply(&mut self.junk[..n], u.key.0.is_ipv4(), *id) else { continue };
-                    if p[0] == wire::echo(&u.key.0).1 && self.frames.len() < MAX_FRAMES {
-                        p[4..6].copy_from_slice(&u.key.1.to_be_bytes());
-                        self.frames.push_back(wire::icmp_frame((u.mac, OUR_MAC), u.key.2, u.key.0, p));
+                    if p[0] != wire::echo(&u.key.0).1 {
+                        continue;
                     }
+                    p[4..6].copy_from_slice(&u.key.1.to_be_bytes());
+                    wire::icmp_frame((u.mac, OUR_MAC), u.key.2, u.key.0, p)
                 }
                 Sock::Peer { .. } => return,
-            }
+            };
+            self.push_ip(f);
         }
     }
 

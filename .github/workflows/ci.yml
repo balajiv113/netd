@@ -72,7 +72,14 @@ jobs:
           sudo udevadm settle; sudo chmod 666 /dev/kvm
           export NO_BUILD=1
           env -u KERNEL bench/vmtest/vmtest.sh >/dev/null
+          # Stands in for the internet, which has no IPv6 here.
+          sudo ip link add beyond type dummy
+          sudo ip addr add 198.51.100.1/24 dev beyond
+          sudo ip addr add 2001:db8::1/64 dev beyond nodad
+          sudo ip link set beyond up
+          export BEYOND="198.51.100.1:7000 [2001:db8::1]:7000"
           SECS=1 bench/vmtest/netvm.sh
+          SECS=1 LINK=stream bench/vmtest/netvm.sh
       # With the programs that the package has embedded.
       - name: Go package
         env:

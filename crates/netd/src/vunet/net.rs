@@ -19,6 +19,7 @@ use super::{Key, MAX_PAIRS, OUR_MAC, Tcp, Udp};
 use crate::seg::{Seg, segs_len, segs_read};
 use super::mem::Mem;
 use super::ring::Vring;
+use super::frag::Pieces;
 use super::wire::Mac;
 use crate::os::Waker;
 
@@ -238,12 +239,14 @@ pub struct Port {
     pub guest6: Mutex<Option<Ipv6Addr>>,
     /// The queue pair in charge of each flow.
     flows: Mutex<HashMap<Flow, usize>>,
+    /// Of packets from the guest.
+    pub pieces: Mutex<Pieces>,
 }
 
 impl Port {
     fn new(index: usize, ip: Ipv4Addr) -> Self {
         let pair = |_| Pair { rx: Mutex::default(), waiters: Mutex::default(), waiting: AtomicBool::new(false), inbox: Inbox::new(), load: AtomicUsize::new(0) };
-        Port { index, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new(([0xff; 6], ip)), guest6: Mutex::default(), flows: Mutex::default() }
+        Port { index, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new(([0xff; 6], ip)), guest6: Mutex::default(), flows: Mutex::default(), pieces: Mutex::default() }
     }
 
     /// Who is in charge of a flow; with `claim`, `pair` is from now on if
@@ -377,6 +380,7 @@ impl Net {
             q.inbox.reset(None);
         }
         p.flows.lock().unwrap().clear();
+        *p.pieces.lock().unwrap() = Pieces::default();
         *p.guest.lock().unwrap() = ([0xff; 6], p.ip);
         *p.guest6.lock().unwrap() = None;
     }

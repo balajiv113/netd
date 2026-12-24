@@ -80,7 +80,7 @@ Frames are copied once more by the hypervisor, and need checksums.
   learned from what the guest sends; until then such a forward refuses connections.
 * Of ICMP only pings get beyond the gateway. On Linux netd's group has to be within
   `net.ipv4.ping_group_range`, as is the default of most distributions.
-* IP fragments and IPv6 extension headers are dropped.
+* IPv6 extension headers other than that of fragments are dropped.
 * MAC addresses cannot be taken over from a running guest, but IP addresses are not
   policed.
 * A netd inside a program ends with it.

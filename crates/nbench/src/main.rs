@@ -4,18 +4,126 @@
 //!   nbench rr ADDR [COUNT] [SIZE]      round-trip latency on one connection
 //!   nbench crr ADDR [SECS]             connect + 1-byte request/response + close rate
 //!   nbench up|down ADDR [SECS] [N]     throughput of N connections, as the receiver sees it
+//!   nbench verify ADDR [MB] [N]        sends data there and back on N connections, and compares it
+//!   nbench udp ADDR SIZE...            the same with a datagram of each size
+//!   nbench many ADDR N                 N connections at a time, all of which have to work
 //!
-//! Clients print one JSON object.
+//! Clients print one JSON object, and the last three fail if something is wrong.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::process::exit;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// macOS by default refuses datagrams of more than 9 KiB.
+fn any_size(s: &UdpSocket) {
+    let size: libc::c_int = 256 << 10;
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(s), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const size).cast(), 4)
+    };
+    let _ = (s, size);
+}
+
+/// Data that differs from place to place, and by `seed`.
+fn pattern(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let next = |_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as u8
+    };
+    (0..n).map(next).collect()
+}
+
+fn fail(what: &str) -> ! {
+    println!("{{\"error\":\"{what}\"}}");
+    exit(1)
+}
+
+fn verify(addr: &str, mb: usize, conns: usize) {
+    const SIZE: usize = 1 << 20;
+    let start = Instant::now();
+    let one = |i: usize| {
+        let mut c = connect(addr);
+        c.write_all(&[&b"R"[..], &(SIZE as u32).to_be_bytes()].concat()).unwrap();
+        let mut from = c.try_clone().unwrap();
+        thread::scope(|s| {
+            // Both ways at once, in pieces that do not match those of the other end.
+            s.spawn(move || {
+                for n in 0..mb {
+                    pattern((i << 32 | n) as u64, SIZE).chunks(77_777).for_each(|d| c.write_all(d).unwrap());
+                }
+            });
+            let mut buf = vec![0; SIZE];
+            for n in 0..mb {
+                if from.read_exact(&mut buf).is_err() || buf != pattern((i << 32 | n) as u64, SIZE) {
+                    fail(&format!("connection {i}, MB {n}"));
+                }
+            }
+        });
+    };
+    thread::scope(|s| (0..conns).for_each(|i| drop(s.spawn(move || one(i)))));
+    println!("{{\"verified_mb\":{},\"secs\":{:.2}}}", mb * conns, start.elapsed().as_secs_f64());
+}
+
+fn udp(addr: &str, sizes: &[usize]) {
+    let s = UdpSocket::bind(if addr.starts_with('[') { "[::]:0" } else { "0.0.0.0:0" }).unwrap();
+    any_size(&s);
+    s.connect(addr).unwrap_or_else(|e| fail(&format!("connect: {e}")));
+    s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let mut buf = vec![0; 65536];
+    let mut lost = 0;
+    'sizes: for &n in sizes {
+        // The first may be lost while the addresses are looked up.
+        for seed in 0..10 {
+            let data = pattern(seed, n);
+            if let Err(e) = s.send(&data) {
+                fail(&format!("{n} bytes: {e}"));
+            }
+            while let Ok(got) = s.recv(&mut buf) {
+                if buf[..got] == data {
+                    continue 'sizes;
+                }
+                if got == n && (0..seed).all(|i| buf[..got] != pattern(i, n)) {
+                    fail(&format!("{n} bytes came back wrong"));
+                }
+            }
+            lost += 1;
+        }
+        fail(&format!("{n} bytes do not come back"));
+    }
+    println!("{{\"datagrams\":{},\"lost\":{lost}}}", sizes.len());
+}
+
+fn many(addr: &str, n: usize) {
+    let start = Instant::now();
+    let mut all = Vec::with_capacity(n);
+    for i in 0..n {
+        let c = TcpStream::connect(addr).and_then(|mut c| c.write_all(&[b'R', 0, 0, 0, 4]).map(|()| c));
+        all.push(c.unwrap_or_else(|e| fail(&format!("connection {i}: {e}"))));
+    }
+    for round in 0..2 {
+        for (i, c) in all.iter_mut().enumerate() {
+            c.write_all(&((i + round) as u32).to_be_bytes()).unwrap_or_else(|e| fail(&format!("write {i}: {e}")));
+        }
+        for (i, c) in all.iter_mut().enumerate() {
+            let mut b = [0; 4];
+            let _ = c.set_read_timeout(Some(Duration::from_secs(20)));
+            if c.read_exact(&mut b).is_err() || b != ((i + round) as u32).to_be_bytes() {
+                fail(&format!("answer {i}"));
+            }
+        }
+    }
+    println!("{{\"open\":{n},\"secs\":{:.2}}}", start.elapsed().as_secs_f64());
+}
+
 /// Sends datagrams back.
 fn echo_datagrams(addr: &str) {
-    let Ok(s) = std::net::UdpSocket::bind(addr) else { return };
+    let Ok(s) = UdpSocket::bind(addr) else { return };
+    any_size(&s);
     std::thread::spawn(move || {
         let mut b = vec![0u8; 65536];
         loop {
@@ -180,8 +288,11 @@ fn main() {
         Some("rr") if a.len() > 2 => rr(&a[2], arg(3, "20000").parse().unwrap(), arg(4, "64").parse().unwrap()),
         Some("crr") if a.len() > 2 => crr(&a[2], arg(3, "5").parse().unwrap()),
         Some(d @ ("up" | "down")) if a.len() > 2 => throughput(&a[2], d == "up", arg(3, "5").parse().unwrap(), arg(4, "1").parse().unwrap()),
+        Some("verify") if a.len() > 2 => verify(&a[2], arg(3, "32").parse().unwrap(), arg(4, "1").parse().unwrap()),
+        Some("udp") if a.len() > 3 => udp(&a[2], &a[3..].iter().map(|n| n.parse().unwrap()).collect::<Vec<_>>()),
+        Some("many") if a.len() > 3 => many(&a[2], a[3].parse().unwrap()),
         _ => {
-            eprintln!("usage: nbench server ADDR | rr ADDR [COUNT] [SIZE] | crr ADDR [SECS] | up|down ADDR [SECS] [N]");
+            eprintln!("usage: nbench server ADDR | rr ADDR [COUNT] [SIZE] | crr ADDR [SECS] | up|down|verify ADDR [SECS|MB] [N] | udp ADDR SIZE... | many ADDR N");
             exit(2)
         }
     }

@@ -356,6 +356,15 @@ pub(crate) fn so_error(fd: RawFd) -> i32 {
     e
 }
 
+/// Has a socket send datagrams of any size. macOS by default refuses those of
+/// more than 9 KiB, or 8 KiB for pings.
+pub(crate) fn large_datagrams(s: &UdpSocket) {
+    if cfg!(target_vendor = "apple") {
+        let size: libc::c_int = 256 << 10;
+        unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const size).cast(), 4) };
+    }
+}
+
 /// A socket for pings to one address, which needs no privileges where the
 /// system allows it: macOS, and Linux within net.ipv4.ping_group_range.
 pub(crate) fn ping_socket(dst: SocketAddr) -> io::Result<UdpSocket> {
@@ -364,6 +373,7 @@ pub(crate) fn ping_socket(dst: SocketAddr) -> io::Result<UdpSocket> {
     cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
     set_nonblocking(fd.as_raw_fd())?;
     let s = UdpSocket::from(fd);
+    large_datagrams(&s);
     s.connect(dst)?;
     Ok(s)
 }
