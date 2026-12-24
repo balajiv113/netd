@@ -133,16 +133,22 @@ jobs:
             sleep 10
           done
           echo "the Linux job has made no guest"; exit 1
-      - name: Go package
-        env:
-          GOWORK: "off"
-        run: cd go && KERNEL=$PWD/../guest/kernel INITRD=$PWD/../guest/initrd.gz go test -count=1 .
+      # Before the tests with two VMs.
       - name: Compare with the loopback
         run: |
           { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo
             NO_BUILD=1 python3 bench/compare_mac.py --rounds 1 native qemu-netd; } | tee -a "$GITHUB_STEP_SUMMARY"
-      # Last, and with small guests: two VMs have frozen this machine, which
-      # then reports nothing.
+      # The machine comes without Go.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Go package
+        timeout-minutes: 5
+        env:
+          GOWORK: "off"
+        run: cd go && KERNEL=$PWD/../guest/kernel INITRD=$PWD/../guest/initrd.gz go test -count=1 .
+      # Small guests: two VMs have frozen this machine, which then reports nothing.
       - name: Two VMs
         timeout-minutes: 5
         run: NO_BUILD=1 LINK=qemu SECS=2 NO_HOST=1 VCPUS=1 bench/vmtest/vz.sh
