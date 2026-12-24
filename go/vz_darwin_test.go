@@ -1,6 +1,6 @@
-//go:build darwin
+//go:build cgo
 
-package netdvz
+package netd
 
 import (
 	"context"
@@ -9,30 +9,28 @@ import (
 	"os"
 	"testing"
 	"time"
-
-	netd "github.com/balajiv113/netd/go"
 )
 
 // Without a VM: what works on any Mac with the library.
 func TestInThisProgram(t *testing.T) {
-	Library = os.Getenv("LIBNETDVZ") // another build to test
+	VZLibrary = os.Getenv("LIBNETDVZ") // another build to test
 	if _, err := load(); err != nil {
 		t.Skip(err)
 	}
-	if _, err := Start(netd.Options{Subnet: "x"}); err == nil {
+	if _, err := Spawn(Options{InProcess: true, Subnet: "x"}); err == nil {
 		t.Fatal("takes any subnet")
 	}
-	n, err := Start(netd.Options{Subnet: "10.8.0.0/24"})
+	n, err := Spawn(Options{InProcess: true, Subnet: "10.8.0.0/24"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n.Info().PID != os.Getpid() {
 		t.Error("runs elsewhere")
 	}
-	if _, err := Start(netd.Options{}); err == nil {
+	if _, err := Spawn(Options{InProcess: true}); err == nil {
 		t.Error("starts twice")
 	}
-	vm, err := n.AddVM(netd.VM{Name: "a", Link: netd.Vz})
+	vm, err := n.AddVM(VM{Name: "a", Link: Vz})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +57,7 @@ func TestInThisProgram(t *testing.T) {
 		t.Error("answers without a VM")
 	}
 	// The connection to a hypervisor as a descriptor.
-	b, err := n.AddQEMU(netd.VM{Name: "b"}, 512)
+	b, err := n.AddVM(VM{Name: "b", Hypervisor: QEMU})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +70,7 @@ func TestInThisProgram(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.VMs(); !errors.Is(err, netd.ErrClosed) {
+	if _, err := n.VMs(); !errors.Is(err, ErrClosed) {
 		t.Error(err)
 	}
 }

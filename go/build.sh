@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds what the Go packages bring along: netd for each platform in go/bin, and
-# libnetdvz.dylib in go/vz. Run it on a Mac with the SDK of macOS 27 after
+# Builds what the Go package brings along in go/bin: netd for each platform, and
+# libnetdvz.dylib. Run it on a Mac with the SDK of macOS 27 after
 # changes to netd, and commit the result. Needs rustup.
 #   go/build.sh          build all
 #   go/build.sh --check  whether they were built from the sources as they are
@@ -26,7 +26,7 @@ build aarch64-unknown-linux-musl linux-arm64
 build x86_64-apple-darwin darwin-amd64
 build aarch64-apple-darwin darwin-arm64
 LIBNETD=$T/aarch64-apple-darwin/release/libnetd.a hooks/vz/build.sh "$T/libnetdvz.dylib" >/dev/null
-gzip -9nc "$T/libnetdvz.dylib" > go/vz/libnetdvz.dylib.gz
+gzip -9nc "$T/libnetdvz.dylib" > go/bin/libnetdvz.dylib.gz
 if grep -alq -e "$HOME" -e "$PWD" "$T"/*/release/netd "$T/libnetdvz.dylib"; then echo "a path of this computer is in a program"; exit 1; fi
 sources > go/bin/SOURCES
-ls -l go/bin go/vz/*.gz
+ls -l go/bin

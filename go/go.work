@@ -1,7 +1,0 @@
-// For work in this repository, where both modules are at hand.
-go 1.26.0
-
-use (
-	.
-	./vz
-)

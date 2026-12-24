@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,7 +66,7 @@ func TestEverythingWithoutAVM(t *testing.T) {
 	check(t, err)
 	list, err := other.VMs()
 	check(t, err)
-	if !slices.Equal(list, []VM{a}) {
+	if !reflect.DeepEqual(list, []VM{a}) {
 		t.Fatal(list, a)
 	}
 	_, err = other.AddVM(VM{Name: "a", Link: Stream})
@@ -144,6 +145,26 @@ func TestEverythingWithoutAVM(t *testing.T) {
 	}
 }
 
+func TestBadVMsAreExplained(t *testing.T) {
+	n := spawn(t, Options{})
+	for _, c := range []struct {
+		vm   VM
+		want string
+	}{
+		{VM{Hypervisor: "xen"}, "unknown hypervisor"},
+		{VM{Hypervisor: QEMU, Link: VhostUser}, "MemoryMB"},
+		{VM{Hypervisor: QEMU, Path: "/tmp/x"}, "no path"},
+		{VM{Hypervisor: VZ, Link: Stream}, "vz"},
+	} {
+		if vm, err := n.AddVM(c.vm); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Error(vm, err)
+		}
+	}
+	if list, err := n.VMs(); err != nil || len(list) != 0 {
+		t.Error(list, err)
+	}
+}
+
 func TestBadOptionsAreExplained(t *testing.T) {
 	_, err := Spawn(Options{Subnet: "10.0.0.0/30", Program: os.Getenv("NETD")})
 	fails(t, err, "only /8 to /27")
@@ -205,9 +226,9 @@ func TestQEMU(t *testing.T) {
 	}
 	n := spawn(t, Options{})
 	kinds := []Link{"", Stream}
-	var vms []*QEMU
+	var vms []VM
 	for i, link := range kinds {
-		vm, err := n.AddQEMU(VM{Name: string(rune('a' + i)), Link: link}, 512)
+		vm, err := n.AddVM(VM{Name: string(rune('a' + i)), Hypervisor: QEMU, Link: link, MemoryMB: 512})
 		check(t, err)
 		vms = append(vms, vm)
 	}
@@ -223,7 +244,7 @@ func TestQEMU(t *testing.T) {
 	}
 }
 
-func runQEMU(t *testing.T, n *Network, vms []*QEMU, kernel, initrd string) {
+func runQEMU(t *testing.T, n *Network, vms []VM, kernel, initrd string) {
 	t.Helper()
 	for _, vm := range vms {
 		cmd := qemu(t, kernel, initrd)
@@ -236,17 +257,29 @@ func runQEMU(t *testing.T, n *Network, vms []*QEMU, kernel, initrd string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	var targets []string
 	for _, vm := range vms {
 		check(t, n.WaitPort(ctx, vm.Name, 7000))
-		c, err := n.Dial(ctx, vm.Name, 7000)
+		// The IPv6 address has the same digits as the other.
+		ip6 := "fd6e:6574:6400::" + vm.IP.String()[strings.LastIndex(vm.IP.String(), ".")+1:]
+		check(t, n.WaitPort(ctx, ip6, 7000))
+		targets = append(targets, vm.Name, ip6)
+		list, err := n.VMs()
+		check(t, err)
+		if !slices.ContainsFunc(list, func(v VM) bool { return v.Name == vm.Name && v.IP6.String() == ip6 }) {
+			t.Errorf("%s has not %s: %v", vm.Name, ip6, list)
+		}
+	}
+	for _, vm := range targets {
+		c, err := n.Dial(ctx, vm, 7000)
 		check(t, err)
 		echo(t, c)
-		host, err := n.Forward("127.0.0.1:0", vm.Name, 7000)
+		host, err := n.Forward("127.0.0.1:0", vm, 7000)
 		check(t, err)
 		c, err = net.Dial("tcp", host.String())
 		check(t, err)
 		echo(t, c)
-		udp, err := n.ForwardUDP("127.0.0.1:0", vm.Name, 7000)
+		udp, err := n.ForwardUDP("127.0.0.1:0", vm, 7000)
 		check(t, err)
 		c, err = net.Dial("udp", udp.String())
 		check(t, err)
@@ -289,9 +322,9 @@ func echoUDP(t *testing.T, c net.Conn) {
 	defer c.Close()
 	b := make([]byte, 9)
 	for range 50 { // datagrams may get lost
+		check(t, c.SetDeadline(time.Now().Add(100*time.Millisecond)))
 		_, err := c.Write([]byte("ping"))
 		check(t, err)
-		check(t, c.SetDeadline(time.Now().Add(100*time.Millisecond)))
 		if n, err := c.Read(b); err == nil && string(b[:n]) == "ping" {
 			return
 		}

@@ -9,271 +9,364 @@ guest, no changes to the hypervisor.
 </picture>
 
 * **One netd, many VMs.** Every VM reaches the host, the internet and the other
-  VMs, whatever hypervisor each one uses, over TCP, UDP and ping, IPv4 and IPv6.
-* **Shared memory where possible**: netd moves data straight between the VM's
-  memory and the host's sockets. More in [how it works](docs/design.md).
+  VMs over TCP, UDP and ping, IPv4 and IPv6.
+* **Two ways to use it**: a [Go library](#the-go-library), or the [`netd` command](#the-netd-command)
+  for everything else.
 
-## Pick your variant
+## Pick your option
 
-| Host | VMs run with | Variant | State |
+| Your VMs run with | netd | The usual way | Use it from |
 |---|---|---|---|
-| Linux, macOS | Go and QEMU | [1. Go package](#1-go) | tested |
-| macOS 27 | Go and [Code-Hex/vz](https://github.com/Code-Hex/vz) v4 | [1. Go package](#1-go) | tested, fastest on macOS |
-| macOS 27 | Swift, Objective-C | [2. C library](#2-swift-or-objective-c) | tested, fastest on macOS |
-| macOS | QEMU 7.2+ | [3. `netd vm exec`](#3-qemu-on-macos) | tested |
-| Linux | QEMU | [4. `--vhost-user-net`](#4-qemu-on-linux) | tested, fastest on Linux |
-| macOS, Linux | vfkit, Lima, other | [5. Unix socket](#5-any-hypervisor-with-a-unix-socket) | tested with QEMU and vz |
-| Windows | | | not supported yet |
+| [1. vz, macOS 27](#1-vz-on-macos-27) | **72 up, 55 down** | Apple's NAT: 71 up, 29 down | Go |
+| [2. QEMU, macOS](#2-qemu-on-macos) | **25 up, 20 down** | slirp: 3 up, 14 down | Go, command |
+| [3. QEMU, Linux](#3-qemu-on-linux) | **49 % up, 44 % down** ¹ | tap + vhost-net, as root: 45 % up, 35 % down ¹ | Go, command |
+| [4. vfkit, Lima, others](#4-others-with-a-unix-socket) | **31 up, 20 down** | gvproxy: 23 up, 11 down | command, Go |
 
-Tested with Linux guests. With vz, netd can run **as its own
-process** (VMs of several programs share one network) or **inside your program** (up to a fifth
-faster with one connection, twice as fast on a busy Mac).
+Gbit/s with 4 connections on an Apple M1; *up* is VM to host. ¹ Of the speed that the
+computer has without a VM, as the two were measured on different ones. All readings, and
+how they were taken: [benchmarks](docs/benchmarks.md). Guests were Linux. Windows hosts are not
+supported yet.
 
-## Benchmarks
+## 1. vz on macOS 27
 
-Gbit/s, higher is better. *Up* is VM to host, *down* is host to VM, with 1 or 4
-connections.
+For Go programs with [Code-Hex/vz](https://github.com/Code-Hex/vz) v4, on Apple
+silicon. netd shares the VM's memory.
 
-**macOS 27, Apple M1**
+| Apple M1, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM |
+|---|---|---|---|---|---|
+| **netd** | **83** | **72** | **64** | **55** | **62 to 68** |
+| **netd, `InProcess`** | **93** | **68** | **74** | **56** | **54 to 62** |
+| Apple's NAT | 93 | 71 | 33 | 29 | |
+| gvproxy, MTU 65520 | 23 | 23 | 9 | 11 | |
+| _the Mac's loopback, no VM_ | _109_ | _84_ | _116_ | _82_ | |
 
-| | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
-|---|---|---|---|---|---|---|
-| **vz, netd by itself** | **83.3** | **71.9** | **63.9** | **54.7** | **77** | **4836** |
-| **vz, netd in the program** | **93.3** | **67.9** | **73.6** | **56.2** | **91** | **4547** |
-| vz, Apple's NAT | 92.7 | 70.9 | 32.6 | 29.2 | 58 | 3448 |
-| vz, gvproxy, MTU 65520 | 23.3 | 23.4 | 9.5 | 11.2 | 110 | 46 |
-| vz, gvproxy (default MTU) | 3.9 | 4.0 | 1.6 | 1.4 | 108 | 45 |
-| **QEMU, netd** | **34.4** | **24.8** | **23.6** | **19.7** | **72** | **4736** |
-| QEMU, gvproxy, MTU 65520 | 16.8 | 16.6 | 3.5 | 3.7 | 99 | 45 |
-| QEMU, gvproxy (default MTU) | 3.4 | 3.4 | 3.0 | 2.5 | 99 | 45 |
-| QEMU, slirp (default) | 2.9 | 2.9 | 8.0 | 13.9 | 72 | 2501 |
-| _host's loopback, no VM_ | _109.3_ | _84.1_ | _116.3_ | _81.7_ | _18_ | _12711_ |
-
-| VM to VM, 1 connection | |
-|---|---|
-| **vz, netd by itself** | **62 to 68** |
-| **vz, netd in the program** | **54 to 62** |
-| **QEMU, netd** | **19** |
-
-**Linux, KVM** (share of the host's own loopback in brackets)
-
-| | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
-|---|---|---|---|---|---|---|
-| **QEMU, netd** `--vhost-user-net` | **48.9** (110 %) | **67.3** (49 %) | **48.8** (111 %) | **65.4** (44 %) | **27** | **8720** |
-| QEMU, tap + vhost-net (needs root) | 16.6 (75 %) | 19.5 (45 %) | 18.0 (81 %) | 15.1 (35 %) | 119 | 1913 |
-| QEMU, passt, vhost-user | 5.3 (24 %) | 10.2 (23 %) | 13.8 (63 %) | 7.8 (18 %) | 209 | 1348 |
-| QEMU, passt | 6.4 (29 %) | 7.2 (17 %) | 6.1 (28 %) | 5.7 (13 %) | 351 | 970 |
-| QEMU, gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 | 43 |
-| QEMU, slirp | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 | 929 |
-
-That is the best of the processors that were measured. The share of the loopback
-varies a lot between them:
-
-| netd | up, 1 | down, 1 | up, 4 | down, 4 |
-|---|---|---|---|---|
-| AMD EPYC 9V45, 9V74 | 100 to 110 % | 94 to 126 % | 40 to 49 % | 37 to 44 % |
-| Intel Xeon 6975P-C | 68 to 83 % | 87 to 90 % | 35 % | 31 % |
-| Intel Xeon 8573C, 8370C | 73 to 77 % | 90 to 93 % | 34 % | 27 % |
-| Intel Xeon 6973P-C | 60 to 75 % | 78 to 94 % | 31 % | 27 % |
-| AMD EPYC 7763, with [`-cpu` as below](#4-qemu-on-linux) | 65 to 81 % | 73 to 88 % | 44 % | 43 % |
-| AMD EPYC 7763, plain `-cpu host` | 37 to 53 % | 72 to 84 % | 43 % | 43 % |
-
-| tap + vhost-net, in the same runs | up, 1 | down, 1 | up, 4 | down, 4 |
-|---|---|---|---|---|
-| AMD EPYC 9V74 | 96 to 127 % | 118 % | 26 % | 34 % |
-| Intel Xeon 6973P-C | 74 % | 66 % | 22 % | 20 % |
-| AMD EPYC 7763, with `-cpu` as below | 79 to 94 % | 28 to 36 % | 31 % | 34 % |
-
-With 4 connections, a large part of the gap is copying: these computers have two cores with
-two threads each, and data for a VM is copied three times instead of twice. The
-copies alone, without a VM or a network card (`bench/ceiling.c`), reach 51 to 75 %
-of the loopback with 4 connections, and 86 to 157 % with one.
-
-Guests whose kernel clears all memory that it allocates, as Ubuntu's does, spend more
-time on that than on copying. With `init_on_alloc=0` on the guest's command line,
-which gives up that protection, one connection on a Xeon 6973P-C went from 60 to 72 %
-up and from 78 to 95 % down.
-
-On the M1, netd by itself has 86 % of the loopback for 4 uploads, and 67 % for 4
-downloads. Single uploads vary between 83 and 94 Gbit/s from run to run.
-
-In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
-
-<details><summary>How this was measured</summary>
-
-* VMs with 2 CPUs. macOS: medians of three rounds with `bench/compare_mac.py`;
-  VM to VM: single runs of `bench/vmtest/vz.sh`. Readings:
-  [`macos-m1.json`](bench/baseline/macos-m1.json).
-* Linux: GitHub's 4-CPU runners, whose processors differ. In the first table, netd ran on another one
-  (AMD EPYC 9V45) than the others, so compare the percentages. Speeds of netd are
-  from `bench.yml`, latency and connections from `ci.yml`. Readings of the others:
-  [`linux-kvm.json`](bench/baseline/linux-kvm.json).
-* gvproxy is [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock)
-  0.9.1. Its connection test stalls for about a minute.
-
-</details>
-
-## Use it
-
-Except for the Go package, build netd with `cargo build --release`. Give every VM
-its own socket and its own MAC address.
-
-### 1. Go
+**Step 1.** Add the library. netd comes with it; vz needs Xcode's command line tools.
 
 ```sh
 go get github.com/balajiv113/netd/go@vhost-user-net
-go get github.com/balajiv113/netd/go/vz@vhost-user-net   # only for Code-Hex/vz
 ```
 
-Nothing else has to be installed: netd comes with the package, which needs no cgo.
+**Step 2.** Start a network, once for all VMs.
 
 ```go
 import netd "github.com/balajiv113/netd/go"
 
-n, err := netd.Spawn(netd.Options{})   // a netd of its own, which ends with your program
+n, err := netd.Spawn(netd.Options{})   // ends with your program
 defer n.Close()
 ```
 
-**QEMU**, on Linux and macOS. The package gives you the fastest arguments for the
-system, and your program starts QEMU:
+**Step 3.** Add a VM, and give its `Device` to vz.
 
 ```go
-vm, err := n.AddQEMU(netd.VM{Name: "web"}, 2048)     // 2048: the same as -m
-cmd := exec.Command("qemu-system-x86_64", append(args, vm.Args...)...)
+vm, err := n.AddVM(netd.VM{Name: "web", Hypervisor: netd.VZ})
+
+config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory,
+	vz.WithCustomVirtioDevices(vm.Device))
 ```
 
-With KVM, use `"-cpu", "host"+n.Info().CPUFlags`: it is faster on some AMD processors.
+**Step 4.** Start the VM as always, and [reach it](#the-go-library).
 
-**Code-Hex/vz**, on macOS 27:
+As every program with vz, yours has to be signed with the entitlement
+`com.apple.security.virtualization`. Complete program: [`go/example/vz`](go/example/vz/main.go).
+
+`netd.Options{InProcess: true}` runs netd inside your program instead of next to it:
+faster with one connection, but an internal error of netd would end your program.
+
+## 2. QEMU on macOS
+
+Any released QEMU from 7.2 on.
+
+| Apple M1, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM |
+|---|---|---|---|---|---|
+| **netd** | **34** | **25** | **24** | **20** | **19** |
+| gvproxy, MTU 65520 | 17 | 17 | 3 | 4 | |
+| gvproxy, default MTU | 3 | 3 | 3 | 3 | |
+| slirp, QEMU's default | 3 | 3 | 8 | 14 | |
+
+### With Go
+
+**Steps 1 and 2** are [those of vz](#1-vz-on-macos-27). **Step 3.** Add a VM, and append
+its `Args` to yours.
 
 ```go
-import netdvz "github.com/balajiv113/netd/go/vz"
+vm, err := n.AddVM(netd.VM{Name: "web", Hypervisor: netd.QEMU, MemoryMB: 2048})   // as in -m
 
-vm, err := netdvz.AddVM(n, netd.VM{Name: "web"})
-config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(vm.Device))
+args := []string{"-M", "virt", "-accel", "hvf", "-cpu", "host", "-m", "2048", ...}
+cmd := exec.Command("qemu-system-aarch64", append(args, vm.Args...)...)
+err = cmd.Start()
 ```
 
-Either VM stays until `n.RemoveVM("web")`, and can be stopped and started again.
+**Step 4.** [Reach the VM](#the-go-library).
 
-**Then**, for either:
+### With the command
 
-```go
-host, err := n.Forward("127.0.0.1:8080", "web", 80)
-host, err = n.ForwardUDP("127.0.0.1:5353", "web", 53)
-err = n.WaitPort(ctx, "web", 22)
-conn, err := n.Dial(ctx, "web", 22)    // without a port on the host
-```
-
-* `netd.Connect(path)` uses a netd that runs already, started with `--control path`.
-* `netdvz.Start(options)` instead of `netd.Spawn` runs netd inside your program.
-* If your program has the hardened runtime, sign the library of `hooks/vz/build.sh`
-  with your team, and set `netdvz.Library` to its path.
-* Complete program: [`go/vz/example`](go/vz/example/main.go)
-
-### 2. Swift or Objective-C
-
-Link `hooks/vz/netd_vz.m`, `hooks/vz/netd_vz_core.c` and `target/release/libnetd.a`.
-Put [`netd.h`](crates/netd/include/netd.h) and [`netd_vz.h`](hooks/vz/netd_vz.h) in
-the bridging header.
-
-```swift
-if let e = netd_start("--net-vz /tmp/vm1.sock\n--net-vz /tmp/vm2.sock") { fatalError(String(cString: e)) }
-
-let device = netd_vz_device_create("/tmp/vm1.sock", mac1)!   // mac1: [UInt8]
-config1.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(device).takeRetainedValue()]
-```
-
-* netd as its own process: leave out `netd_start` and `libnetd.a`.
-* Complete program: [`vzguest.swift`](bench/vmtest/vzguest.swift)
-
-### 3. QEMU on macOS
+**Step 1.** [Install netd](#the-netd-command). **Step 2.** Start a network, once for all VMs.
 
 ```sh
-netd --control /tmp/netd.sock &
 export NETD_CONTROL=/tmp/netd.sock
+netd --control $NETD_CONTROL &
+```
 
-netd vm exec vm1 --mac 52:54:00:00:00:01 -- qemu-system-aarch64 ... \
+**Step 3.** Start QEMU through `netd vm exec`, which puts the connection in place of `{fd}`.
+
+```sh
+netd vm exec web --mac 52:54:00:00:00:01 -- \
+  qemu-system-aarch64 -M virt -accel hvf -cpu host -m 2048 ... \
   -netdev dgram,id=n0,local.type=fd,local.str={fd} \
   -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:01
 ```
 
-`netd vm exec` adds the VM, starts QEMU with the connection in place of `{fd}`, and
-removes the VM when QEMU ends. Uploads are five times faster than if QEMU connects
-to a socket by itself.
+The VM leaves the network when QEMU ends. Give every VM its own name and MAC address.
 
-### 4. QEMU on Linux
+**Step 4.** [Reach the VM](#the-netd-command).
+
+## 3. QEMU on Linux
+
+netd shares the VM's memory (vhost-user), and needs no root. Full speed takes Linux 6.9 or later.
+
+| KVM, Gbit/s (share of that computer's loopback) | up, 1 | up, 4 | down, 1 | down, 4 | latency µs |
+|---|---|---|---|---|---|
+| **netd** | **49** (110 %) | **67** (49 %) | **49** (111 %) | **65** (44 %) | **27** |
+| tap + vhost-net, needs root | 17 (75 %) | 20 (45 %) | 18 (81 %) | 15 (35 %) | 119 |
+| passt, vhost-user | 5 (24 %) | 10 (23 %) | 14 (63 %) | 8 (18 %) | 209 |
+| gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 |
+| slirp, QEMU's default | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 |
+
+netd was measured on a faster computer (AMD EPYC 9V45) than the others, so compare
+the percentages. It is the best of several processors: on Intel Xeons netd has 60 to
+83 % up and 78 to 94 % down with one connection, and 27 to 35 % with four.
+[All processors](docs/benchmarks.md#linux-kvm)
+
+### With Go
+
+The same code as [on macOS](#2-qemu-on-macos); `MemoryMB` is required here, as QEMU shares
+that memory with netd.
+
+```go
+vm, err := n.AddVM(netd.VM{Name: "web", Hypervisor: netd.QEMU, MemoryMB: 2048})
+
+args := []string{"-accel", "kvm", "-cpu", "host" + n.Info().CPUFlags, "-m", "2048", ...}
+cmd := exec.Command("qemu-system-x86_64", append(args, vm.Args...)...)
+```
+
+### With the command
+
+**Step 1.** [Install netd](#the-netd-command). **Step 2.** Start a network, once for all VMs.
 
 ```sh
-netd --vhost-user-net /tmp/vm1.sock --vhost-user-net /tmp/vm2.sock
+export NETD_CONTROL=/tmp/netd.sock
+netd --control $NETD_CONTROL &
+```
 
-qemu-system-x86_64 ... \
-  -object memory-backend-memfd,id=mem,size=2G,share=on -numa node,memdev=mem \
-  -chardev socket,id=c0,path=/tmp/vm1.sock -netdev vhost-user,id=n0,chardev=c0 \
+**Step 3.** Start QEMU through `netd vm exec`, which puts the socket in place of `{path}`.
+`size` has to be the same as `-m`.
+
+```sh
+netd vm exec web --mac 52:54:00:00:00:01 -- \
+  qemu-system-x86_64 -accel kvm -cpu host -m 2048 ... \
+  -object memory-backend-memfd,id=mem,size=2048M,share=on -numa node,memdev=mem \
+  -chardev socket,id=c0,path={path} -netdev vhost-user,id=n0,chardev=c0 \
   -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:01,rx_queue_size=1024,tx_queue_size=1024
 ```
 
-`size` has to be the VM's memory size (`-m`). Full speed needs Linux 6.9 or later.
+**Step 4.** [Reach the VM](#the-netd-command).
 
-On some AMD processors, such as EPYC 7003 (Zen 3), the way in which Linux copies is
-at times ten times slower, which halves uploads. netd says so when it starts, and
-`netd info` has it as `cpu_flags`: use `-cpu host,-fsrm,-erms` there.
+On some AMD processors, such as EPYC 7003 (Zen 3), use `-cpu host,-fsrm,-erms`: Linux
+copies up to ten times slower there otherwise. `netd info` shows `cpu_flags` if
+yours is one; in Go it is `n.Info().CPUFlags`.
 
-### 5. Any hypervisor with a Unix socket
+## 4. Others with a Unix socket
 
-| Socket | Example | netd |
-|---|---|---|
-| stream | QEMU `-netdev stream`, Lima `socket:` | `netd --net-stream /tmp/vm1.sock` |
-| datagram, macOS | vfkit `unixSocketPath`, `VZFileHandleNetworkDeviceAttachment` | `netd --net-dgram /tmp/vm1.sock` |
+netd makes a socket, and the hypervisor connects to it.
 
-With `VZFileHandleNetworkDeviceAttachment`, set `maximumTransmissionUnit` to 65535.
+| Apple M1, vz with a datagram socket, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 |
+|---|---|---|---|---|
+| **netd** | **26 to 39** | **31** | **18 to 23** | **20** |
+| gvproxy, MTU 65520 | 23 | 23 | 9 | 11 |
+| gvproxy, default MTU | 4 | 4 | 2 | 1 |
 
-### While VMs run
-
-Start netd with a control socket. VMs, port forwards and names can then come and
-go at any time:
+**Steps 1 and 2** are [those of QEMU](#with-the-command). **Step 3.** Make the socket, and
+point the hypervisor to it.
 
 ```sh
-netd --control /tmp/netd.sock &
-export NETD_CONTROL=/tmp/netd.sock
-
-netd vm add web --path /tmp/web.sock     # a socket for one more VM, by default for QEMU
-netd vm list
-netd forward add 127.0.0.1:8080 web:80
-netd forward add 127.0.0.1:5353/udp web:53
-netd dns add db.internal 192.168.5.16    # a name that VMs can look up
-netd wait web:80                         # until the VM accepts connections
-netd vm remove web
+netd vm add web --path /tmp/web.sock --link dgram
 ```
 
-| From | How |
+| Hypervisor | `--link` | Its setting |
+|---|---|---|
+| vfkit, macOS | `dgram` | `--device virtio-net,unixSocketPath=/tmp/web.sock` |
+| `VZFileHandleNetworkDeviceAttachment` | `dgram` | connect to it, with `maximumTransmissionUnit` 65535 |
+| Lima | `stream` | `networks: [{socket: /tmp/web.sock}]` |
+| QEMU without shared memory | `stream` | `-netdev stream,id=n0,addr.type=unix,addr.path=/tmp/web.sock` |
+
+Tested with vz and QEMU; not yet with vfkit and Lima.
+
+In Go: `n.AddVM(netd.VM{Name: "web", Link: netd.Dgram})`, whose result has the socket as `vm.Path`.
+
+## The Go library
+
+Needs Go 1.26. The netd program is part of it, so there is nothing else to install.
+
+| `n.AddVM(netd.VM{Hypervisor: ...})` | returns | which goes to |
+|---|---|---|
+| `netd.QEMU` | `vm.Args`, a `[]string` | QEMU's command line |
+| `netd.VZ` | `vm.Device` | `vz.WithCustomVirtioDevices` |
+| none | `vm.Path` | a hypervisor that connects to a socket |
+
+`vm.Name`, `vm.IP` and `vm.MAC` are there for all of them. Then:
+
+```go
+host, err := n.Forward("127.0.0.1:8080", "web", 80)      // a TCP port of the host leads to the VM; IPv6: see below
+host, err = n.ForwardUDP("127.0.0.1:5353", "web", 53)    // the same for UDP
+err = n.AddName("db.internal", vm.IP)                    // a name that all VMs can look up
+err = n.WaitPort(ctx, "web", 22)                         // until the VM accepts connections
+conn, err := n.Dial(ctx, "web", 22)                      // connect without a port on the host
+err = n.RemoveVM("web")
+```
+
+* A VM can be stopped and started again with the same `Args` or `Device`. It stays in
+  the network until `RemoveVM`.
+* `netd.Connect("/tmp/netd.sock")` instead of `netd.Spawn` uses a netd that was started
+  with `--control`, and so shares one network between programs.
+* `CGO_ENABLED=0` works, without `netd.VZ`: vz itself needs cgo on macOS.
+* If your program has the hardened runtime, sign the library that `hooks/vz/build.sh`
+  makes with your team, and set `netd.VZLibrary` to its path.
+
+## The netd command
+
+**Install** it with [Rust](https://rustup.rs):
+
+```sh
+git clone -b vhost-user-net https://github.com/balajiv113/netd && cd netd
+cargo build --release -p netd
+sudo cp target/release/netd /usr/local/bin/
+```
+
+**How it works.** One `netd` keeps running: that is the network. It listens on a
+control socket, and every other `netd ...` command talks to it there. They find the socket by
+`$NETD_CONTROL`, or `--control PATH`.
+
+```sh
+export NETD_CONTROL=/tmp/netd.sock
+netd --control $NETD_CONTROL &
+```
+
+| VMs | |
 |---|---|
-| Rust | `Network::start`, `add_vm`, `forward`, ... of the crate [`netd`](crates/netd/src/network.rs) |
-| Go | `netd.Spawn` or `netd.Connect`, then `n.AddVM`, `n.Forward`, ... of [`go`](go/netd.go) |
-| C, Swift | `netd_call` with JSON, or `netd_forward("127.0.0.1:8080=192.168.5.16:80")` |
-| any other language | JSON lines on the control socket |
+| `netd vm exec web -- COMMAND...` | start a hypervisor in the network; the VM is removed when it ends |
+| `netd vm add web --path /tmp/web.sock` | make a socket for a hypervisor that you start yourself |
+| `netd vm list` | names, IPv4 and IPv6 addresses, and whether they are connected |
+| `netd vm remove web` | |
 
-All commands and the JSON: [controlling netd](docs/control.md).
-
-To have forwards from the start, use `--forward 127.0.0.1:8080=192.168.5.16:80`, or
-`127.0.0.1:5353/udp=...` for UDP.
-
-### Addresses
-
-| | |
+| Reaching them | |
 |---|---|
-| 192.168.5.15, .16, .17, ... | VM 1, 2, 3, ... in the order of the options, over DHCP |
-| 192.168.5.2 | the host |
-| 192.168.5.3 | DNS |
-| fd6e:6574:6400::/64 | IPv6: VMs pick their own addresses, `::2` is the host, `::3` DNS |
+| `netd forward add 127.0.0.1:8080 web:80` | port 8080 of the host leads to port 80 of the VM |
+| `netd forward add 127.0.0.1:5353/udp web:53` | the same for UDP; [IPv6](#forwards-from-the-host-to-a-vm) works too |
+| `netd forward list`, `netd forward remove 127.0.0.1:8080` | |
+| `netd wait web:22` | until the VM accepts connections |
+| `ssh -o ProxyCommand='netd connect web:22' user@web` | without a port on the host |
+| `netd dns add db.internal 192.168.5.16` | a name that all VMs can look up |
+| `netd info` | the network's addresses |
 
-`--subnet` and `--subnet6` pick other networks, `--subnet6 none` does without IPv6, and `--leases FILE` keeps the address of every
-VM that is added with its MAC address.
+`netd info --help` lists all commands, and `netd --help` the options of the network. Programs
+in other languages can send the same commands as JSON: [controlling netd](docs/control.md).
 
-`netd --help` lists all options. Limits: [how it works](docs/design.md#limits).
+## Addresses
 
-## Development
+Every VM gets an IPv4 and an IPv6 address with the same last digits. Other VMs, and
+forwards from the host, reach it at both.
 
-`cargo test -p netd` needs no VM. `bench/vmtest/netvm.sh` (Linux) and
-`bench/vmtest/vz.sh` (macOS) test two VMs; `bench/run.py` and
-`bench/compare_mac.py` compare with other networks. After changes to netd,
-`go/build.sh` renews the programs that the Go packages bring along.
+| | IPv4 | IPv6 |
+|---|---|---|
+| network | 192.168.5.0/24 | fd6e:6574:6400::/64 |
+| the host | 192.168.5.2 | fd6e:6574:6400::2 |
+| DNS | 192.168.5.3 | fd6e:6574:6400::3 |
+| VM 1, 2, 3, ... in the order in which they are added | 192.168.5.15, .16, .17, ... | fd6e:6574:6400::15, ::16, ::17, ... |
+| how the VM gets it | DHCP | DHCPv6, announced by router advertisements |
+
+* A VM without a DHCPv6 client makes up its own IPv6 address in the same network, and
+  that works just as well. `netd vm list`, or `IP6` in what `n.VMs()` returns, has the one
+  that a VM really uses, as soon as its network is up.
+* `--subnet` and `--subnet6` pick other networks; `--subnet6 none` does without IPv6.
+* In Go: `Subnet`, `Subnet6` and `Leases` of `netd.Options`.
+
+### When a VM gets the same address again
+
+| What happens | Same addresses? |
+|---|---|
+| the VM stops and starts, or its hypervisor crashes | yes, as long as it was not removed from the network |
+| it is removed and added again, as `netd vm exec` does each time | yes, if it is added with the same MAC address |
+| netd itself starts again | yes, with the same MAC address and `--leases FILE` |
+
+`--leases FILE` (`Leases` in Go) is a JSON file with the IPv4 and MAC address of each VM. IPv6
+needs no entry of its own, as that address follows from the IPv4 one. Without the file,
+netd remembers them only while it runs. To pick an address yourself, use `--ip` of
+`netd vm add` and `netd vm exec`, or `IP` in Go.
+
+## Who reaches whom
+
+| From | To | TCP | UDP | ping | IPv4 | IPv6 |
+|---|---|---|---|---|---|---|
+| VM | another VM, at its address | ✓ | ✓ | ✓ | ✓ | ✓ |
+| VM | the host's 127.0.0.1 and ::1, at 192.168.5.2 and fd6e:6574:6400::2 | ✓ | ✓ | ✓ ¹ | ✓ | ✓ |
+| VM | the internet and the host's network | ✓ | ✓ | ✓ | ✓ | if the host has it |
+| host | VM, through a [forward](#forwards-from-the-host-to-a-vm) | ✓ | ✓ | | ✓ | ✓ |
+
+¹ netd answers itself. Nothing has to be set up for the first three. VMs talk to each other
+directly, without the host's network in between:
+
+```sh
+curl http://192.168.5.16/                  # in VM 1, to VM 2
+curl http://[fd6e:6574:6400::16]/          # the same over IPv6
+```
+
+### Forwards: from the host to a VM
+
+A forward is a port of the host that leads to a port of a VM. Which address of the *host*
+it has, and which address of the *VM* it leads to, are separate choices:
+
+| Forward | Host listens on | The VM gets it at |
+|---|---|---|
+| `netd forward add 127.0.0.1:8080 web:80` | IPv4, TCP | its IPv4 address |
+| `netd forward add 127.0.0.1:5353/udp web:53` | IPv4, UDP | its IPv4 address |
+| `netd forward add [::1]:8080 web:80` | IPv6, TCP | its IPv4 address |
+| `netd forward add [::1]:8080 [fd6e:6574:6400::15]:80` | IPv6, TCP | its IPv6 address |
+| `netd forward add [::1]:5353/udp [fd6e:6574:6400::15]:53` | IPv6, UDP | its IPv6 address |
+
+In Go:
+
+```go
+n.Forward("127.0.0.1:8080", "web", 80)                    // TCP, to the IPv4 address
+n.ForwardUDP("[::1]:5353", "fd6e:6574:6400::15", 53)      // UDP, to the IPv6 address
+```
+
+* A VM's name stands for its IPv4 address. Give the IPv6 address for a service that
+  only listens there.
+* With `127.0.0.1` or `[::1]` only this computer can connect. `0.0.0.0:8080` and
+  `[::]:8080` let the whole network in.
+* The VM sees 192.168.5.2 or fd6e:6574:6400::2 as the sender, not the client's address.
+* UDP answers go back to whoever has sent; netd forgets a sender after 90 quiet seconds.
+
+### DNS
+
+VMs learn the DNS server 192.168.5.3 over DHCP, and fd6e:6574:6400::3 over IPv6.
+
+1. A name that you have added is answered by netd itself.
+2. Everything else goes to the host's first nameserver, or the one of `--dns`, over UDP or TCP.
+
+```sh
+netd dns add db.internal 192.168.5.16            # an IPv4 address (A)
+netd dns add db6.internal fd6e:6574:6400::16     # an IPv6 address (AAAA)
+```
+
+In Go: `n.AddName("db.internal", vm.IP)`. A name has one address, and VMs do not get
+names by themselves.
+
+## More
+
+* [How it works, and its limits](docs/design.md)
+* [All benchmarks](docs/benchmarks.md)
+* **Development:** `cargo test -p netd` needs no VM. `bench/vmtest/netvm.sh` (Linux) and
+  `bench/vmtest/vz.sh` (macOS) test two VMs; `bench/compare_linux.py` and
+  `bench/compare_mac.py` compare with other networks. After changes to netd,
+  `go/build.sh` renews what the Go library brings along.

@@ -1,0 +1,83 @@
+# Benchmarks
+
+Gbit/s, higher is better. *Up* is VM to host, *down* is host to VM, with 1 or 4
+connections.
+
+## macOS 27, Apple M1
+
+| | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
+|---|---|---|---|---|---|---|
+| **vz, netd by itself** | **83.3** | **71.9** | **63.9** | **54.7** | **77** | **4836** |
+| **vz, netd in the program** | **93.3** | **67.9** | **73.6** | **56.2** | **91** | **4547** |
+| vz, Apple's NAT | 92.7 | 70.9 | 32.6 | 29.2 | 58 | 3448 |
+| vz, gvproxy, MTU 65520 | 23.3 | 23.4 | 9.5 | 11.2 | 110 | 46 |
+| vz, gvproxy (default MTU) | 3.9 | 4.0 | 1.6 | 1.4 | 108 | 45 |
+| **QEMU, netd** | **34.4** | **24.8** | **23.6** | **19.7** | **72** | **4736** |
+| QEMU, gvproxy, MTU 65520 | 16.8 | 16.6 | 3.5 | 3.7 | 99 | 45 |
+| QEMU, gvproxy (default MTU) | 3.4 | 3.4 | 3.0 | 2.5 | 99 | 45 |
+| QEMU, slirp (default) | 2.9 | 2.9 | 8.0 | 13.9 | 72 | 2501 |
+| _host's loopback, no VM_ | _109.3_ | _84.1_ | _116.3_ | _81.7_ | _18_ | _12711_ |
+
+| VM to VM, 1 connection | |
+|---|---|
+| **vz, netd by itself** | **62 to 68** |
+| **vz, netd in the program** | **54 to 62** |
+| **QEMU, netd** | **19** |
+
+On the M1, netd by itself has 86 % of the loopback for 4 uploads, and 67 % for 4
+downloads. Single uploads vary between 83 and 94 Gbit/s from run to run.
+
+In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
+
+## Linux, KVM
+
+(Share of the host's own loopback in brackets.)
+
+| | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
+|---|---|---|---|---|---|---|
+| **QEMU, netd** `--vhost-user-net` | **48.9** (110 %) | **67.3** (49 %) | **48.8** (111 %) | **65.4** (44 %) | **27** | **8720** |
+| QEMU, tap + vhost-net (needs root) | 16.6 (75 %) | 19.5 (45 %) | 18.0 (81 %) | 15.1 (35 %) | 119 | 1913 |
+| QEMU, passt, vhost-user | 5.3 (24 %) | 10.2 (23 %) | 13.8 (63 %) | 7.8 (18 %) | 209 | 1348 |
+| QEMU, passt | 6.4 (29 %) | 7.2 (17 %) | 6.1 (28 %) | 5.7 (13 %) | 351 | 970 |
+| QEMU, gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 | 43 |
+| QEMU, slirp | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 | 929 |
+
+That is the best of the processors that were measured. The share of the loopback
+varies a lot between them:
+
+| netd | up, 1 | down, 1 | up, 4 | down, 4 |
+|---|---|---|---|---|
+| AMD EPYC 9V45, 9V74 | 100 to 110 % | 94 to 126 % | 40 to 49 % | 37 to 44 % |
+| Intel Xeon 6975P-C | 68 to 83 % | 87 to 90 % | 35 % | 31 % |
+| Intel Xeon 8573C, 8370C | 73 to 77 % | 90 to 93 % | 34 % | 27 % |
+| Intel Xeon 6973P-C | 60 to 75 % | 78 to 94 % | 31 % | 27 % |
+| AMD EPYC 7763, with [`-cpu` flags](../README.md#3-qemu-on-linux) | 65 to 81 % | 73 to 88 % | 44 % | 43 % |
+| AMD EPYC 7763, plain `-cpu host` | 37 to 53 % | 72 to 84 % | 43 % | 43 % |
+
+| tap + vhost-net, in the same runs | up, 1 | down, 1 | up, 4 | down, 4 |
+|---|---|---|---|---|
+| AMD EPYC 9V74 | 96 to 127 % | 118 % | 26 % | 34 % |
+| Intel Xeon 6973P-C | 74 % | 66 % | 22 % | 20 % |
+| AMD EPYC 7763, with `-cpu` flags | 79 to 94 % | 28 to 36 % | 31 % | 34 % |
+
+With 4 connections, a large part of the gap is copying: these computers have two cores with
+two threads each, and data for a VM is copied three times instead of twice. The
+copies alone, without a VM or a network card (`bench/ceiling.c`), reach 51 to 75 %
+of the loopback with 4 connections, and 86 to 157 % with one.
+
+Guests whose kernel clears all memory that it allocates, as Ubuntu's does, spend more
+time on that than on copying. With `init_on_alloc=0` on the guest's command line,
+which gives up that protection, one connection on a Xeon 6973P-C went from 60 to 72 %
+up and from 78 to 95 % down.
+
+## How this was measured
+
+* VMs with 2 CPUs. macOS: medians of three rounds with `bench/compare_mac.py`;
+  VM to VM: single runs of `bench/vmtest/vz.sh`. Readings:
+  [`macos-m1.json`](../bench/baseline/macos-m1.json).
+* Linux: GitHub's 4-CPU runners, whose processors differ. In the first table, netd ran on another one
+  (AMD EPYC 9V45) than the others, so compare the percentages. Speeds of netd are
+  from `bench.yml`, latency and connections from `ci.yml`. Readings of the others:
+  [`linux-kvm.json`](../bench/baseline/linux-kvm.json).
+* gvproxy is [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock)
+  0.9.1. Its connection test stalls for about a minute.

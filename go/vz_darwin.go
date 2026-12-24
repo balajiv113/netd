@@ -1,17 +1,11 @@
-//go:build darwin
+//go:build cgo
 
-// Package netdvz connects virtual machines of github.com/Code-Hex/vz/v4 with
-// netd. It needs macOS 27.
-//
-//	n, err := netd.Spawn(netd.Options{})
-//	vm, err := netdvz.AddVM(n, netd.VM{Name: "web"})
-//	config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(vm.Device))
-//
-// The package needs no cgo of its own. The work is done by libnetdvz.dylib,
-// which comes along and is made by hooks/vz/build.sh. Packets do not pass
-// through Go: the package has vz create the device, and the library then takes
+package netd
+
+// Virtual machines of github.com/Code-Hex/vz/v4. The work is done by
+// libnetdvz.dylib, which comes along and is made by hooks/vz/build.sh. Packets do
+// not pass through Go: this has vz create the device, and the library then takes
 // it over (see native).
-package netdvz
 
 import (
 	"context"
@@ -30,15 +24,14 @@ import (
 	"github.com/Code-Hex/vz/v4"
 	"github.com/ebitengine/purego"
 
-	netd "github.com/balajiv113/netd/go"
 	"github.com/balajiv113/netd/go/internal/embedded"
 )
 
-// Library is the path of libnetdvz.dylib to use instead of the one that comes
+// VZLibrary is the path of libnetdvz.dylib to use instead of the one that comes
 // with this package. A program that is signed with the hardened runtime needs
 // it: such a program only loads what is signed by the same team. Set it before
 // anything else is used.
-var Library string
+var VZLibrary string
 
 // abi is what NETD_VZ_ABI in hooks/vz/netd_vz.h has to be.
 const abi = 4
@@ -54,27 +47,27 @@ type library struct {
 }
 
 var load = sync.OnceValues(func() (*library, error) {
-	path := Library
+	path := VZLibrary
 	if path == "" {
 		if len(dylib) == 0 {
-			return nil, errors.New("netdvz: no support for vz on Intel Macs")
+			return nil, errors.New("netd: vz is not supported on Intel Macs")
 		}
 		var err error
 		if path, err = embedded.File("libnetdvz.dylib", dylib); err != nil {
-			return nil, fmt.Errorf("netdvz: unpacking the library: %w", err)
+			return nil, fmt.Errorf("netd: unpacking the library: %w", err)
 		}
 	}
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
-		return nil, fmt.Errorf("netdvz: %w", err)
+		return nil, fmt.Errorf("netd: %w", err)
 	}
 	if _, err := purego.Dlsym(h, "netd_vz_abi"); err != nil {
-		return nil, fmt.Errorf("netdvz: %s is something else: %w", path, err)
+		return nil, fmt.Errorf("netd: %s is something else: %w", path, err)
 	}
 	var version func() uint32
 	purego.RegisterLibFunc(&version, h, "netd_vz_abi")
 	if v := version(); v != abi {
-		return nil, fmt.Errorf("netdvz: %s has version %d instead of %d", path, v, abi)
+		return nil, fmt.Errorf("netd: %s has version %d instead of %d", path, v, abi)
 	}
 	l := &library{}
 	purego.RegisterLibFunc(&l.start, h, "netd_start")
@@ -96,12 +89,8 @@ func text(p unsafe.Pointer) string {
 	return string(unsafe.Slice((*byte)(p), n))
 }
 
-// Start starts netd inside this program, once, instead of the process of its
-// own that netd.Spawn starts. With one connection it is up to a fifth faster,
-// and on a busy Mac up to twice. But an internal error of netd ends the
-// program, and Close only ends this access to the network: that and its VMs
-// last as long as the program. Program and Log of the options are not used.
-func Start(o netd.Options) (*netd.Network, error) {
+// inProcess is Spawn with Options.InProcess.
+func inProcess(o Options) (*Network, error) {
 	l, err := load()
 	if err != nil {
 		return nil, err
@@ -110,7 +99,7 @@ func Start(o netd.Options) (*netd.Network, error) {
 	args := o.Args()
 	for i := 0; i < len(args); i += 2 {
 		if strings.ContainsAny(args[i+1], "\n\r\x00") {
-			return nil, errors.New("netdvz: bad character in an option")
+			return nil, errors.New("netd: bad character in an option")
 		}
 		lines.WriteString(args[i] + " " + args[i+1] + "\n")
 	}
@@ -124,11 +113,11 @@ func Start(o netd.Options) (*netd.Network, error) {
 		c := closed
 		mu.Unlock()
 		if c {
-			return nil, nil, netd.ErrClosed
+			return nil, nil, ErrClosed
 		}
 		return l.request(ctx, request, file)
 	}
-	return netd.New(call, func() error {
+	return newNetwork(call, func() error {
 		mu.Lock()
 		defer mu.Unlock()
 		closed = true
@@ -188,57 +177,50 @@ func (l *library) request(ctx context.Context, request []byte, file *os.File) ([
 	}
 }
 
-// VM is a VM that runs with vz.
-type VM struct {
-	netd.VM
-	// Device is for vz.WithCustomVirtioDevices, of one virtual machine.
-	Device *vz.CustomVirtioDeviceConfiguration
-}
+// Device is for vz.WithCustomVirtioDevices.
+type Device = vz.CustomVirtioDeviceConfiguration
 
-// AddVM adds a VM to a network, whichever way that runs. The VM stays in the
-// network until it is removed with RemoveVM; it can stop and be started again.
-func AddVM(n *netd.Network, vm netd.VM) (*VM, error) {
-	if vm.Link != "" && vm.Link != netd.Vz {
-		return nil, fmt.Errorf("netdvz: vz has no link %s here", vm.Link)
+func (n *Network) addVZ(vm VM) (VM, error) {
+	if vm.Link != "" && vm.Link != Vz {
+		return VM{}, fmt.Errorf("netd: vz has no link %s", vm.Link)
 	}
-	vm.Link = netd.Vz
+	vm.Link = Vz
 	if vm.MAC == "" {
-		vm.MAC = netd.NewMAC()
+		vm.MAC = NewMAC()
 	}
 	mac, err := net.ParseMAC(vm.MAC)
 	if err != nil {
-		return nil, fmt.Errorf("netdvz: %w", err)
+		return VM{}, fmt.Errorf("netd: %w", err)
 	}
 	if _, err := load(); err != nil {
-		return nil, err
+		return VM{}, err
 	}
-	added, err := n.AddVM(vm)
+	added, err := n.addPath(vm)
 	if err != nil {
-		return nil, err
+		return VM{}, err
 	}
-	device, err := NewDevice(added.Path, mac)
-	if err != nil {
+	if added.Device, err = newDevice(added.Path, mac); err != nil {
 		_ = n.RemoveVM(added.Name)
-		return nil, err
+		if errors.Is(err, vz.ErrUnsupportedOSVersion) {
+			err = fmt.Errorf("netd: vz needs macOS 27: %w", err)
+		}
+		return VM{}, err
 	}
-	return &VM{VM: added, Device: device}, nil
+	return added, nil
 }
 
-// NewDevice returns a device for a socket of netd's option --net-vz, or of a VM
-// that was added with the link netd.Vz. That netd may start later, and come
-// back after a restart. Every VM needs a MAC address of its own.
-//
-// The device lives until the program ends.
-func NewDevice(socket string, mac net.HardwareAddr) (*vz.CustomVirtioDeviceConfiguration, error) {
+// newDevice returns a device that is served at a socket of netd. That may start
+// later, and come back after a restart. The device lives until the program ends.
+func newDevice(socket string, mac net.HardwareAddr) (*Device, error) {
 	l, err := load()
 	if err != nil {
 		return nil, err
 	}
 	if len(mac) != 6 {
-		return nil, fmt.Errorf("netdvz: bad MAC address %q", mac)
+		return nil, fmt.Errorf("netd: bad MAC address %q", mac)
 	}
 	if len(socket) == 0 || len(socket) > 103 {
-		return nil, errors.New("netdvz: the socket's path has to have 1 to 103 bytes")
+		return nil, errors.New("netd: the socket's path has to have 1 to 103 bytes")
 	}
 	c := &delegate{lib: l, socket: socket}
 	provider, err := vz.NewCustomVirtioDeviceDelegateProvider(c)

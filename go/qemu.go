@@ -12,29 +12,7 @@ import (
 	"syscall"
 )
 
-// QEMU is a VM that runs with QEMU.
-type QEMU struct {
-	VM
-	// Args are to be added to those that QEMU is started with. They are only of
-	// use to processes that this program starts.
-	Args []string
-}
-
-// AddQEMU adds a VM that runs with QEMU, of any released version from 7.2 on.
-// memoryMB has to be the VM's memory size (-m), which QEMU on Linux shares with
-// netd. If that is not wanted, set the VM's Link to Stream. Without a MAC
-// address the VM gets a random one.
-//
-// Starting QEMU is up to the program:
-//
-//	vm, err := n.AddQEMU(netd.VM{Name: "web"}, 2048)
-//	cmd := exec.Command("qemu-system-x86_64", append(args, vm.Args...)...)
-//
-// With KVM, "-cpu host"+n.Info().CPUFlags is the fastest processor for the VM.
-//
-// The VM stays in the network until it is removed with RemoveVM; QEMU can end and
-// be started again with the same Args.
-func (n *Network) AddQEMU(vm VM, memoryMB int) (*QEMU, error) {
+func (n *Network) addQEMU(vm VM) (VM, error) {
 	if vm.Link == "" {
 		vm.Link = Stream
 		switch runtime.GOOS {
@@ -45,7 +23,7 @@ func (n *Network) AddQEMU(vm VM, memoryMB int) (*QEMU, error) {
 		}
 	}
 	if vm.Path != "" {
-		return nil, errors.New("netd: a VM with QEMU has no path")
+		return VM{}, errors.New("netd: a VM with QEMU has no path")
 	}
 	if vm.MAC == "" {
 		vm.MAC = NewMAC()
@@ -54,40 +32,42 @@ func (n *Network) AddQEMU(vm VM, memoryMB int) (*QEMU, error) {
 	switch vm.Link {
 	case VhostUser:
 		// QEMU has no other way for this than a path.
-		if memoryMB <= 0 {
-			return nil, fmt.Errorf("netd: bad memory size %d MB", memoryMB)
+		if vm.MemoryMB <= 0 {
+			return VM{}, errors.New("netd: set MemoryMB to the size of the VM's memory, as in QEMU's -m")
 		}
-		added, err := n.AddVM(vm)
+		added, err := n.addPath(vm)
 		if err != nil {
-			return nil, err
+			return VM{}, err
 		}
-		return &QEMU{VM: added, Args: qemuArgs(added, memoryMB, 0)}, nil
+		added.Args = qemuArgs(added, vm.MemoryMB, 0)
+		return added, nil
 	case Dgram:
 		kind = syscall.SOCK_DGRAM
 	case Stream:
 	default:
-		return nil, fmt.Errorf("netd: QEMU has no link %s", vm.Link)
+		return VM{}, fmt.Errorf("netd: QEMU has no link %s", vm.Link)
 	}
 	ours, theirs, err := socketPair(kind)
 	if err != nil {
-		return nil, err
+		return VM{}, err
 	}
 	defer theirs.Close()
 	defer ours.Close()
 	buffers(ours)
 	socket, err := inherited(ours)
 	if err != nil {
-		return nil, err
+		return VM{}, err
 	}
 	added, err := n.add(vm, theirs)
 	if err != nil {
 		_ = syscall.Close(socket)
-		return nil, err
+		return VM{}, err
 	}
 	n.mu.Lock()
 	n.inherited = append(n.inherited, qemuSocket{added.Name, socket})
 	n.mu.Unlock()
-	return &QEMU{VM: added, Args: qemuArgs(added, 0, socket)}, nil
+	added.Args = qemuArgs(added, 0, socket)
+	return added, nil
 }
 
 // qemuSocket is what the QEMU of a VM inherits.

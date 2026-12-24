@@ -1,17 +1,15 @@
 //go:build unix
 
 // Package netd is a fast network for virtual machines on Linux and macOS: with
-// each other, the host, and the internet. It needs no root, no cgo, and nothing
+// each other, the host, and the internet. It needs no root, and nothing
 // that has to be installed, as it brings the netd program along.
 //
 //	n, err := netd.Spawn(netd.Options{})
 //	defer n.Close()
 //
-//	vm, err := n.AddQEMU(netd.VM{Name: "web"}, 2048) // vm.Args are for QEMU
+//	vm, err := n.AddVM(netd.VM{Name: "web", Hypervisor: netd.QEMU, MemoryMB: 2048}) // vm.Args are for QEMU
+//	vm, err := n.AddVM(netd.VM{Name: "db", Hypervisor: netd.VZ})                    // vm.Device is for vz
 //	host, err := n.Forward("127.0.0.1:8080", "web", 80)
-//
-// Virtual machines of github.com/Code-Hex/vz are added with AddVM of the package
-// github.com/balajiv113/netd/go/vz.
 package netd
 
 import (
@@ -39,7 +37,8 @@ type Options struct {
 	// 2 is the host, 3 the DNS server, and VMs begin at 15.
 	Subnet string
 	// Subnet6 is their IPv6 network, by default fd6e:6574:6400::/64, or "none".
-	// VMs pick their own addresses; 2 is the host, and 3 the DNS server.
+	// 2 is the host, 3 the DNS server, and VMs have the digits of their IPv4
+	// address: 192.168.5.15 is ::15.
 	Subnet6 string
 	// Resolver is where DNS queries of VMs go, by default to the first
 	// nameserver of the host.
@@ -55,6 +54,12 @@ type Options struct {
 	// network too, with Connect or the netd command.
 	Control string
 
+	// InProcess runs netd inside this program, on macOS, and only once. For vz
+	// that is up to a fifth faster with one connection, and up to twice on a busy
+	// Mac. But an internal error of netd ends the program, and Close only ends
+	// this access to the network: that and its VMs last as long as the program.
+	// Program and Log are not used.
+	InProcess bool
 	// Program is a netd to run instead of the one that comes with this package.
 	Program string
 	// Log gets netd's messages, by default none.
@@ -62,7 +67,7 @@ type Options struct {
 }
 
 // Args are the options as the netd program takes them, names and values in
-// turn, without Program and Log.
+// turn, without InProcess, Program and Log.
 func (o Options) Args() []string {
 	var a []string
 	if o.Subnet != "" {
@@ -89,6 +94,16 @@ func (o Options) Args() []string {
 	return a
 }
 
+// Hypervisor is what runs a VM.
+type Hypervisor string
+
+const (
+	// QEMU is any released version from 7.2 on, on Linux and macOS.
+	QEMU Hypervisor = "qemu"
+	// VZ is github.com/Code-Hex/vz/v4 on macOS 27.
+	VZ Hypervisor = "vz"
+)
+
 // Link is how a hypervisor hands over packets.
 type Link string
 
@@ -100,7 +115,7 @@ const (
 	Dgram Link = "dgram"
 	// Stream is QEMU's -netdev stream, on any system.
 	Stream Link = "stream"
-	// Vz is shared memory with a device of the package vz, on macOS 27.
+	// Vz is shared memory with VZ, on macOS 27.
 	Vz Link = "vz"
 )
 
@@ -109,18 +124,35 @@ const (
 type VM struct {
 	// Name is unique. By default one is made up.
 	Name string `json:"name,omitempty"`
+	// Hypervisor decides what AddVM returns: Args for QEMU, Device for VZ, and
+	// for any other, "", the Path of a socket to connect to.
+	Hypervisor Hypervisor `json:"-"`
+	// MemoryMB is the size of the VM's memory, as in QEMU's -m. QEMU on Linux
+	// needs it, as it shares the memory with netd.
+	MemoryMB int `json:"-"`
 	// MAC is its Ethernet address. A VM that comes back with the same one
 	// gets the same IP address.
 	MAC string `json:"mac,omitempty"`
 	// IP is by default the next one that is free.
 	IP netip.Addr `json:"ip"`
-	// Link is by default the fastest that QEMU has on this system.
+	// IP6 is the IPv6 address that the VM uses. It is known once the VM's
+	// network is up, so ask VMs for it. With a DHCPv6 client that is the one
+	// with the last digits of IP: fd6e:6574:6400::15 for 192.168.5.15.
+	IP6 netip.Addr `json:"ip6"`
+	// Link is by default the fastest there is for the hypervisor. With QEMU,
+	// Stream does without sharing memory.
 	Link Link `json:"link,omitempty"`
 	// Path is the socket that netd makes for the hypervisor.
 	Path string `json:"path,omitempty"`
 	// Connected tells whether the hypervisor is there. It is ignored when a VM
 	// is added.
 	Connected bool `json:"connected,omitempty"`
+
+	// Args are from AddVM, to be added to those that QEMU is started with. They
+	// are only of use to processes that this program starts.
+	Args []string `json:"-"`
+	// Device is from AddVM, for vz.WithCustomVirtioDevices.
+	Device *Device `json:"-"`
 }
 
 // Forward is an address of the host that leads to a port of a VM.
@@ -130,6 +162,8 @@ type Forward struct {
 	Host  netip.AddrPort `json:"host"`
 	VM    string         `json:"vm"`
 	Port  uint16         `json:"port"`
+	// IP6 tells whether it leads to the VM's IPv6 address.
+	IP6 bool `json:"ip6,omitempty"`
 }
 
 // Info is how a network was set up.
@@ -161,7 +195,7 @@ var ErrClosed = errors.New("netd: the network is closed")
 // Network is a running netd. All methods can be used at the same time. A VM is
 // given by its name or IP address, and "" is the first one.
 type Network struct {
-	call      Caller
+	call      caller
 	info      Info
 	close     func() error
 	once      sync.Once
@@ -174,13 +208,13 @@ type Network struct {
 	end       sync.Once
 }
 
-// Caller sends a request to netd and returns the answer, both JSON as in
+// caller sends a request to netd and returns the answer, both JSON as in
 // docs/control.md. The file, if any, belongs to the request, and stays the
 // caller's.
-type Caller func(ctx context.Context, request []byte, file *os.File) ([]byte, *os.File, error)
+type caller func(ctx context.Context, request []byte, file *os.File) ([]byte, *os.File, error)
 
-// New is a network that is reached in another way than those of this package.
-func New(call Caller, close func() error) (*Network, error) {
+// newNetwork returns the network that `call` reaches.
+func newNetwork(call caller, close func() error) (*Network, error) {
 	n := &Network{call: call, close: close, done: make(chan struct{})}
 	if _, err := n.ask(context.Background(), request{Cmd: "info"}, nil, &n.info); err != nil {
 		return nil, err
@@ -191,9 +225,13 @@ func New(call Caller, close func() error) (*Network, error) {
 	return n, nil
 }
 
-// Spawn starts a netd of its own for this program, in another process. It ends
-// with Close, and also if this program ends in any way.
+// Spawn starts a netd of its own for this program, in another process unless
+// Options.InProcess is set. It ends with Close, and also if this program ends in
+// any way.
 func Spawn(o Options) (*Network, error) {
+	if o.InProcess {
+		return inProcess(o)
+	}
 	path := o.Program
 	if path == "" {
 		if len(program) == 0 {
@@ -251,7 +289,7 @@ func Spawn(o Options) (*Network, error) {
 		}
 		return nil
 	}
-	n, err := New(p.call, stop)
+	n, err := newNetwork(p.call, stop)
 	if err != nil {
 		_ = stop()
 		if m := last.String(); m != "" {
@@ -277,7 +315,7 @@ func Connect(path string) (*Network, error) {
 		}
 		return c.(*net.UnixConn), nil
 	}}
-	n, err := New(p.call, func() error { p.close(); return nil })
+	n, err := newNetwork(p.call, func() error { p.close(); return nil })
 	if err != nil {
 		p.close()
 		return nil, err
@@ -308,10 +346,34 @@ func (n *Network) Close() error {
 	return n.err
 }
 
-// AddVM adds a VM whose hypervisor connects to a socket. Without a path the VM
-// gets a private one, which the result has. The VM stays until it is removed,
-// and its hypervisor can stop and come back.
-func (n *Network) AddVM(vm VM) (VM, error) {
+// AddVM adds a VM, and returns it with what its hypervisor needs. Starting that
+// is up to the program:
+//
+//	exec.Command("qemu-system-x86_64", append(args, vm.Args...)...)                            // QEMU
+//	vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(vm.Device)) // VZ
+//
+// With QEMU and KVM, "-cpu host"+n.Info().CPUFlags is the fastest processor.
+//
+// The VM stays until it is removed with RemoveVM. Its hypervisor can end, and be
+// started again with the same.
+func (n *Network) AddVM(vm VM) (added VM, err error) {
+	switch vm.Hypervisor {
+	case QEMU:
+		added, err = n.addQEMU(vm)
+	case VZ:
+		added, err = n.addVZ(vm)
+	case "":
+		added, err = n.addPath(vm)
+	default:
+		return VM{}, fmt.Errorf("netd: unknown hypervisor %q", vm.Hypervisor)
+	}
+	added.Hypervisor, added.MemoryMB = vm.Hypervisor, vm.MemoryMB
+	return added, err
+}
+
+// addPath adds a VM whose hypervisor connects to a socket. Without a path it is a
+// private one.
+func (n *Network) addPath(vm VM) (VM, error) {
 	if vm.Path == "" {
 		var err error
 		if vm.Path, err = n.newPath(); err != nil {
@@ -368,7 +430,8 @@ func (n *Network) VMs() (list []VM, err error) {
 }
 
 // Forward has connections to a TCP address of the host, like "127.0.0.1:8080",
-// go to a port of a VM. The result is that address; the host picks the port if
+// go to a port of a VM, given by name or address. They come to its IPv6 address if
+// that is given, and else to the IPv4 one. The result is that address; the host picks the port if
 // it is 0.
 func (n *Network) Forward(host, vm string, port uint16) (netip.AddrPort, error) {
 	return n.forward("", host, vm, port)

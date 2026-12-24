@@ -1,6 +1,6 @@
-//go:build darwin
+//go:build cgo
 
-package netdvz
+package netd
 
 import (
 	"sync"
