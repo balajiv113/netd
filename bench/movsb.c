@@ -13,7 +13,7 @@ static double speed(char *d0, char *s0, size_t n, int avx) {
 	for (; k % 16 || now() - t < 0.008; k++) {
 		void *d = d0, *s = s0;
 		size_t c = n;
-		if (avx) memcpy(d, s, c), __asm__ volatile("" ::: "memory");
+		if (avx) { memcpy(d, s, c); __asm__ volatile("" ::: "memory"); }
 		else __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(c) :: "memory");
 	}
 	return (double)k * n / (now() - t) / 1e9;
