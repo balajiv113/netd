@@ -14,7 +14,8 @@ For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
 that guests are not offered. pin=3, vmpin=0+1 and hostpin=2 keep netd, the VM and
 the host's programs on some CPUs; A and a are the two threads of the first core,
 B and b those of the second. thp=advise has the host use huge pages for
-shared memory, and append=idle=poll adds to the guest's command line. --tests up1 does only that one.
+shared memory, and append=idle=poll adds to the guest's command line;
+cpu=-fsrm+-erms takes features from its processor. --tests up1 does only that one.
 """
 
 import argparse
@@ -97,6 +98,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
+    cpu = ",".join(["host", *filter(None, opts.pop("cpu", "").split("+"))])
     thp, append = opts.pop("thp", None), opts.pop("append", "").replace("+", " ")
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
     procs = Procs()
@@ -144,7 +146,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
                 net = ["-chardev", f"socket,id=c0,path={s}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={queues}"]
                 dev += ",rx_queue_size=1024,tx_queue_size=1024" + (f",mq=on,vectors={2 * queues + 2}" if queues > 1 else "")
         log = w / "guest.log"
-        vm = procs.add([*pin["vmpin"], "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", vcpus, "-m", "1G",
+        vm = procs.add([*pin["vmpin"], "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", cpu, "-smp", vcpus, "-m", "1G",
                         "-object", "memory-backend-memfd,id=mem,size=1G,share=on", "-numa", "node,memdev=mem",
                         "-nodefaults", "-display", "none", "-serial", f"file:{log}", "-no-reboot", *net, "-device", dev,
                         "-kernel", KERNEL, "-initrd", initrd,
