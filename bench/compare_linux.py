@@ -97,7 +97,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
-    thp, append = opts.pop("thp", None), opts.pop("append", "")
+    thp, append = opts.pop("thp", None), opts.pop("append", "").replace("+", " ")
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
     procs = Procs()
     if thp:

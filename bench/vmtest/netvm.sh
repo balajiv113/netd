@@ -61,9 +61,18 @@ if grep -q compare= /proc/cmdline; then
     if grep -q ' detail' /proc/cmdline; then
       # How the speed changes, and what the guest's CPUs do meanwhile.
       now() { grep '^cpu[0-9]' /proc/stat | cut -d' ' -f1-9; grep -E 'CPU0|virtio' /proc/interrupts | tr -s ' '; grep -E 'NET|SCHED' /proc/softirqs | tr -s ' '; grep '^ctxt' /proc/stat; }
-      iperf3 -c $G -t 6 -i 0.5 --connect-timeout 5000 -P ${t#${t%?}} $R -f m >/tmp/i & sleep 3; now >/tmp/0; sleep 2; now >/tmp/1; wait $!
+      iperf3 -c $G -t 6 -i 0.5 --connect-timeout 5000 -P ${t#${t%?}} $R -f m >/tmp/i & sleep 3; now >/tmp/0
+      # With profile=2 nokaslr: which functions the ticks of these two seconds hit.
+      [ ! -e /proc/profile ] || echo >/proc/profile
+      sleep 2; now >/tmp/1; cat /proc/profile >/tmp/p 2>/dev/null; wait $!
+      [ ! -s /tmp/p ] || { grep -i ' [tw] ' /proc/kallsyms | grep -v '\[' | sort >/tmp/k; od -An -v -tu4 -w4 /tmp/p >/tmp/q; awk '
+        function hex(h, i, v) { v = 0; for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
+        FILENAME == "/tmp/k" { a = hex(substr($1, 8)); if ($3 == "_stext") base = a; at[n] = a; name[n++] = $3; next }
+        FNR == 1 { step = $1; next }
+        $1 > 0 { a = base + (FNR - 2) * step; while (k + 1 < n && at[k + 1] <= a) k++; hits[name[k]] += $1; all += $1 }
+        END { for (f in hits) printf "%d %.1f%% %s\n", hits[f], 100 * hits[f] / all, f }' /tmp/k /tmp/q | sort -rn | head -30 >/tmp/2; }
       while read -r l; do say "detail $l"; done </tmp/i
-      for f in 0 1; do while read -r l; do say "detail at $f $l"; done </tmp/$f; done
+      for f in 0 1 2; do [ ! -e /tmp/$f ] || while read -r l; do say "detail at $f $l"; done </tmp/$f; done
     fi
     for i in 1 2 3; do
       r=$(iperf3 -c $G -t $S -O 1 --connect-timeout 5000 -P ${t#${t%?}} $R -f m 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
