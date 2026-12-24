@@ -362,6 +362,9 @@ pub static EMBEDDED: AtomicBool = AtomicBool::new(false);
 /// the system picks, and 128 KB to 512 KB did equally well.
 const LOCAL_RCVBUF: usize = if cfg!(target_os = "macos") { 256 << 10 } else { 1 << 20 };
 
+static EVEN: LazyLock<bool> = LazyLock::new(|| knob("NETD_EVEN", 0) != 0);
+const PAGE: usize = 4096;
+
 /// Buffer sizes of sockets to the host itself; 0 leaves them to the system.
 static RCVBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_RCVBUF", local_rcvbuf(os::max_rcvbuf())));
 static SNDBUF: LazyLock<usize> = LazyLock::new(|| knob("NETD_SNDBUF", 0));
@@ -928,12 +931,28 @@ impl Tcp {
     }
 
     /// Writes the backlog to the host socket; collects finished descriptors.
-    fn flush(&mut self, batch: usize, iov: &mut Vec<libc::iovec>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
+    fn flush(&mut self, all: bool, batch: usize, iov: &mut Vec<libc::iovec>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
         if self.writing {
             return Ok(());
         }
         while self.writable && self.txq_bytes > 0 {
-            let want = self.gather(batch, iov);
+            let mut want = self.gather(batch, iov);
+            // Whole pages, and the rest with what comes next.
+            if *EVEN && !self.guest_fin && want % PAGE != 0 && (!all || want > PAGE) {
+                if want < PAGE {
+                    break;
+                }
+                let mut over = want % PAGE;
+                want -= over;
+                while let Some(v) = iov.last_mut() {
+                    if v.iov_len > over {
+                        v.iov_len -= over;
+                        break;
+                    }
+                    over -= v.iov_len;
+                    iov.pop();
+                }
+            }
             let n = unsafe { libc::writev(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32) };
             let res = if n < 0 { Err(errno()) } else { Ok(n as usize) };
             self.written(want, res, done, stats)?;
@@ -2901,7 +2920,7 @@ impl Dev {
             return;
         }
         if c.state != State::SynSent
-            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk, &mut self.spare)).is_err()
+            && c.flush(idle, self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk, &mut self.spare)).is_err()
         {
             self.abort(tok, true);
             return;
@@ -2920,7 +2939,7 @@ impl Dev {
             // Closing a socket with unread data would reset the peer.
             let _ = c.sync_socket(true, self.peek_off, 0, &mut self.junk, &mut self.spare);
             self.remove(tok);
-        } else if !c.later && (c.acked != c.rcv_nxt || c.discard > 0) {
+        } else if !c.later && (c.acked != c.rcv_nxt || c.discard > 0 || (*EVEN && c.writable && c.txq_bytes > 0)) {
             c.later = true;
             self.later.push(tok);
         }
