@@ -82,7 +82,8 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 The connection is one of these:
 
 * **`path`**: netd makes a socket there. The VM stays until it is removed, and
-  its hypervisor can stop and connect again. With `"once": true` the VM is removed
+  its hypervisor can stop and connect again, also right away: a connection waits
+  until netd is done with the last one. With `"once": true` the VM is removed
   when its hypervisor leaves.
 * **A descriptor** (`SCM_RIGHTS` with the request, or `fd` of `netd_call`): one end
   of a socket pair whose other end the hypervisor gets. The VM is removed when the

@@ -1470,21 +1470,6 @@ impl Dev {
         self.now = Instant::now();
         self.handle_events(events);
         let Some(mem) = self.mem.clone() else { return false };
-        // The first worker accepts for all.
-        if self.pair == 0 && self.listening != self.forwards.last.load(Ordering::SeqCst) {
-            let forwards = self.forwards.clone();
-            let list = forwards.list.lock().unwrap();
-            for f in list.iter().filter(|f| f.id > self.listening) {
-                if let Err(e) = self.poller.add(f.listener.fd(), Watch::Read, LISTENER_BIT | f.id) {
-                    eprintln!("netd: forward: {e}");
-                }
-            }
-            self.listening = self.forwards.last.load(Ordering::SeqCst);
-            drop(list);
-            for d in std::mem::take(&mut *self.forwards.clone().dials.lock().unwrap()) {
-                self.open_to_guest(d.stream.into(), d.to, Some(d.opened));
-            }
-        }
         let mut sig = self.tx_signalled;
         let vrings = self.vrings.clone();
         let again = {
@@ -1520,6 +1505,11 @@ impl Dev {
             // A look costs a system call, which work at hand can do without.
             if self.pump.is_none() || self.work.is_empty() || self.stats.passes.is_multiple_of(PUMPED_PASSES) {
                 self.poll_sockets();
+            }
+            // After the poll, as that takes the wakeup which came with them. The
+            // first worker accepts for all.
+            if self.pair == 0 && self.listening != self.forwards.last.load(Ordering::SeqCst) {
+                self.take_forwards();
             }
             if self.tick.is_some_and(|t| t.1 <= self.now) {
                 self.on_tick();
@@ -1727,6 +1717,23 @@ impl Dev {
             self.port.pairs[to].load.fetch_add(1, Ordering::Relaxed);
             self.me().load.fetch_sub(1, Ordering::Relaxed);
             self.migrate(tok, to);
+        }
+    }
+
+    /// Watches the forwards that were added, and opens the connections.
+    fn take_forwards(&mut self) {
+        let forwards = self.forwards.clone();
+        let list = forwards.list.lock().unwrap();
+        for f in list.iter().filter(|f| f.id > self.listening) {
+            if let Err(e) = self.poller.add(f.listener.fd(), Watch::Read, LISTENER_BIT | f.id) {
+                eprintln!("netd: forward: {e}");
+            }
+        }
+        self.listening = forwards.last.load(Ordering::SeqCst);
+        drop(list);
+        let dials = std::mem::take(&mut *forwards.dials.lock().unwrap());
+        for d in dials {
+            self.open_to_guest(d.stream.into(), d.to, Some(d.opened));
         }
     }
 
@@ -3463,12 +3470,16 @@ impl Switch {
             os::block_sigpipe();
             let path = first.as_ref().and_then(|f| f.1.clone());
             let name = path.clone().unwrap_or_else(|| ip.to_string());
+            let mut next = first.take().map(|f| f.0);
             while !stop.set.load(Ordering::SeqCst) {
-                let place = match (first.take(), &path) {
-                    (Some((p, _)), _) => Ok(p),
+                let place = match (next.take(), &path) {
+                    (Some(p), _) => Ok(p),
                     (None, Some(path)) if !once => Place::bind(path, attach),
                     _ => break,
                 };
+                if let (Ok(p), Some(path), false) = (&place, &path, once) {
+                    next = p.again(path);
+                }
                 let served = place.and_then(|p| serve_once(&sw, attach, p, &port, forwards.clone(), &stop));
                 *stop.live.lock().unwrap() = None;
                 sw.net.detach(index);
@@ -3506,6 +3517,17 @@ impl Place {
         eprintln!("netd: {} listening on {path}", attach.name());
         Ok(Place::Listening(l))
     }
+
+    /// The same place for the next hypervisor, which may come before netd is
+    /// done with the last one: it waits then, instead of being refused.
+    fn again(&self, path: &str) -> Option<Self> {
+        match self {
+            Place::Listening(link::Listening::Stream(l)) if std::fs::symlink_metadata(path).is_ok() => {
+                Some(Place::Listening(link::Listening::Stream(l.try_clone().ok()?)))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Makes room for a socket; other files stay.
@@ -3530,7 +3552,7 @@ fn serve_once(sw: &Switch, attach: Attach, place: Place, port: &Arc<Port>, forwa
     {
         return Ok(());
     }
-    // Only one frontend at a time; others are refused until it leaves.
+    // Only one frontend at a time; others wait until it leaves.
     let run: Box<dyn FnOnce() -> io::Result<()>> = if matches!(attach, Attach::Stream | Attach::Dgram) {
         let link = match place {
             Place::Listening(l) => link::Link::accept(l)?,

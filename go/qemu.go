@@ -28,11 +28,11 @@ func (n *Network) addQEMU(vm VM) (VM, error) {
 	if vm.MAC == "" {
 		vm.MAC = NewMAC()
 	}
-	kind := syscall.SOCK_STREAM
 	switch vm.Link {
-	case VhostUser:
-		// QEMU has no other way for this than a path.
-		if vm.MemoryMB <= 0 {
+	case VhostUser, Stream:
+		// With a path each QEMU has a new connection. A stream that the next
+		// one inherits could go on in the middle of a frame.
+		if vm.Link == VhostUser && vm.MemoryMB <= 0 {
 			return VM{}, errors.New("netd: set MemoryMB to the size of the VM's memory, as in QEMU's -m")
 		}
 		added, err := n.addPath(vm)
@@ -42,12 +42,10 @@ func (n *Network) addQEMU(vm VM) (VM, error) {
 		added.Args = qemuArgs(added, vm.MemoryMB, 0)
 		return added, nil
 	case Dgram:
-		kind = syscall.SOCK_DGRAM
-	case Stream:
 	default:
 		return VM{}, fmt.Errorf("netd: QEMU has no link %s", vm.Link)
 	}
-	ours, theirs, err := socketPair(kind)
+	ours, theirs, err := socketPair(syscall.SOCK_DGRAM)
 	if err != nil {
 		return VM{}, err
 	}
@@ -143,8 +141,8 @@ func buffers(f *os.File) {
 	})
 }
 
-// qemuArgs are the options for shared memory, or for a socket that QEMU has as
-// `fd`.
+// qemuArgs are the options for a socket with a path, or for one that QEMU has
+// as `fd`.
 func qemuArgs(vm VM, memoryMB, fd int) []string {
 	id := "netd-" + strings.ReplaceAll(vm.MAC, ":", "")
 	device := fmt.Sprintf("virtio-net-pci,netdev=%s,mac=%s", id, vm.MAC)
@@ -160,6 +158,6 @@ func qemuArgs(vm VM, memoryMB, fd int) []string {
 	case Dgram:
 		return []string{"-netdev", fmt.Sprintf("dgram,id=%s,local.type=fd,local.str=%d", id, fd), "-device", device + ",rx_queue_size=1024"}
 	default:
-		return []string{"-netdev", fmt.Sprintf("stream,id=%s,addr.type=fd,addr.str=%d", id, fd), "-device", device + ",rx_queue_size=1024"}
+		return []string{"-netdev", fmt.Sprintf("stream,id=%s,addr.type=unix,addr.path=%s", id, strings.ReplaceAll(vm.Path, ",", ",,")), "-device", device + ",rx_queue_size=1024"}
 	}
 }

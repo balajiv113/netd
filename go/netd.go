@@ -113,7 +113,8 @@ const (
 	// Dgram has a packet per datagram, on macOS: QEMU, vfkit, and
 	// VZFileHandleNetworkDeviceAttachment with an MTU of up to 65535.
 	Dgram Link = "dgram"
-	// Stream is QEMU's -netdev stream, on any system.
+	// Stream is QEMU's -netdev stream, on any system. On macOS Dgram is much
+	// faster when a VM sends.
 	Stream Link = "stream"
 	// Vz is shared memory with VZ, on macOS 27.
 	Vz Link = "vz"

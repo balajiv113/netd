@@ -174,13 +174,11 @@ fn sockets_with_a_name_take_one_hypervisor_after_another() {
 
     let v = net.add_vm(vm()).unwrap();
     assert_eq!((v.name.as_str(), v.connected), ("vm1", false));
-    for last in [1, 2] {
-        until("the socket is back", || UnixStream::connect(&path).is_ok_and(|s| {
-            let t = Tiny::new(s, last);
-            assert_eq!(t.dhcp(), v.ip);
-            assert_eq!(net.vm("vm1").unwrap().mac, Some(Mac(t.mac)));
-            true
-        }));
+    // The next one comes at once, and is not refused.
+    for last in 1..=50 {
+        let t = Tiny::new(UnixStream::connect(&path).unwrap(), last);
+        assert_eq!(t.dhcp(), v.ip);
+        assert_eq!(net.vm("vm1").unwrap().mac, Some(Mac(t.mac)));
     }
     // While it waits.
     until("it has left", || !net.vm("vm1").unwrap().connected);

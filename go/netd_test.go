@@ -233,7 +233,7 @@ func TestQEMU(t *testing.T) {
 		vms = append(vms, vm)
 	}
 	// Again with the same arguments, as after a crash.
-	for range 2 {
+	for range 3 {
 		runQEMU(t, n, vms, kernel, initrd)
 	}
 	for _, vm := range vms {
@@ -255,7 +255,7 @@ func runQEMU(t *testing.T, n *Network, vms []VM, kernel, initrd string) {
 			_ = cmd.Wait()
 		}()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	var targets []string
 	for _, vm := range vms {
@@ -287,7 +287,29 @@ func runQEMU(t *testing.T, n *Network, vms []VM, kernel, initrd string) {
 		check(t, n.Unforward(host.String()))
 		check(t, n.UnforwardUDP(udp.String()))
 	}
+	// They end in the middle of transfers in both directions.
+	for _, vm := range vms {
+		for _, mode := range []string{"U", "D"} {
+			c, err := n.Dial(ctx, vm.Name, 7000)
+			check(t, err)
+			defer c.Close()
+			_, err = c.Write([]byte(mode + "\x00\x00\x00\x00"))
+			check(t, err)
+			go func() {
+				if mode == "U" {
+					_, _ = io.Copy(c, zeros{})
+				} else {
+					_, _ = io.Copy(io.Discard, c)
+				}
+			}()
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
 }
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { return len(b), nil }
 
 func qemu(t *testing.T, kernel, initrd string) *exec.Cmd {
 	program, machine, console, accel := "qemu-system-x86_64", "q35", "ttyS0", "kvm"
