@@ -11,7 +11,8 @@ and gvproxy need $PASST and $GVPROXY.
 
 For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
 --busy-poll-us=0,bin=/path/to/netd, and NETD_WITHOUT is a mask of virtio features
-that guests are not offered.
+that guests are not offered. pin=3, vmpin=0+1 and hostpin=2 keep netd, the VM and
+the host's programs on some CPUs. --tests up1 does only that one.
 """
 
 import argparse
@@ -79,7 +80,8 @@ def measure(name, initrd, secs, crr=True, perf=None):
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
     procs = Procs()
-    pre = ["taskset", "-c", "0,1"] if kind == "native-2cpu" else []
+    pin = {k: ["taskset", "-c", v.replace("+", ",")] if (v := opts.pop(k, None)) else [] for k in ("pin", "vmpin", "hostpin")}
+    pre = ["taskset", "-c", "0,1"] if kind == "native-2cpu" else pin["hostpin"]
     try:
         ip = "172.30.0.1" if kind == "tap-vhost" else "127.0.0.1"
         if kind == "tap-vhost":
@@ -111,7 +113,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
             s = w / "a.sock"
             args = [x for k, v in opts.items() if k.startswith("--") for x in (k, v)]
             env = {**E, **{k: v for k, v in opts.items() if k.isupper() or k.startswith("NETD_")}}
-            procs.add([opts.get("bin", BIN / "netd"), "--net-stream" if kind == "netd-stream" else "--vhost-user-net", s, *args], w / "net.log", env=env)
+            procs.add([*pin["pin"], opts.get("bin", BIN / "netd"), "--net-stream" if kind == "netd-stream" else "--vhost-user-net", s, *args], w / "net.log", env=env)
             wait_for(s.exists)
             if kind == "netd-stream":
                 net = ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={s}"]
@@ -119,11 +121,11 @@ def measure(name, initrd, secs, crr=True, perf=None):
                 net = ["-chardev", f"socket,id=c0,path={s}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={queues}"]
                 dev += ",rx_queue_size=1024,tx_queue_size=1024" + (f",mq=on,vectors={2 * queues + 2}" if queues > 1 else "")
         log = w / "guest.log"
-        vm = procs.add(["qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", vcpus, "-m", "1G",
+        vm = procs.add([*pin["vmpin"], "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", vcpus, "-m", "1G",
                         "-object", "memory-backend-memfd,id=mem,size=1G,share=on", "-numa", "node,memdev=mem",
                         "-nodefaults", "-display", "none", "-serial", f"file:{log}", "-no-reboot", *net, "-device", dev,
                         "-kernel", KERNEL, "-initrd", initrd,
-                        "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}{'' if crr else ' nocrr'}"], w / "qemu.log")
+                        "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}{'' if crr and 'crr' in TESTS else ' nocrr'} tests={','.join(TESTS)}"], w / "qemu.log")
         if perf:
             wait_for(log.exists)
             profile(vm, log, perf)
@@ -149,8 +151,10 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--secs", type=int, default=2)
     ap.add_argument("--out")
+    ap.add_argument("--tests", default=",".join(TESTS))
     ap.add_argument("--profile", help="prefix of files for profiles of the host, of one more round; needs perf")
     a = ap.parse_args()
+    TESTS[:] = a.tests.split(",")
     a.ways = a.ways or [n for n in NOTES if possible(n)]
     initrd = Path(E.get("INITRD") or Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")) / "initrd.gz")
     # Builds netd as well.

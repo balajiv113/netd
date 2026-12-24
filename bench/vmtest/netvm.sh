@@ -54,7 +54,9 @@ if grep -q compare= /proc/cmdline; then
   G=$(grep -o 'compare=[^ ]*' /proc/cmdline | cut -d= -f2)
   [ $G != router ] || G=$(ip route | grep '^default' | cut -d' ' -f3)
   i=0; until timeout 2 nbench rr $G:7000 1 >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 20 ] || { say "FAIL no host at $G"; poweroff -f; }; sleep 0.5; done
+  T=$(grep -o 'tests=[^ ]*' /proc/cmdline | cut -d= -f2 | tr , ' '); T=" ${T:-up1 down1 up4 down4 rr crr} "
   for t in up1 down1 up4 down4; do
+    case $T in *" $t "*) ;; *) continue ;; esac
     R=; [ ${t%?} = up ] || R=-R
     for i in 1 2 3; do
       r=$(iperf3 -c $G -t $S -O 1 --connect-timeout 5000 -P ${t#${t%?}} $R -f m 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
@@ -62,6 +64,7 @@ if grep -q compare= /proc/cmdline; then
     done
     say "cmp $t $r (try $i)"
   done
+  case $T in *" rr "*) ;; *) say DONE; poweroff -f ;; esac
   say "cmp rr $(nbench rr $G:7000 5000 2>&1)"
   grep -q nocrr /proc/cmdline || say "cmp crr $(nbench crr $G:7000 2 2>&1)"
   say DONE; sleep 1; poweroff -f

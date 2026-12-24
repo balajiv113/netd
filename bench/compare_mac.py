@@ -131,7 +131,7 @@ def median(runs):
 
 def table(med, notes):
     base = med.get("native", {})
-    print("| | up1 | down1 | up4 | down4 | rr p50 µs | conn/s | |\n|---|---|---|---|---|---|---|---|")
+    print("| | " + " | ".join({"rr": "rr p50 µs", "crr": "conn/s"}.get(t, t) for t in TESTS) + " | |\n|---|" + "---|" * (len(TESTS) + 1))
     for n, m in med.items():
         cells = []
         for t in TESTS:

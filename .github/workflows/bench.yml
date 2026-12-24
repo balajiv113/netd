@@ -59,6 +59,11 @@ jobs:
             echo "${n%:*} of commit $sha"
           done
           chmod +x target/release/*
+          # What the guest does is from this commit: a later archive wins.
+          mkdir init
+          sed -n '/^cat > "$R\/init"/,/^EOS$/p' bench/vmtest/netvm.sh | sed '1d;$d' > init/init
+          chmod +x init/init
+          (cd init && echo init | cpio -o -H newc 2>/dev/null | gzip) >> guest/initrd.gz
       - name: QEMU and other networks
         run: |
           sudo apt-get update -qq
@@ -91,6 +96,7 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" >/dev/null
             ways+=(--profile "$PWD/profile-")
           fi
+          lscpu -e
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
             python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json "${ways[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
           for f in profile-*.txt; do [ ! -e "$f" ] || { echo "== $f"; cat "$f"; }; done
