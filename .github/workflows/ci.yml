@@ -151,4 +151,4 @@ jobs:
       # Small guests: two VMs have frozen this machine, which then reports nothing.
       - name: Two VMs
         timeout-minutes: 5
-        run: NO_BUILD=1 LINK=qemu SECS=2 NO_HOST=1 VCPUS=1 bench/vmtest/vz.sh
+        run: NO_BUILD=1 LINK=qemu SECS=1 TIMEOUT=150 NO_HOST=1 VCPUS=1 bench/vmtest/vz.sh
