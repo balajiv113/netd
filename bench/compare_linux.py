@@ -12,7 +12,8 @@ and gvproxy need $PASST and $GVPROXY.
 For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
 --busy-poll-us=0,bin=/path/to/netd, and NETD_WITHOUT is a mask of virtio features
 that guests are not offered. pin=3, vmpin=0+1 and hostpin=2 keep netd, the VM and
-the host's programs on some CPUs. --tests up1 does only that one.
+the host's programs on some CPUs. thp=advise has the host use huge pages for
+shared memory, and append=idle=poll adds to the guest's command line. --tests up1 does only that one.
 """
 
 import argparse
@@ -32,6 +33,7 @@ CACHE = Path(E.get("VMTEST_CACHE", Path.home() / ".cache" / "netd-vmtest")) / "x
 KERNEL = E.get("KERNEL", CACHE / "boot" / f"vmlinuz-{E.get('KVER', '6.8.0-147')}-generic")
 MAC = "52:54:00:00:00:0a"
 TAP = "ncmptap0"
+THP = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
 NOTES = {
     "native": "host loopback, all CPUs",
     "native-2cpu": "host loopback on as many CPUs as the guest has",
@@ -80,8 +82,12 @@ def measure(name, initrd, secs, crr=True, perf=None):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
+    thp, append = opts.pop("thp", None), opts.pop("append", "")
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
     procs = Procs()
+    if thp:
+        old = re.search(r"\[(\w+)\]", Path(THP).read_text())[1]
+        subprocess.run(["sudo", "tee", THP], input=thp, text=True, stdout=subprocess.DEVNULL, check=True)
     pin = {k: ["taskset", "-c", v.replace("+", ",")] if (v := opts.pop(k, None)) else [] for k in ("pin", "vmpin", "hostpin")}
     pre = ["taskset", "-c", "0,1"] if kind == "native-2cpu" else pin["hostpin"]
     try:
@@ -127,7 +133,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
                         "-object", "memory-backend-memfd,id=mem,size=1G,share=on", "-numa", "node,memdev=mem",
                         "-nodefaults", "-display", "none", "-serial", f"file:{log}", "-no-reboot", *net, "-device", dev,
                         "-kernel", KERNEL, "-initrd", initrd,
-                        "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}{'' if crr and 'crr' in TESTS else ' nocrr'} tests={','.join(TESTS)}"], w / "qemu.log")
+                        "-append", f"console=ttyS0 rdinit=/init quiet role=a secs={secs} compare={host}{more}{'' if crr and 'crr' in TESTS else ' nocrr'} tests={','.join(TESTS)} {append}"], w / "qemu.log")
         if perf:
             wait_for(log.exists)
             profile(vm, log, perf)
@@ -142,7 +148,12 @@ def measure(name, initrd, secs, crr=True, perf=None):
             print("\n".join(x for x in (w / "net.log").read_text().splitlines() if "stats" in x), file=sys.stderr)
         return res
     finally:
+        if thp:
+            huge = re.search(r"ShmemHugePages:.*", Path("/proc/meminfo").read_text())
+            print(f"{name}: {huge and huge[0]}", file=sys.stderr)
         procs.stop()
+        if thp:
+            subprocess.run(["sudo", "tee", THP], input=old, text=True, stdout=subprocess.DEVNULL, check=True)
         if kind == "tap-vhost":
             subprocess.run(["sudo", "ip", "link", "del", TAP])
 
