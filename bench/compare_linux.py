@@ -59,6 +59,8 @@ def cpu():
 def profile(vm, log, out):
     """What the host's CPUs do during the transfers."""
     for after, test in ((None, "up1"), ("up1", "down1"), ("down1", "up4"), ("up4", "down4")):
+        if test not in TESTS:
+            continue
         while after and f"cmp {after} " not in log.read_text(errors="replace"):
             if vm.poll() is not None:
                 return
