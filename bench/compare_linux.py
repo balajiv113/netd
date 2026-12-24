@@ -55,13 +55,14 @@ def cpu():
 
 
 def profile(vm, log, out):
-    """What the host's CPUs do during the transfers with four connections."""
-    for after, test in (("down1", "up4"), ("up4", "down4")):
-        while f"cmp {after} " not in log.read_text(errors="replace"):
+    """What the host's CPUs do during the transfers."""
+    for after, test in ((None, "up1"), ("up1", "down1"), ("down1", "up4"), ("up4", "down4")):
+        while after and f"cmp {after} " not in log.read_text(errors="replace"):
             if vm.poll() is not None:
                 return
             time.sleep(0.05)
-        time.sleep(1)
+        # The guest has to boot first.
+        time.sleep(1 if after else 4)
         data = out.with_suffix(".data")
         subprocess.run(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "1999", "-a", "-o", data, "--", "sleep", "1"], stderr=subprocess.DEVNULL)
         rep = ["sudo", "perf", "report", "-i", data, "--stdio", "-q", "--percent-limit", "0.4", "--sort"]
