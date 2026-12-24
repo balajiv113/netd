@@ -1,17 +1,58 @@
 # netd
 
-Fast networking for virtual machines on macOS and Linux. No root, no agent in the
-guest, no changes to the hypervisor.
+**VM networking that keeps up with your computer. No root.**
+
+One small program gives your virtual machines the host, the internet and each other, on
+macOS and Linux. While they are idle, so is netd.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img alt="Apple M1, one connection: netd has 83 Gbit/s from VM to Mac and 64 back, for 0.5 seconds of processor time per GB; gvproxy has 3.9 and 1.6, for 16" src="docs/speed-light.svg">
+</picture>
+
+<sub>Linux VM of Apple's Virtualization framework on an M1, one connection. *Tuned* is an MTU of 65520 set by hand.
+[All readings, and how they were taken](docs/benchmarks.md)</sub>
+
+* **Fast.** On a Mac 20 to 40 times gvproxy as it comes, 4 to 7 times a tuned one, and twice Apple's
+  NAT from Mac to VM. On Linux level with root's tap and vhost-net or ahead of it in most tests.
+* **Light.** An idle VM on a Mac with 20 open connections costs 0.000 % of the processor and 11 MB of memory with
+  vz, 0.005 % and 46 MB with QEMU.
+* **Nothing to set up.** No root, no driver, no agent in the VM, no patched QEMU.
+* **One network for all VMs.** They reach each other over IPv4 and IPv6, whatever runs them.
+* **Everything included.** DHCP, DNS with names of your own, TCP and UDP port forwards.
+
+> **Alpha.** It is tested with Linux guests on every change, but options may still change.
+> Windows hosts are not supported yet, and macOS guests are untested.
+
+## In your Go program
+
+```go
+n, err := netd.Spawn(netd.Options{})                                              // the network
+vm, err := n.AddVM(netd.VM{Name: "web", Hypervisor: netd.QEMU, MemoryMB: 2048})   // a VM in it
+
+cmd := exec.Command("qemu-system-aarch64", append(args, vm.Args...)...)           // your QEMU
+err = cmd.Start()
+
+host, err := n.Forward("127.0.0.1:8080", "web", 80)                               // localhost:8080 → VM
+```
+
+`go get github.com/balajiv113/netd/go@main` brings all of it. Not using Go? The
+[`netd` command](#the-netd-command) does the same.
+
+## What it is good for
+
+* **Development VMs on a Mac**, such as Lima's: pull images, sync files and use databases without waiting.
+* **Local Kubernetes** with several nodes that talk to each other.
+* **CI and shared computers** where you have no root.
+* **Apps that ship a VM**, and should not ask for a password.
+* **Sandboxes** that may use the internet, but not what listens on your `localhost`: `--host-access off`.
+
+## How it fits together
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
   <img alt="On each host, one netd connects all VMs with each other, the host and the internet" src="docs/architecture-light.svg">
 </picture>
-
-* **One netd, many VMs.** Every VM reaches the host, the internet and the other
-  VMs over TCP, UDP and ping, IPv4 and IPv6.
-* **Two ways to use it**: a [Go library](#the-go-library), or the [`netd` command](#the-netd-command)
-  for everything else.
 
 ## Pick your option
 
@@ -25,13 +66,13 @@ guest, no changes to the hypervisor.
 
 Gbit/s with 4 connections on an Apple M1; *up* is VM to host. ¹ Of the speed that the
 computer has without a VM, as the two were measured on different ones. All readings, and
-how they were taken: [benchmarks](docs/benchmarks.md). Guests were Linux. Windows hosts are not
-supported yet.
+how they were taken: [benchmarks](docs/benchmarks.md).
 
 ## 1. vz on macOS 27
 
 For Go programs with [Code-Hex/vz](https://github.com/Code-Hex/vz) v4, on Apple
-silicon. netd shares the VM's memory.
+silicon, with Linux guests from kernel 5.0 on. netd shares the VM's memory. Try macOS guests with
+[a socket](#4-others-with-a-unix-socket) instead; they are untested.
 
 | Apple M1, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM |
 |---|---|---|---|---|---|
@@ -44,7 +85,7 @@ silicon. netd shares the VM's memory.
 **Step 1.** Add the library. netd comes with it; vz needs Xcode's command line tools.
 
 ```sh
-go get github.com/balajiv113/netd/go@vhost-user-net
+go get github.com/balajiv113/netd/go@main
 ```
 
 **Step 2.** Start a network, once for all VMs.
@@ -228,8 +269,8 @@ take 0.3 ms, and 6.8 ms with `user-v2`.
 ```sh
 git clone https://github.com/lima-vm/lima && cd lima
 git checkout ce60afa      # what the patch was made for
-curl -L https://raw.githubusercontent.com/balajiv113/netd/vhost-user-net/docs/lima-user-v2.patch | git apply
-go get github.com/balajiv113/netd/go@vhost-user-net
+curl -L https://raw.githubusercontent.com/balajiv113/netd/main/docs/lima-user-v2.patch | git apply
+go get github.com/balajiv113/netd/go@main
 make
 ```
 
@@ -282,7 +323,7 @@ err = n.RemoveVM("web")
 **Install** it with [Rust](https://rustup.rs):
 
 ```sh
-git clone -b vhost-user-net https://github.com/balajiv113/netd && cd netd
+git clone https://github.com/balajiv113/netd && cd netd
 cargo build --release -p netd
 sudo cp target/release/netd /usr/local/bin/
 ```
@@ -410,7 +451,7 @@ names by themselves.
 ## More
 
 * [How it works, and its limits](docs/design.md)
-* [All benchmarks](docs/benchmarks.md)
+* [All benchmarks](docs/benchmarks.md), and [what may break with a new macOS](docs/private.md)
 * **Development:** `cargo test -p netd` needs no VM. `bench/vmtest/netvm.sh` (Linux) and
   `bench/vmtest/vz.sh` (macOS) test two VMs; `bench/compare_linux.py` and
   `bench/compare_mac.py` compare with other networks. After changes to netd,

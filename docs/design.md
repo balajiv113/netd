@@ -1,5 +1,14 @@
 # How netd works
 
+| In [`crates/netd/src`](../crates/netd/src) | |
+|---|---|
+| `main.rs`, `cli.rs`, `options.rs` | the `netd` command |
+| `lib.rs`, `network.rs`, `control.rs`, `ffi.rs` | the library: a network, its commands as JSON, and functions for other languages |
+| `engine/` | the core: connections, the switch between VMs, forwards, and a worker per queue |
+| `protocol/` | Ethernet, IP, TCP, UDP, ICMP, DHCP and DNS as bytes; knows nothing of sockets, VMs or the engine |
+| `vm/` | how VMs are attached: memory, virtqueues, vhost-user, sockets, and `vm/vz/` for Apple's framework |
+| `system/` | what differs between Linux and macOS |
+
 ## The guest's network device (`--vhost-user-net`, `--net-*`)
 
 ```
@@ -71,8 +80,19 @@ Frames are copied once more by the hypervisor, and need checksums.
 * netd fixes the receive buffer of its connections to the host's loopback at 1 MiB
   if `net.core.rmem_max` allows that; raise it if it is lower.
 
+### If netd or a VM fails
+
+* When netd ends, VMs go on without a network and use no processor time for it. VMs of vz connect
+  again by themselves once a netd has a VM with the same socket path; connections from before are reset
+  or time out. QEMU as started in the
+  README gets its connection only once, so it has to be started again.
+* A VM that sends damaged packets or breaks its own queues only harms its own network. Tests do that
+  with random data: `HOSTILE_SECS=60 HOSTILE_SEED=2 cargo test -p netd hostile`.
+
 ### Limits
 
+* Linux guests are tested. macOS guests are not: with vz, netd's device relies on how
+  Linux uses its queues, so give them vz's own network card and `--net-dgram`.
 * The guests' IPv6 addresses are private ones, so guests prefer IPv4 for what has
   both. Reaching the internet over IPv6 takes a host that can.
 * A guest that forwards packets itself, as with Docker, may ignore router

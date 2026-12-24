@@ -12,7 +12,7 @@
 <text x="116" y="221" font-size="18" font-weight="600" fill="#0969da" text-anchor="middle">shared memory</text>
 <rect x="214" y="70" width="168" height="92" rx="14" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5"/>
 <text x="298" y="109" font-size="22" font-weight="600" fill="#1f2328" text-anchor="middle">VM 2</text>
-<text x="298" y="139" font-size="19" font-weight="400" fill="#59636e" text-anchor="middle">vz, Swift</text>
+<text x="298" y="139" font-size="19" font-weight="400" fill="#59636e" text-anchor="middle">vz, Go</text>
 <path d="M298 165V267" stroke="#0969da" stroke-width="2.5"/>
 <path d="M292 172L298 165L304 172" fill="none" stroke="#0969da" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M292 260L298 267L304 260" fill="none" stroke="#0969da" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>

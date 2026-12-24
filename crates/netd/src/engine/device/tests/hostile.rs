@@ -55,15 +55,16 @@ fn end() -> Instant {
     Instant::now() + std::env::var("HOSTILE_SECS").map_or(Duration::from_millis(1500), |s| Duration::from_secs(s.parse().unwrap()))
 }
 
-/// Lets a packet only go to `port` of this computer, wherever it was going.
+/// Lets a packet only go to `port` of this computer, wherever it was going, or
+/// be of one of its pings.
 fn tame(f: &mut [u8], port: u16) {
     if f.len() < ETH + 40 {
         return;
     }
     let kind = ethernet::read(f).1;
     match kind {
-        EtherType::IP4 => f[ETH + 16..ETH + 20].copy_from_slice(&HOST.octets()),
-        EtherType::IP6 => f[ETH + 24..ETH + 40].copy_from_slice(&NET6.gateway.octets()),
+        EtherType::IP4 => f[ETH + 12..ETH + 20].copy_from_slice(&[GUEST.octets(), HOST.octets()].concat()),
+        EtherType::IP6 => f[ETH + 8..ETH + 40].copy_from_slice(&[GUEST6.octets(), NET6.gateway.octets()].concat()),
         _ => return,
     }
     let ip = &f[ETH..];
@@ -72,8 +73,11 @@ fn tame(f: &mut [u8], port: u16) {
         None if kind == EtherType::IP4 => usize::from(ip[0] & 15) * 4,
         None => IP6,
     };
-    if let Some(p) = f.get_mut(ETH + l4 + 2..ETH + l4 + 4) {
-        p.copy_from_slice(&port.to_be_bytes());
+    if let Some(p) = f.get_mut(ETH + l4..ETH + l4 + 4) {
+        // From one address and a few ports only: other tests need sockets, too.
+        p[0] = 2;
+        p[1] &= 31;
+        p[2..].copy_from_slice(&port.to_be_bytes());
     }
 }
 

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Apple M1, one connection. VM to Mac in Gbit/s: netd 83, Apple’s NAT 93, tuned gvproxy 23, gvproxy 3.9. Mac to VM: 64, 33, 9.5, 1.6. Processor seconds per GB, Mac to VM: 0.50, 0.60, 3.75, 16.1.">
+<rect x="4" y="4" width="1192" height="322" rx="20" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+<text x="172" y="138" font-size="19" font-weight="600" fill="#f0f6fc" text-anchor="end">netd</text>
+<text x="172" y="186" font-size="19" font-weight="400" fill="#9198a1" text-anchor="end">Apple’s NAT</text>
+<text x="172" y="234" font-size="19" font-weight="400" fill="#9198a1" text-anchor="end">gvproxy, tuned</text>
+<text x="172" y="282" font-size="19" font-weight="400" fill="#9198a1" text-anchor="end">gvproxy</text>
+<text x="192" y="48" font-size="21" font-weight="600" fill="#f0f6fc" text-anchor="start">VM to Mac</text>
+<text x="192" y="76" font-size="17" font-weight="400" fill="#9198a1" text-anchor="start">Gbit/s, more is better</text>
+<path d="M192 104V300" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M192 118h201.3a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-201.3z" fill="#4493f8"/>
+<text x="407.3" y="138" font-size="19" font-weight="700" fill="#f0f6fc" text-anchor="start">83</text>
+<path d="M192 166h226.0a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-226.0z" fill="#59636e"/>
+<text x="432.0" y="186" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">93</text>
+<path d="M192 214h52.9a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-52.9z" fill="#59636e"/>
+<text x="258.9" y="234" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">23</text>
+<path d="M192 262h5.6a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-5.6z" fill="#59636e"/>
+<text x="211.6" y="282" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">3.9</text>
+<text x="528" y="48" font-size="21" font-weight="600" fill="#f0f6fc" text-anchor="start">Mac to VM</text>
+<text x="528" y="76" font-size="17" font-weight="400" fill="#9198a1" text-anchor="start">Gbit/s, more is better</text>
+<path d="M528 104V300" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M528 118h226.0a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-226.0z" fill="#4493f8"/>
+<text x="768.0" y="138" font-size="19" font-weight="700" fill="#f0f6fc" text-anchor="start">64</text>
+<path d="M528 166h114.6a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-114.6z" fill="#59636e"/>
+<text x="656.6" y="186" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">33</text>
+<path d="M528 214h30.1a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-30.1z" fill="#59636e"/>
+<text x="572.1" y="234" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">9.5</text>
+<path d="M528 262h2.9a2.9 2.9 0 0 1 2.9 2.9v20.2a2.9 2.9 0 0 1 -2.9 2.9h-2.9z" fill="#59636e"/>
+<text x="543.8" y="282" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">1.6</text>
+<text x="864" y="48" font-size="21" font-weight="600" fill="#f0f6fc" text-anchor="start">Processor time, Mac to VM</text>
+<text x="864" y="76" font-size="17" font-weight="400" fill="#9198a1" text-anchor="start">seconds per GB, less is better</text>
+<path d="M864 104V300" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M864 118h3.6a3.6 3.6 0 0 1 3.6 3.6v18.8a3.6 3.6 0 0 1 -3.6 3.6h-3.6z" fill="#4493f8"/>
+<text x="881.2" y="138" font-size="19" font-weight="700" fill="#f0f6fc" text-anchor="start">0.50</text>
+<path d="M864 166h4.6a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-4.6z" fill="#59636e"/>
+<text x="882.6" y="186" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">0.60</text>
+<path d="M864 214h49.7a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-49.7z" fill="#59636e"/>
+<text x="927.7" y="234" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">3.75</text>
+<path d="M864 262h226.0a4.0 4.0 0 0 1 4.0 4.0v18.0a4.0 4.0 0 0 1 -4.0 4.0h-226.0z" fill="#59636e"/>
+<text x="1104.0" y="282" font-size="19" font-weight="400" fill="#9198a1" text-anchor="start">16.1</text>
+</svg>

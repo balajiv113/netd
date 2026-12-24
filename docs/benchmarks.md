@@ -29,6 +29,26 @@ downloads. Single uploads vary between 83 and 94 Gbit/s from run to run.
 
 In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
 
+### Processor time
+
+Seconds of processor time per GB, of the whole computer without what it uses when idle. In
+brackets: the network's own program. Lower is better.
+
+| | up, 1 | up, 4 | down, 1 | down, 4 | idle: processor | idle: wakeups/s | idle: memory |
+|---|---|---|---|---|---|---|---|
+| **vz, netd by itself** | **0.38** (0.09) | **0.66** (0.19) | **0.50** (0.10) | **0.61** (0.13) | **0.000 %** | **0** | **11 MB** |
+| vz, Apple's NAT | 0.22 | 0.38 | 0.60 | 0.95 | | | |
+| vz, gvproxy, MTU 65520 | 1.56 (0.70) | 1.95 (0.91) | 3.75 (2.08) | 3.82 (2.29) | 0.016 % | 2.9 | 34 MB |
+| vz, gvproxy (default MTU) | 8.30 (5.51) | 9.06 (6.07) | 16.07 (8.61) | 22.44 (13.66) | 0.016 % | 4.5 | 35 MB |
+| **QEMU, netd** | **0.96** (0.33) | **1.32** (0.53) | **1.30** (0.42) | **1.58** (0.47) | **0.005 %** | **1.1** | **46 MB** |
+| QEMU, gvproxy, MTU 65520 | 2.54 (1.40) | 2.84 (1.60) | 6.85 (3.71) | 6.79 (3.64) | 0.016 % | 3.7 | 32 MB |
+| QEMU, gvproxy (default MTU) | 9.94 (5.81) | 9.97 (5.89) | 9.67 (5.27) | 13.85 (7.84) | 0.014 % | 2.9 | 39 MB |
+| QEMU, slirp (default) | 7.75 | 7.67 | 1.94 | 1.45 | | | |
+
+* *Idle* is a VM with 20 open connections that nobody uses. Apple's NAT works in the kernel and
+  slirp in QEMU, so they have no program of their own to measure.
+* To measure it: `python3 bench/compare_mac.py --cpu`, with nothing else running.
+
 ## Lima, Apple M1
 
 Two Ubuntu VMs with 2 CPUs and 2 GB each, Lima `ce60afa` with
