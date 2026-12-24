@@ -2996,7 +2996,9 @@ impl Worker {
         }
         let mut events = Vec::with_capacity(os::MAX_EVENTS);
         let mut timeout = None;
-        loop {
+        // Looked at after each pass as well: that may have cleared the wakeup
+        // which came with it.
+        while !self.quit.load(Ordering::SeqCst) {
             self.poller.wait(&mut events, timeout);
             if self.quit.load(Ordering::SeqCst) {
                 return;
@@ -3140,6 +3142,8 @@ impl Switch {
             if let Some(path) = path {
                 remove_socket(&path);
             }
+            // `detach` returns then: nothing may listen for the guest any more.
+            drop(forwards);
             drop(end);
             gone();
         };

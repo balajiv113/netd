@@ -557,6 +557,10 @@ mod tests {
         unsafe {
             let pid = libc::fork();
             if pid == 0 {
+                // Copies would keep the sockets of other tests open.
+                for n in (3..1024).filter(|&n| n != fd.as_raw_fd() && n != tx.as_raw_fd()) {
+                    libc::close(n);
+                }
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 block_sigpipe();
                 for _ in 0..3 {

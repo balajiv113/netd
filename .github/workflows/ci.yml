@@ -35,6 +35,7 @@ jobs:
             target
           key: build-linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
       - name: Build and test
+        timeout-minutes: 8
         run: |
           for f in $(git ls-files '*.sh'); do bash -n "$f"; done
           cargo clippy --all-targets -- -D warnings
