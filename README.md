@@ -274,8 +274,8 @@ err = n.RemoveVM("web")
 * `netd.Connect("/tmp/netd.sock")` instead of `netd.Spawn` uses a netd that was started
   with `--control`, and so shares one network between programs.
 * `CGO_ENABLED=0` works, without `netd.VZ`: vz itself needs cgo on macOS.
-* If your program has the hardened runtime, sign the library that `hooks/vz/build.sh`
-  makes with your team, and set `netd.VZLibrary` to its path.
+* If your program has the hardened runtime, sign the library that
+  `go/build.sh --vz OUT` makes with your team, and set `netd.VZLibrary` to its path.
 
 ## The netd command
 

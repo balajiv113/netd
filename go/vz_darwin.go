@@ -3,7 +3,7 @@
 package netd
 
 // Virtual machines of github.com/Code-Hex/vz/v4. The work is done by
-// libnetdvz.dylib, which comes along and is made by hooks/vz/build.sh. Packets do
+// libnetdvz.dylib, which comes along and is made by build.sh. Packets do
 // not pass through Go: this has vz create the device, and the library then takes
 // it over (see native).
 
@@ -33,7 +33,7 @@ import (
 // anything else is used.
 var VZLibrary string
 
-// abi is what NETD_VZ_ABI in hooks/vz/netd_vz.h has to be.
+// abi is what NETD_VZ_ABI in crates/netd/include/netd.h has to be.
 const abi = 4
 
 type library struct {
@@ -244,7 +244,7 @@ func newDevice(socket string, mac net.HardwareAddr) (*Device, error) {
 		vz.WithCustomVirtioDeviceSpecificConfiguration(config), vz.WithCustomVirtioProvider(provider))
 }
 
-// native returns the Objective-C object behind one of vz's, or nil if vz has
+// PRIVATE, see docs/private.md: native returns the Objective-C object behind one of vz's, or nil if vz has
 // changed. It has no function for that, so this looks at its private fields. A
 // device that is out of reach is served through vz's functions instead, which
 // is slower; see fallback.

@@ -92,6 +92,12 @@ if grep -q compare= /proc/cmdline; then
     done
     say "cmp $t $r (try $i)"
   done
+  I=$(grep -o 'idle=[^ ]*' /proc/cmdline | cut -d= -f2)
+  if [ -n "$I" ]; then
+    # Connections that nothing happens on, as those of a shell.
+    for i in $(seq 20); do sleep $I | nc $G 7000 >/dev/null & done
+    say idle; sleep $I
+  fi
   case $T in *" rr "*) ;; *) say DONE; poweroff -f ;; esac
   say "cmp rr $(nbench rr $G:7000 5000 2>&1)"
   grep -q nocrr /proc/cmdline || say "cmp crr $(nbench crr $G:7000 2 2>&1)"

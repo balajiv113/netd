@@ -96,8 +96,8 @@ jobs:
             NO_BUILD=1 INITRD=guest/initrd.gz python3 bench/compare_linux.py native netd netd:bin=$PWD/target/release/netd-go; } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # GitHub's Intel Macs can run VMs, its ARM ones cannot. This one builds for ARM
-  # as well. The cards for vz need macOS 27, and are tested by hand:
-  # bench/vmtest/vz.sh with LINK=hook and LINK=local, and with GO=go also LINK=spawn.
+  # as well. The device for vz needs macOS 27, and is tested by hand:
+  # bench/vmtest/vz.sh with LINK=spawn, connect and local.
   mac:
     runs-on: macos-15-intel
     timeout-minutes: 20

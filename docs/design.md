@@ -35,11 +35,12 @@ connection does not hold up others.
 
 ### Apple's Virtualization framework (`--net-vz`)
 
-The device in `hooks/vz` is a custom virtio device in the program that runs the
-VM. It shares the guest's memory with netd, which can be a process of its own or
+netd brings its own virtio device, which the program that runs the VM loads as a
+library (`libnetdvz.dylib`, from `crates/netd/src/vm/vz`). It shares the guest's memory with netd, which can be a process of its own or
 a part of the program. Uploads go to host sockets straight from the guest's
 memory. For downloads the device finds the guest's queues in its memory, and netd
-fills the receive buffers itself.
+fills the receive buffers itself. That relies on things that Apple does not
+document: see [private.md](private.md).
 
 With netd as a process of its own, the device needs a thread, which runs at low
 priority: Macs have few fast cores, and netd, the host's program and the guest's

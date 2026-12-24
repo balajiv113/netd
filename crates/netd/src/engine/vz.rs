@@ -19,15 +19,23 @@ use super::ring::Vring;
 use super::{Pump, RXQ, TXQ, Worker, virtio};
 use crate::os;
 
-// See hooks/vz/netd_vz.h.
-const MAGIC: &[u8; 8] = b"netdvz02";
-const QUEUE: u16 = 256;
-const SLOT: u64 = 0x10100;
-const RINGS: [u64; 2] = [0, 0x4000];
-const AVAIL: u64 = 0x1000;
-const USED: u64 = 0x2000;
-const SLOTS: u64 = 0x50000;
-const SHARED: u64 = 1 << 56;
+// What both ends have to agree on.
+pub(crate) const MAGIC: &[u8; 8] = b"netdvz02";
+/// Descriptors per queue.
+pub(crate) const QUEUE: u16 = 256;
+/// Packet header and the largest frame.
+pub(crate) const SLOT: u64 = 0x10100;
+/// Descriptors per packet.
+pub(crate) const PARTS: usize = 64;
+// Offsets in the shared memory: each queue's rings, the lists of parts of the
+// packets from the guest, and buffers for packets in either direction.
+pub(crate) const RINGS: [u64; 2] = [0, 0x4000];
+pub(crate) const AVAIL: u64 = 0x1000;
+pub(crate) const USED: u64 = 0x2000;
+pub(crate) const TABLES: u64 = 0x8000;
+pub(crate) const SLOTS: u64 = 0x50000;
+/// Address of the shared memory in descriptors; others are the guest's.
+pub(crate) const SHARED: u64 = 1 << 56;
 
 const FEATURES: u64 = 1 << virtio::F_CSUM
     | 1 << virtio::F_GUEST_CSUM
@@ -144,9 +152,9 @@ fn shared_memory(size: u64) -> io::Result<OwnedFd> {
 }
 
 /// Whether the other end of a socket is this program.
-fn is_ours(s: &UnixStream) -> bool {
+pub(crate) fn is_ours(s: impl AsFd) -> bool {
     let (mut pid, mut len) = (0, size_of::<libc::pid_t>() as libc::socklen_t);
-    let e = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    let e = unsafe { libc::getsockopt(s.as_fd().as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
     e == 0 && pid as u32 == std::process::id()
 }
 

@@ -18,7 +18,7 @@ pub const USAGE: &str = "usage: netd [run] [options]
                            (QEMU: -netdev stream,id=n0,addr.type=unix,addr.path=PATH; Lima: socket: PATH)
   --net-dgram PATH         same over a Unix datagram socket, for Apple's Virtualization framework
                            (vfkit: --device virtio-net,unixSocketPath=PATH); macOS only
-  --net-vz PATH            same for programs with hooks/vz, which share the guest's memory; faster; macOS 27 only
+  --net-vz PATH            same for guests with netd's own device, which shares their memory; faster; macOS 27
   --run PATH -- COMMAND... start COMMAND, a hypervisor, connected to the --net-stream or --net-dgram socket PATH
                            of a running netd, through a file descriptor that replaces {fd} in its arguments.
                            Five times faster uploads from QEMU on macOS than if it connects itself

@@ -45,9 +45,9 @@ mod ring;
 mod switch;
 mod tcp;
 mod vhost;
-mod virtio;
+pub(crate) mod virtio;
 #[cfg(target_os = "macos")]
-mod vz;
+pub(crate) mod vz;
 mod wire;
 mod writer;
 
@@ -81,8 +81,8 @@ use tcp::*;
 /// Queue pairs offered per guest; QEMU's `queues=` picks how many are used.
 const MAX_PAIRS: usize = 8;
 /// Queues of a worker.
-const RXQ: usize = 0;
-const TXQ: usize = 1;
+pub(crate) const RXQ: usize = 0;
+pub(crate) const TXQ: usize = 1;
 const VNET: usize = 12;
 /// virtio-net, Ethernet, IPv4 and TCP headers in front of the payload; `hdrs`
 /// has them for either IP.

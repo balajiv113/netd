@@ -11,9 +11,14 @@ streams each way, and nbench for the latency of 64-byte requests (rr) and for
 connections per second (crr). Rounds are interleaved; the median is reported.
 crr runs once if it stalls: gvproxy then keeps the guest waiting for a minute.
 Nothing needs root, which leaves out QEMU's vmnet.
+With --cpu it measures the processor time that transfers take instead, and what
+is used while the VM is idle with 20 open connections. That of the whole
+computer is what tells contenders apart: some work in the kernel or in the
+hypervisor. Leave the computer alone meanwhile.
 """
 
 import argparse
+import ctypes
 import json
 import os
 import platform
@@ -23,6 +28,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -45,8 +51,8 @@ WAYS = {
     "vz-gvproxy": ("vz", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
     "vz-gvproxy-jumbo": ("vz", "gvproxy", "192.168.127.254", 65520, "MTU set by hand"),
     "vz-netd": ("vz", "--net-dgram", "192.168.5.2", None, "MTU 65520, --net-dgram"),
-    "vz-netd-local": ("vz", "local", "192.168.5.2", None, "MTU 65520, hooks/vz with netd in the VM's program"),
-    "vz-netd-hook": ("vz", "--net-vz", "192.168.5.2", None, "MTU 65520, hooks/vz"),
+    "vz-netd-local": ("vz", "local", "192.168.5.2", None, "MTU 65520, netd in the VM's program"),
+    "vz-netd-hook": ("vz", "connect", "192.168.5.2", None, "MTU 65520, netd as its own process"),
     "qemu-slirp": ("qemu", "slirp", "10.0.2.2", 1500, "-netdev user"),
     "qemu-gvproxy": ("qemu", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
     "qemu-gvproxy-jumbo": ("qemu", "gvproxy", "192.168.127.254", 65520, "MTU set by hand, socket from netd --run"),
@@ -91,6 +97,81 @@ def wait_for(what, timeout=20):
             return r
         time.sleep(0.05)
     raise RuntimeError("timeout")
+
+
+class Cpu(threading.Thread):
+    """Watches the processor time of programs, and of all of the computer."""
+
+    IDLE = 20  # seconds
+
+    def __init__(self, log, **pids):
+        super().__init__(daemon=True)
+        self.log, self.pids, self.seen, self.samples, self.done = log, pids, {}, [], False
+        self.lib = ctypes.CDLL(None)
+        num = (ctypes.c_uint32 * 2)()
+        self.lib.mach_timebase_info(num)
+        self.unit = num[0] / num[1] / 1e9
+        self.host = self.lib.mach_host_self()
+
+    def total(self):
+        ticks, n = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
+        self.lib.host_statistics(self.host, 3, ticks, ctypes.byref(n))  # HOST_CPU_LOAD_INFO
+        return (ticks[0] + ticks[1] + ticks[3]) / 100
+
+    def program(self, pid):
+        """Seconds, wakeups, bytes of memory."""
+        r = (ctypes.c_uint64 * 12)()  # rusage_info_v0
+        if self.lib.proc_pid_rusage(pid, 0, r):
+            return 0, 0, 0
+        return (r[2] + r[3]) * self.unit, r[4] + r[5], r[9]
+
+    def run(self):
+        while not self.done:
+            now = time.time()
+            self.samples.append((now, self.total(), {n: self.program(p) for n, p in self.pids.items()}))
+            for m in re.findall(r"cmp (\w+) .*receiver|NETVM: a (idle)", self.log.read_text(errors="replace")):
+                self.seen.setdefault(m[0] or m[1], now)
+            time.sleep(0.05)
+
+    def used(self, start, end):
+        a, b = (min(self.samples, key=lambda s: abs(s[0] - t)) for t in (start, end))
+        s = b[0] - a[0]
+        out = {"all": (b[1] - a[1]) / s}
+        for n in self.pids:
+            out[n] = (b[2][n][0] - a[2][n][0]) / s
+            out[n + "_wakeups"] = (b[2][n][1] - a[2][n][1]) / s
+            out[n + "_mb"] = b[2][n][2] / 1e6
+        return out
+
+    def results(self, res, secs, before):
+        """Per test: processors in use, less those in use before."""
+        self.done = True
+        self.join()
+        for t, at in self.seen.items():
+            u = self.used(at + 3, at + 3 + self.IDLE) if t == "idle" else self.used(at - secs, at - 0.05)
+            u["all"] -= before
+            res["cpu_" + t] = u
+
+
+def before(secs=3):
+    c = Cpu(None)
+    a = c.total()
+    time.sleep(secs)
+    return (c.total() - a) / secs
+
+
+def cpu_table(runs):
+    show = lambda v, how: "–" if v is None else format(v, how)
+    print("| | " + " | ".join(f"{t}: s/GB, network's own" for t in TESTS) + " | idle: network, wakeups/s | memory |\n|---|" + "---|" * (len(TESTS) + 2))
+    for n, rs in runs.items():
+        cells, mid = [], lambda f: statistics.median(v) if (v := [f(r) for r in rs if f(r) is not None]) else None
+        for t in TESTS:
+            per = lambda k: mid(lambda r: r[f"cpu_{t}"][k] / (r[t] / 8) if r.get(t) and f"cpu_{t}" in r and k in r[f"cpu_{t}"] else None)
+            cells.append(f"{show(per('all'), '.2f')}, {show(per('net'), '.2f')}")
+        idle = lambda k: mid(lambda r: r.get("cpu_idle", {}).get(k))
+        cells.append(f"{show(idle('net'), '.3%')}, {show(idle('net_wakeups'), '.1f')}")
+        cells.append(show(idle("net_mb"), ".0f") + " MB")
+        print(f"| {n} | " + " | ".join(cells) + " |")
 
 
 def servers(procs, w, ip, pre=()):
@@ -141,10 +222,11 @@ def table(med, notes):
         print(f"| {n} | " + " | ".join(cells) + f" | {notes[n]} |")
 
 
-def measure(name, vzguest, secs, crr=True):
+def measure(name, vztest, secs, crr=True, cpu=False):
     hyp, net, host, mtu, _ = WAYS[name]
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))  # socket paths have to be short
     procs = Procs()
+    quiet = before() if cpu else 0
     try:
         if host != "router":
             servers(procs, w, "127.0.0.1")
@@ -158,17 +240,21 @@ def measure(name, vzguest, secs, crr=True):
                        "-listen-vfkit" if hyp == "vz" else "-listen-qemu", listen], w / "net.log")
         elif net.startswith("--"):
             procs.add([BIN / "netd", net, s], w / "net.log")
+        elif net == "connect":
+            s = w / "control.sock"
+            procs.add([BIN / "netd", "--control", s], w / "net.log")
         if net not in ("nat", "slirp", "local"):
             wait_for(s.exists)
-        args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0' if ARM else 'ttyS0'} rdinit=/init quiet role=a secs={secs} compare={host}{'' if crr else ' nocrr'} tests={','.join(TESTS)}"
+        args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0' if ARM else 'ttyS0'} rdinit=/init quiet no_timer_check role=a secs={secs} compare={host}{'' if crr else ' nocrr'} tests={','.join(TESTS)}"
         args += f" mtu={mtu}" if mtu else ""
+        args += f" idle={Cpu.IDLE + 5}" if cpu else ""
         log = w / "guest.log"
         if hyp == "vz":
-            own = {"nat": "nat", "--net-vz": "hook", "local": "local"}.get(net, w / "vm.sock")
+            link = net if net in ("nat", "connect", "local") else "socket"
             env = {**E, "MTU": str(mtu or 65535)}
-            if net == "local":
-                env["NETD_OPTIONS"] = f"--net-vz {s}"
-            vm = procs.add([vzguest, E["KERNEL"], E["INITRD"], args, MAC, s, own, "-"], log, env=env)
+            if net == "connect":
+                env["NETD_CONTROL"] = str(s)
+            vm = procs.add([vztest, E["KERNEL"], E["INITRD"], link, args, MAC, w / "a.sock", "-"], log, env=env)
         else:
             dev, run = f"virtio-net-pci,netdev=n0,mac={MAC},rx_queue_size=1024,romfile=", []
             if net == "slirp":
@@ -185,11 +271,18 @@ def measure(name, vzguest, secs, crr=True):
         if host == "router":
             # The address exists once the guest has it.
             servers(procs, w, wait_for(lambda: re.search(r"router ([\d.]+)", log.read_text(errors="replace")))[1])
+        if cpu:
+            # The last one is the VM's; before that, the network's.
+            own = {"net": procs[2].pid} if net not in ("nat", "slirp", "local") else {}
+            watch = Cpu(log, vm=vm.pid, **own)
+            watch.start()
         try:
             vm.wait(8 * secs + 130)
         except subprocess.TimeoutExpired:
             pass
         res = results(log)
+        if cpu:
+            watch.results(res, secs, quiet)
         if any(res[t] is None for t in TESTS if crr or t != "crr"):
             print(f"{name}: incomplete, see {w}", file=sys.stderr)
         return res
@@ -207,24 +300,19 @@ def build(w, vz):
                        stderr=subprocess.DEVNULL)
     if not vz:
         return None
-    (w / "e.plist").write_text('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
-                               "<key>com.apple.security.virtualization</key><true/></dict></plist>")
-    v = ROOT / "bench" / "vmtest" / "vzguest.swift"
-    h = ROOT / "hooks" / "vz"
-    how = ["-D", "NO_HOOK"]
-    if CARDS:
-        subprocess.run(["clang", "-O2", "-fobjc-arc", "-c", "-o", w / "hook.o", h / "netd_vz.m"], check=True)
-        subprocess.run(["clang", "-O2", "-c", "-o", w / "core.o", h / "netd_vz_core.c"], check=True)
-        (w / "vzguest.h").write_text(f'#include "{h}/netd_vz.h"\n#include "{ROOT}/crates/netd/include/netd.h"\n')
-        how = ["-import-objc-header", w / "vzguest.h", w / "hook.o", w / "core.o", BIN / "libnetd.a"]
-    subprocess.run(["swiftc", "-O", "-o", w / "vzguest", v, *how], check=True)
-    subprocess.run(["codesign", "-s", "-", "--entitlements", w / "e.plist", w / "vzguest"], check=True, stderr=subprocess.DEVNULL)
-    return w / "vzguest"
+    if CARDS and "LIBNETDVZ" not in E:
+        E["LIBNETDVZ"] = str(w / "libnetdvz.dylib")
+        subprocess.run([ROOT / "go/build.sh", "--vz", E["LIBNETDVZ"]], check=True)
+    out = w / "vztest"
+    subprocess.run([E.get("GO", "go"), "build", "-o", out, "./internal/vztest"], cwd=ROOT / "go", check=True)
+    subprocess.run(["codesign", "-f", "-s", "-", "--entitlements", ROOT / "go/example/vz/vz.entitlements", out], check=True,
+                   stderr=subprocess.DEVNULL)
+    return out
 
 
 def possible(name):
     hyp, net, *_ = WAYS[name]
-    return ((net not in ("local", "--net-vz") or CARDS) and (net != "gvproxy" or "GVPROXY" in E)
+    return ((net not in ("local", "connect") or CARDS) and (net != "gvproxy" or "GVPROXY" in E)
             and (hyp != "qemu" or shutil.which(QEMU) is not None))
 
 def first_line(argv):
@@ -241,13 +329,16 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--secs", type=int, default=2)
     ap.add_argument("--out")
+    ap.add_argument("--cpu", action="store_true")
     a = ap.parse_args()
+    if a.cpu:
+        TESTS[4:] = []
     a.ways = a.ways or [n for n in WAYS if possible(n)]
-    vzguest = build(Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")), any(WAYS[n][0] == "vz" for n in a.ways))
+    vztest = build(Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")), any(WAYS[n][0] == "vz" for n in a.ways))
     runs = {n: [] for n in a.ways}
     for i in range(a.rounds):
         for n in a.ways:
-            runs[n].append(measure(n, vzguest, a.secs, all(r.get("crr_secs", 0) < 10 for r in runs[n])))
+            runs[n].append(measure(n, vztest, a.secs, all(r.get("crr_secs", 0) < 10 for r in runs[n]), a.cpu))
             print(f"round {i + 1} {n}: {runs[n][-1]}", file=sys.stderr, flush=True)
     med = median(runs)
     if a.out:
@@ -261,6 +352,8 @@ def main():
             "netd": first_line(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"]),
         }
         Path(a.out).write_text(json.dumps({"about": about, "median": med, "runs": runs}, indent=1) + "\n")
+    if a.cpu:
+        cpu_table({n: rs for n, rs in runs.items() if WAYS[n][0]})
     table(med, {n: w[4] for n, w in WAYS.items()})
 
 

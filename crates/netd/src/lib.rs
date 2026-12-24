@@ -16,6 +16,8 @@ mod network;
 mod options;
 mod os;
 mod seg;
+#[cfg(target_os = "macos")]
+pub mod vz;
 
 pub use network::{Forward, Info, Link, Mac, Network, NewVm, Options, Proto, Subnet, Subnet6, Vm};
 

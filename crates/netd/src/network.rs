@@ -168,7 +168,7 @@ pub enum Link {
     /// A frame per datagram: QEMU's `-netdev dgram`, vfkit, krunkit, and Apple's
     /// Virtualization framework. macOS only.
     Dgram,
-    /// Shared memory with a card of hooks/vz. macOS 27.
+    /// Shared memory, for guests of Apple's framework with netd's device. macOS 27.
     Vz,
 }
 
@@ -558,7 +558,7 @@ impl Network {
     /// Removes a guest, by name or address: its connections and port forwards
     /// end, and its socket goes away.
     ///
-    /// Not to be called on the queue of a VM with a card of hooks/vz.
+    /// Not to be called on the queue of a VM with netd's device for vz.
     pub fn remove_vm(&self, vm: &str) -> Result<(), String> {
         if vm.is_empty() {
             return Err("which VM?".into());

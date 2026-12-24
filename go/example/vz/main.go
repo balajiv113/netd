@@ -1,26 +1,18 @@
 //go:build darwin && cgo
 
-// Boots Linux guests that are connected by netd:
+// A Linux VM of Apple's Virtualization framework that netd connects, with its
+// port 22 as port 2222 of the Mac:
 //
-//	example KERNEL INITRD {CMDLINE MAC SOCKET LINK LOG}...
+//	go build -o example ./example/vz
+//	codesign -s - --entitlements vz.entitlements example
+//	./example KERNEL INITRD
 //
-// LINK is where netd is:
-//
-//	spawn  in a process that this program starts
-//	local  in this program
-//
-// Both take $NETD_CONTROL, $NETD_DNS and $NETD_FORWARD (ADDR=[IP:]PORT)
-// as the netd program has them. A guest's console goes to LOG, or to standard
-// output if that is "-". The program has to be signed with the entitlement
-// com.apple.security.virtualization. bench/vmtest/vz.sh uses it with GO=go.
+// Needs macOS 27. vz.entitlements is next to this file.
 package main
 
 import (
 	"log"
-	"net/netip"
 	"os"
-	"strconv"
-	"strings"
 
 	"github.com/Code-Hex/vz/v4"
 
@@ -28,67 +20,39 @@ import (
 )
 
 func must[T any](v T, err error) T {
-	check(err)
-	return v
-}
-
-func check(err error) {
 	if err != nil {
 		log.Fatal(err)
 	}
-}
-
-func boot(device *netd.Device, cmdline, console string) *vz.VirtualMachine {
-	loader := must(vz.NewLinuxBootLoader(os.Args[1], vz.WithCommandLine(cmdline), vz.WithInitrd(os.Args[2])))
-	config := must(vz.NewVirtualMachineConfiguration(loader, 2, 1<<30, vz.WithCustomVirtioDevices(device)))
-	out := os.Stdout
-	if console != "-" {
-		out = must(os.Create(console))
-	}
-	port := must(vz.NewVirtioConsoleDeviceSerialPortConfiguration(must(vz.NewFileHandleSerialPortAttachment(must(os.Open(os.DevNull)), out))))
-	config.SetSerialPortsVirtualMachineConfiguration([]*vz.VirtioConsoleDeviceSerialPortConfiguration{port})
-	must(config.Validate())
-	vm := must(vz.NewVirtualMachine(config))
-	check(vm.Start())
-	return vm
-}
-
-func start(link string) *netd.Network {
-	o := netd.Options{Control: os.Getenv("NETD_CONTROL"), Program: os.Getenv("NETD"), Log: os.Stderr}
-	if s := os.Getenv("NETD_DNS"); s != "" {
-		o.Resolver = must(netip.ParseAddrPort(s))
-	}
-	o.InProcess = link == "local"
-	return must(netd.Spawn(o))
+	return v
 }
 
 func main() {
-	args := os.Args[1:]
-	if len(args) < 7 || len(args)%5 != 2 {
-		log.Fatal("wrong arguments")
+	if len(os.Args) != 3 {
+		log.Fatal("usage: example KERNEL INITRD")
 	}
-	netd.VZLibrary = os.Getenv("LIBNETDVZ")
-	n := start(args[5])
-	var vms []*vz.VirtualMachine
-	for a := args[2:]; len(a) > 0; a = a[5:] {
-		cmdline, mac, socket, console := a[0], a[1], a[2], a[4]
-		vm := must(n.AddVM(netd.VM{Hypervisor: netd.VZ, MAC: mac, Path: socket}))
-		log.Printf("%s has the address %s", vm.Name, vm.IP)
-		vms = append(vms, boot(vm.Device, cmdline, console))
+
+	// One network for all VMs of this program.
+	n := must(netd.Spawn(netd.Options{}))
+	defer n.Close()
+	vm := must(n.AddVM(netd.VM{Name: "web", Hypervisor: netd.VZ}))
+	host := must(n.Forward("127.0.0.1:2222", "web", 22))
+	log.Printf("the VM gets the address %s; %s leads to its port 22", vm.IP, host)
+
+	loader := must(vz.NewLinuxBootLoader(os.Args[1], vz.WithCommandLine("console=hvc0"), vz.WithInitrd(os.Args[2])))
+	config := must(vz.NewVirtualMachineConfiguration(loader, 2, 1<<30,
+		vz.WithCustomVirtioDevices(vm.Device))) // this is all that netd needs
+	port := must(vz.NewVirtioConsoleDeviceSerialPortConfiguration(must(vz.NewFileHandleSerialPortAttachment(os.Stdin, os.Stdout))))
+	config.SetSerialPortsVirtualMachineConfiguration([]*vz.VirtioConsoleDeviceSerialPortConfiguration{port})
+	must(config.Validate())
+
+	machine := must(vz.NewVirtualMachine(config))
+	changes := make(chan vz.VirtualMachineState, 16)
+	stop := must(machine.StateChangedNotify(changes))
+	defer stop()
+	if err := machine.Start(); err != nil {
+		log.Fatal(err)
 	}
-	if f := os.Getenv("NETD_FORWARD"); f != "" {
-		host, guest, _ := strings.Cut(f, "=")
-		i := strings.LastIndexByte(guest, ':')
-		must(n.Forward(host, guest[:max(i, 0)], uint16(must(strconv.ParseUint(guest[i+1:], 10, 16)))))
+	for s := machine.State(); s != vz.VirtualMachineStateStopped && s != vz.VirtualMachineStateError; {
+		s = <-changes
 	}
-	for _, vm := range vms {
-		changes := make(chan vz.VirtualMachineState, 16)
-		stop, err := vm.StateChangedNotify(changes)
-		check(err)
-		for s := vm.State(); s != vz.VirtualMachineStateStopped && s != vz.VirtualMachineStateError; {
-			s = <-changes
-		}
-		stop()
-	}
-	check(n.Close())
 }

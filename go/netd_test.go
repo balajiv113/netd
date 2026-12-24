@@ -327,7 +327,7 @@ func qemu(t *testing.T, kernel, initrd string) *exec.Cmd {
 		accel, cpu = a, "max"
 	}
 	cmd := exec.Command(program, "-M", machine, "-accel", accel, "-cpu", cpu, "-smp", "2", "-m", "512", "-nodefaults", "-nographic",
-		"-serial", "stdio", "-kernel", kernel, "-initrd", initrd, "-append", "console="+console+" rdinit=/init quiet tool=nbench role=b secs=1")
+		"-serial", "stdio", "-kernel", kernel, "-initrd", initrd, "-append", "console="+console+" rdinit=/init quiet no_timer_check tool=nbench role=b secs=1")
 	var log bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &log, &log
 	t.Cleanup(func() { // after it has ended

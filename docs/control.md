@@ -77,7 +77,7 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 | `vhost-user` | QEMU on Linux | Linux |
 | `dgram` | QEMU, vfkit and vz on macOS | macOS |
 | `stream` | QEMU's `-netdev stream`, any system | |
-| `vz` | the devices of [`hooks/vz`](../hooks/vz), macOS 27 | |
+| `vz` | netd's own device for Apple's Virtualization framework, macOS 27 | |
 
 The connection is one of these:
 

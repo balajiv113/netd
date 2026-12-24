@@ -11,7 +11,7 @@ import (
 )
 
 // fallback serves devices through the functions of vz alone. These are what
-// the library then needs of the framework; see hooks/vz/netd_vz_core.h.
+// the library then needs of the framework; see Ops in crates/netd/src/vm/vz/framework.rs.
 type fallback struct {
 	create   func(path string, ops *[9]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
 	started  func(device unsafe.Pointer, features uint64, rx, tx uint16)
