@@ -33,7 +33,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::exit;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -384,7 +383,6 @@ fn start(options: &str) -> Result<(), String> {
         return Err("netd runs already".into());
     }
     let cfg = parse_lines(options)?;
-    vunet::EMBEDDED.store(true, Ordering::SeqCst);
     *started = Some(network(&cfg)?);
     Ok(())
 }

@@ -160,7 +160,7 @@ def measure(name, vzguest, secs, crr=True):
             procs.add([BIN / "netd", net, s], w / "net.log")
         if net not in ("nat", "slirp", "local"):
             wait_for(s.exists)
-        args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0' if ARM else 'ttyS0'} rdinit=/init quiet role=a secs={secs} compare={host}{'' if crr else ' nocrr'}"
+        args = f"console={'hvc0' if hyp == 'vz' else 'ttyAMA0' if ARM else 'ttyS0'} rdinit=/init quiet role=a secs={secs} compare={host}{'' if crr else ' nocrr'} tests={','.join(TESTS)}"
         args += f" mtu={mtu}" if mtu else ""
         log = w / "guest.log"
         if hyp == "vz":

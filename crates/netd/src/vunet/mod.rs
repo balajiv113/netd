@@ -91,7 +91,7 @@ const DEFAULT_WINDOW: u32 = 2 << 20;
 const LENT_WINDOW: u32 = 8 << 20;
 const WSCALE: u8 = 7;
 /// Guest payload submitted in one socket write.
-const TX_BATCH: usize = 512 << 10;
+const TX_BATCH: usize = 1 << 20;
 /// Host payload received with one call, across several packets.
 const RX_BATCH: usize = 16 * OUR_MSS as usize;
 /// With such guests: host payload read before there are buffers for it, at
@@ -104,7 +104,7 @@ const PUMPED_PASSES: u64 = 64;
 const TX_BUDGET: usize = 64;
 /// Threads that help a worker with several uploads, and the backlog from which
 /// one is used.
-const WRITERS: usize = 1;
+const WRITERS: usize = 2;
 const OFFLOAD: usize = 64 << 10;
 /// Acknowledgments from the guest to take before interrupting it for them.
 const MAX_QUIET: u16 = 64;
@@ -352,9 +352,6 @@ struct Pump {
     run: extern "C" fn(*mut libc::c_void, bool) -> bool,
     card: *mut libc::c_void,
 }
-
-/// Netd is a part of the program that runs the guests.
-pub static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
 /// Receive buffer of sockets to the host itself. In benchmarks on Linux,
 /// larger ones made single downloads erratic on AMD hosts, and smaller ones
@@ -2844,7 +2841,7 @@ impl Dev {
             let ready = |c: &Tcp| c.writable && !c.writing && c.txq_bytes >= self.offload && c.state != State::Connecting;
             let Some(&tok) = waiting.iter().rev().find(|t| self.tcp.get(t).is_some_and(ready)) else { return };
             if i == self.writers.len() {
-                match Writer::new() {
+                match Writer::new(self.lent) {
                     Ok(w) => self.writers.push(w),
                     Err(e) => {
                         eprintln!("netd: vhost-user-net: writer thread: {e}");
@@ -3257,9 +3254,7 @@ impl Worker {
     }
 
     fn run(&self) {
-        if EMBEDDED.load(Ordering::Relaxed) {
-            os::prefer_fast_cores();
-        }
+        let mut fast = false;
         let mut events = Vec::with_capacity(os::MAX_EVENTS);
         let mut timeout = None;
         // Looked at after each pass as well: that may have cleared the wakeup
@@ -3273,6 +3268,10 @@ impl Worker {
                 std::thread::yield_now();
             }
             let mut dev = self.dev.lock().unwrap();
+            if dev.lent && !fast {
+                os::prefer_fast_cores();
+                fast = true;
+            }
             timeout = if dev.run(&events) {
                 Some(Duration::ZERO)
             } else {

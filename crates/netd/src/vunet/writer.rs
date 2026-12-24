@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::os::errno;
+use crate::os::{errno, prefer_fast_cores};
 
 /// How long the thread waits for the next write before it goes to sleep.
 const SPIN: Duration = Duration::from_micros(50);
@@ -41,11 +41,17 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub fn new() -> std::io::Result<Self> {
+    /// With `fast`, the thread stays off slow cores.
+    pub fn new(fast: bool) -> std::io::Result<Self> {
         let job = Mutex::new(Job { fd: -1, iov: Vec::new(), res: Ok(0) });
         let shared = Arc::new(Shared { state: AtomicU8::new(IDLE), job });
         let s = shared.clone();
-        let thread = std::thread::Builder::new().name("netd-writer".into()).spawn(move || work(&s))?;
+        let thread = std::thread::Builder::new().name("netd-writer".into()).spawn(move || {
+            if fast {
+                prefer_fast_cores();
+            }
+            work(&s)
+        })?;
         Ok(Writer { shared, thread: Some(thread), current: None })
     }
 

@@ -223,6 +223,8 @@ pub(crate) fn inherited_socket(fd: RawFd) -> io::Result<std::os::unix::net::Unix
 }
 
 /// Keeps this thread off macOS' slow cores as far as that is possible.
+/// Worth 15 % for 4 uploads from a guest that shares its memory, on an M1. With
+/// sockets for links, it takes them from the VM's own threads: some % slower.
 pub(crate) fn prefer_fast_cores() {
     #[cfg(target_os = "macos")]
     unsafe {
