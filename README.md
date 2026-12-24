@@ -66,7 +66,17 @@ connections.
 | QEMU, gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 | 43 |
 | QEMU, slirp | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 | 929 |
 
-With 4 connections, netd reaches 40 to 50 % of a loopback that has all 4 CPUs of
+That is the best of the processors that were measured. With 1 connection, the share
+of the loopback varies a lot between them:
+
+| | up, 1 | down, 1 |
+|---|---|---|
+| AMD EPYC 9V45, 9V74 | 100 to 110 % | 111 to 126 % |
+| Intel Xeon 8573C | 76 % | 93 % |
+| Intel Xeon 6973P-C | 60 % | 90 % |
+| AMD EPYC 7763 | 53 % | 82 % |
+
+With 4 connections, netd reaches 27 to 49 % of a loopback that has all 4 CPUs of
 the host, and more is not to be expected: the VM has only 2 of them, and data is
 copied three times on its way instead of twice. On equal terms, with the loopback
 limited to 2 CPUs too, netd has 86 to 133 % of it:

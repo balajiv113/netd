@@ -10,7 +10,8 @@ only results of one run can be compared. tap-vhost needs sudo, those of passt
 and gvproxy need $PASST and $GVPROXY.
 
 For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
---busy-poll-us=0,bin=/path/to/netd
+--busy-poll-us=0,bin=/path/to/netd, and NETD_WITHOUT is a mask of virtio features
+that guests are not offered.
 """
 
 import argparse
