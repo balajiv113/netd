@@ -68,14 +68,20 @@ def profile(vm, log, out):
                 return
             time.sleep(0.05)
         # The guest has to boot first.
-        time.sleep(1 if after else 4)
+        time.sleep(1 if after else 5)
         data = out.with_suffix(".data")
-        subprocess.run(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "1999", "-a", "-o", data, "--", "sleep", "1"], stderr=subprocess.DEVNULL)
-        rep = ["sudo", "perf", "report", "-i", data, "--stdio", "-q", "--percent-limit", "0.4", "--sort"]
+        subprocess.run(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "1999", "-g", "-a", "-o", data, "--", "sleep", "1"], stderr=subprocess.DEVNULL)
+        rep = ["sudo", "perf", "report", "-i", data, "--stdio", "-q", "--percent-limit", "0.4", "-g", "none", "--no-children", "--sort"]
         with open(out, "a") as f:
             for keys in ("comm", "comm,sym"):
                 r = subprocess.run([*rep, keys], capture_output=True, text=True).stdout
                 f.write(f"== {test} {keys}\n" + "\n".join(x for x in r.splitlines() if x.strip() and x[0] != "#") + "\n")
+            # Of each of the two: its functions, and what they are called for.
+            for who in ("netd-worker", "iperf3"):
+                for limit, graph in (("0.3", ["-g", "none", "--no-children"]), ("2", ["-g", "none", "--children"])):
+                    r = subprocess.run([*rep[:7], "--percent-limit", limit, "--percentage", "relative", "--comm", who, *graph, "--sort", "sym"],
+                                       capture_output=True, text=True).stdout
+                    f.write(f"== {test} {who} {graph[-1]}\n" + "\n".join(x for x in r.splitlines() if x.strip() and x[0] != "#") + "\n")
 
 
 def measure(name, initrd, secs, crr=True, perf=None):
@@ -137,6 +143,9 @@ def measure(name, initrd, secs, crr=True, perf=None):
         if perf:
             wait_for(log.exists)
             profile(vm, log, perf)
+        if thp:
+            time.sleep(4)
+            print(f"{name}: {re.search(r'ShmemHugePages:.*', Path('/proc/meminfo').read_text())[0]}", file=sys.stderr)
         try:
             vm.wait(8 * secs + 130)
         except subprocess.TimeoutExpired:
@@ -148,9 +157,6 @@ def measure(name, initrd, secs, crr=True, perf=None):
             print("\n".join(x for x in (w / "net.log").read_text().splitlines() if "stats" in x), file=sys.stderr)
         return res
     finally:
-        if thp:
-            huge = re.search(r"ShmemHugePages:.*", Path("/proc/meminfo").read_text())
-            print(f"{name}: {huge and huge[0]}", file=sys.stderr)
         procs.stop()
         if thp:
             subprocess.run(["sudo", "tee", THP], input=old, text=True, stdout=subprocess.DEVNULL, check=True)
@@ -185,7 +191,7 @@ def main():
             print(f"round {i + 1} {n}: {r} busy {(b1 - b0) / (t1 - t0):.0%}", file=sys.stderr, flush=True)
     for n in a.ways if a.profile else ():
         if not n.startswith("native"):
-            measure(n, initrd, max(a.secs, 4), False, Path(a.profile + re.sub(r"[^\w.-]", "_", n) + ".txt"))
+            measure(n, initrd, max(a.secs, 8), False, Path(a.profile + re.sub(r"[^\w.-]", "_", n) + ".txt"))
     med = median(runs)
     if a.out:
         model = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())
