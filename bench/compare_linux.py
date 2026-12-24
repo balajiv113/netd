@@ -12,7 +12,8 @@ and gvproxy need $PASST and $GVPROXY.
 For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
 --busy-poll-us=0,bin=/path/to/netd, and NETD_WITHOUT is a mask of virtio features
 that guests are not offered. pin=3, vmpin=0+1 and hostpin=2 keep netd, the VM and
-the host's programs on some CPUs. thp=advise has the host use huge pages for
+the host's programs on some CPUs; A and a are the two threads of the first core,
+B and b those of the second. thp=advise has the host use huge pages for
 shared memory, and append=idle=poll adds to the guest's command line. --tests up1 does only that one.
 """
 
@@ -58,6 +59,14 @@ def cpu():
     return sum(v) - v[3] - v[4], sum(v)
 
 
+def cores():
+    """Names of CPUs by core: A and a are two threads of one."""
+    first = {}
+    for i in range(os.cpu_count()):
+        first.setdefault(Path(f"/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list").read_text(), []).append(str(i))
+    return {n: c for (x, y), t in zip(("Aa", "Bb", "Cc", "Dd"), first.values()) for n, c in zip((x, y), t)}
+
+
 def profile(vm, log, out):
     """What the host's CPUs do during the transfers."""
     for after, test in ((None, "up1"), ("up1", "down1"), ("down1", "up4"), ("up4", "down4")):
@@ -94,7 +103,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
     if thp:
         old = re.search(r"\[(\w+)\]", Path(THP).read_text())[1]
         subprocess.run(["sudo", "tee", THP], input=thp, text=True, stdout=subprocess.DEVNULL, check=True)
-    pin = {k: ["taskset", "-c", v.replace("+", ",")] if (v := opts.pop(k, None)) else [] for k in ("pin", "vmpin", "hostpin")}
+    pin = {k: ["taskset", "-c", ",".join(cores().get(c, c) for c in v.split("+"))] if (v := opts.pop(k, None)) else [] for k in ("pin", "vmpin", "hostpin")}
     pre = ["taskset", "-c", "0,1"] if kind == "native-2cpu" else pin["hostpin"]
     try:
         ip = "172.30.0.1" if kind == "tap-vhost" else "127.0.0.1"
