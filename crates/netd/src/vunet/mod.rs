@@ -43,6 +43,8 @@ mod virtio;
 #[cfg(target_os = "macos")]
 mod vz;
 mod wire;
+#[cfg(target_os = "linux")]
+mod relay;
 mod writer;
 
 use std::collections::{HashMap, VecDeque};
@@ -661,6 +663,8 @@ struct Tcp {
     slow: bool,
     /// A writer thread is at work on the front of `txq`.
     writing: bool,
+    #[cfg(target_os = "linux")]
+    relay: Option<relay::Relay>,
     /// The socket became writable during that write.
     drained: bool,
     writable: bool,
@@ -743,6 +747,8 @@ impl Tcp {
             old: 0,
             slow: false,
             writing: false,
+            #[cfg(target_os = "linux")]
+            relay: None,
             drained: false,
             writable: false,
             guest_fin: false,
@@ -931,6 +937,32 @@ impl Tcp {
     fn flush(&mut self, batch: usize, iov: &mut Vec<libc::iovec>, done: &mut Vec<(u16, u32)>, stats: &mut Stats) -> io::Result<()> {
         if self.writing {
             return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            static PIPE: LazyLock<usize> = LazyLock::new(|| knob("NETD_PIPE", 0));
+            static SPIN: LazyLock<usize> = LazyLock::new(|| knob("NETD_PIPE_SPIN", 50));
+            if *PIPE > 0 && self.relay.is_none() && self.state == State::Open && self.txq_bytes >= *PIPE {
+                self.relay = Some(relay::Relay::new(self.fd.as_raw_fd(), Duration::from_micros(*SPIN as u64))?);
+            }
+            if let Some(r) = &self.relay {
+                if let Some(e) = r.error() {
+                    return Err(e);
+                }
+                self.writable = true;
+                let fd = r.fd();
+                while self.writable && self.txq_bytes > 0 {
+                    let want = self.gather(batch, iov);
+                    let n = unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as i32) };
+                    let res = if n < 0 { Err(errno()) } else { Ok(n as usize) };
+                    self.written(want, res, done, stats)?;
+                }
+                if self.guest_fin && !self.wr_shut && self.txq_bytes == 0 {
+                    self.relay = None;
+                    self.wr_shut = true;
+                }
+                return Ok(());
+            }
         }
         while self.writable && self.txq_bytes > 0 {
             let want = self.gather(batch, iov);
@@ -2841,6 +2873,9 @@ impl Dev {
                 continue;
             }
             // From the back: the front is next in line here.
+            #[cfg(target_os = "linux")]
+            let ready = |c: &Tcp| c.relay.is_none() && c.writable && !c.writing && c.txq_bytes >= self.offload && c.state != State::Connecting;
+            #[cfg(not(target_os = "linux"))]
             let ready = |c: &Tcp| c.writable && !c.writing && c.txq_bytes >= self.offload && c.state != State::Connecting;
             let Some(&tok) = waiting.iter().rev().find(|t| self.tcp.get(t).is_some_and(ready)) else { return };
             if i == self.writers.len() {
@@ -2916,6 +2951,10 @@ impl Dev {
             Err(_) => self.abort(tok, true),
         }
         let Some(c) = self.tcp.get_mut(&tok) else { return };
+        #[cfg(target_os = "linux")]
+        if c.relay.is_some() && c.txq_bytes > 0 {
+            mark(&mut self.work, tok, c);
+        }
         if c.fin_acked && c.wr_shut && c.acked == c.rcv_nxt {
             // Closing a socket with unread data would reset the peer.
             let _ = c.sync_socket(true, self.peek_off, 0, &mut self.junk, &mut self.spare);
