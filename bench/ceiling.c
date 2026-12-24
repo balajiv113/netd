@@ -3,7 +3,8 @@
 // copies its data to shared memory, a second one writes that to a TCP socket,
 // and a third reads it. "direct" leaves out the first copy, as loopback does.
 // "ceiling batch=2 piece=65468 nodelay=1 nonblock=1 window=16 work=20" makes it
-// more like a real one: smaller writes, uneven pieces, and so on; work is what the
+// more like a real one: smaller writes, uneven pieces, and so on; offset is
+// where pieces begin in a page, and first a small write before all; work is what the
 // guest does besides copying, in microseconds for each piece.
 //   gcc -O2 -pthread -o ceiling ceiling.c && ./ceiling
 #define _GNU_SOURCE
@@ -24,7 +25,7 @@
 #include <unistd.h>
 
 enum { ROOM = 68 << 10, CHUNK = 128 << 10 };
-static int batch = 8, PIECE = 64 << 10, PIECES = 32, nodelay, nonblock, work, touch; // 2 MB, like a window
+static int batch = 8, PIECE = 64 << 10, PIECES = 32, nodelay, nonblock, work, touch, offset, first; // 2 MB, like a window
 static atomic_long writes, full, waits;
 struct conn { int out, in; char *mem; _Atomic unsigned long made, sent; atomic_long got; pthread_t t[3]; };
 static atomic_int stop;
@@ -35,12 +36,13 @@ static void pause_(int *n) { if (++*n < 2000) __builtin_ia32_pause(); else { sch
 
 static void *guest(void *p) {
 	struct conn *c = p;
+	pthread_setname_np(pthread_self(), "c-guest");
 	char *app = aligned_alloc(4096, CHUNK);
 	int n = 0;
 	memset(app, 1, CHUNK);
 	for (unsigned long i = 0; !direct && !stop;) {
 		if (i - c->sent >= PIECES) { pause_(&n); continue; }
-		memcpy(c->mem + i % PIECES * ROOM + (PIECE & 4095 ? 66 : 0), app + i % 2 * (64 << 10), PIECE);
+		memcpy(c->mem + i % PIECES * ROOM + offset, app + i % 2 * (64 << 10), PIECE);
 		if (work) for (double t = now() + work / 1e6; now() < t;) __builtin_ia32_pause();
 		c->made = ++i;
 	}
@@ -50,12 +52,14 @@ static void *guest(void *p) {
 static void *relay(void *p) {
 	struct conn *c = p;
 	int n = 0;
+	pthread_setname_np(pthread_self(), "c-relay");
+	if (first && write(c->out, c->mem, first) < 0) return 0;
 	for (unsigned long i = 0; !stop;) {
 		unsigned long k = direct ? 2 : c->made - i;
 		if (!k) { waits++; pause_(&n); continue; }
 		struct iovec v[64];
 		if (k > batch) k = batch;
-		for (unsigned long j = 0; j < k; j++) v[j] = (struct iovec){c->mem + (direct ? j : (i + j) % PIECES) * ROOM + (PIECE & 4095 ? 66 : 0), PIECE};
+		for (unsigned long j = 0; j < k; j++) v[j] = (struct iovec){c->mem + (direct ? j : (i + j) % PIECES) * ROOM + offset, PIECE};
 		struct iovec *w = v, *end = v + k;
 		// One load for each cache line gets the data here before the kernel's copy.
 		if (touch) for (struct iovec *x = v; x < end; x++) for (size_t at = 0; at < x->iov_len; at += 64) (void)*((volatile char *)x->iov_base + at);
@@ -76,6 +80,7 @@ static void *relay(void *p) {
 
 static void *reader(void *p) {
 	struct conn *c = p;
+	pthread_setname_np(pthread_self(), "c-reader");
 	char *b = aligned_alloc(4096, CHUNK);
 	for (ssize_t r; (r = read(c->in, b, CHUNK)) > 0;) c->got += r;
 	return 0;
@@ -117,7 +122,7 @@ int main(int argc, char **argv) {
 	int only = argc > 1;
 	for (int i = 1; i < argc; i++)
 		if (sscanf(argv[i], "batch=%d", &batch) + sscanf(argv[i], "piece=%d", &PIECE) + sscanf(argv[i], "window=%d", &PIECES) + sscanf(argv[i], "nodelay=%d", &nodelay)
-			+ sscanf(argv[i], "nonblock=%d", &nonblock) + sscanf(argv[i], "touch=%d", &touch) + sscanf(argv[i], "work=%d", &work) < -6) return 1;
+			+ sscanf(argv[i], "nonblock=%d", &nonblock) + sscanf(argv[i], "touch=%d", &touch) + sscanf(argv[i], "offset=%d", &offset) + sscanf(argv[i], "first=%d", &first) + sscanf(argv[i], "work=%d", &work) < -8) return 1;
 	for (int k = 1; k <= (only ? 1 : 4); k += 3) {
 		double r[2][5] = {0};
 		for (int i = 0; i < 5; i++) for (int d = 0; d < 2; d++) if (!d || !only) r[d][i] = run(k, d);
