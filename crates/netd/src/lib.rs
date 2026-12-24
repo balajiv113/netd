@@ -70,7 +70,7 @@ const USAGE: &str = "usage: netd [run] [options]
   --guest-port PORT        vsock port of the guest agent's inbound listener (default 1025)
   --forward ADDR[/udp]=[IP:]PORT
                            forward host TCP or UDP ADDR (e.g. 127.0.0.1:8080) to guest port PORT, with
-                           --vhost-user-net of the guest at IP (default: the first)
+                           --vhost-user-net of the guest at IP, an IPv6 one in brackets (default: the first)
   --control PATH           for guests without an agent: take commands on Unix socket PATH, also to add guests.
                            Then there need not be any at the start
   --control-fd FD          take commands on a connection that this program was started with, and end with it
@@ -127,12 +127,12 @@ fn parse<T: std::str::FromStr>(v: &str, what: &str) -> Result<T, String> {
 }
 
 /// Host address, guest, and its port.
-type ForwardSpec = ((Proto, SocketAddr), Option<Ipv4Addr>, u16);
+type ForwardSpec = ((Proto, SocketAddr), Option<IpAddr>, u16);
 
 fn parse_forward(v: &str) -> Result<ForwardSpec, String> {
     let (h, g) = v.split_once('=').ok_or("a forward is ADDR[/udp]=[IP:]PORT")?;
-    let (ip, port) = match g.split_once(':') {
-        Some((ip, port)) => (Some(parse(ip, "guest address")?), port),
+    let (ip, port) = match g.rsplit_once(':') {
+        Some((ip, port)) => (Some(parse(ip.trim_start_matches('[').trim_end_matches(']'), "guest address")?), port),
         None => (None, g),
     };
     Ok((network::host_port(h)?, ip, parse(port, "forward port")?))

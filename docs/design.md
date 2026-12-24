@@ -49,7 +49,7 @@ writes of up to 1 MiB by two helper threads made four uploads a quarter faster. 
 program is up to twice as fast.
 
 The queues are only found if they are packed ones, as in Linux 5.0 and later.
-With other guests packets take one more copy, and downloads reach about 10 Gbit/s.
+Older guests are not supported with vz: their downloads are slow and can stall.
 
 The Go package has vz create the device, and the library takes it over, so
 packets do not pass through Go. For that it looks up the native object in private
@@ -76,7 +76,8 @@ Frames are copied once more by the hypervisor, and need checksums.
   both. Reaching the internet over IPv6 takes a host that can.
 * A guest that forwards packets itself, as with Docker, may ignore router
   advertisements: Linux then wants `net.ipv6.conf.eth0.accept_ra=2`.
-* Forwards of host ports, IPv6 ones too, reach the guest over IPv4.
+* Forwards reach a guest over IPv4 unless they name its IPv6 address. That one is
+  learned from what the guest sends; until then such a forward refuses connections.
 * Of ICMP only pings get beyond the gateway. On Linux netd's group has to be within
   `net.ipv4.ping_group_range`, as is the default of most distributions.
 * IP fragments and IPv6 extension headers are dropped.

@@ -7,7 +7,7 @@
 # NETD is another build to test.
 # LINK=hook uses `--net-vz` and hooks/vz instead, on macOS 27.
 # LINK=local does so with both guests and netd in one program.
-# With GO=go or another go command, these two use the Go package go/vz, and
+# With GO=go or another go command, it uses the Go package instead, and
 # LINK=spawn has it start netd as another process.
 # LINK=qemu and LINK=stream boot the guests with QEMU ($QEMU) on `--net-dgram`
 # and `--net-stream`.
@@ -39,7 +39,7 @@ swiftc -O -o "$W/vzguest" -import-objc-header "$W/vzguest.h" "$ROOT/bench/vmtest
 if [ -n "${GO:-}" ]; then
   export LIBNETDVZ=$W/libnetdvz.dylib
   "$ROOT/hooks/vz/build.sh" "$LIBNETDVZ"
-  (cd "$ROOT/go/vz" && "$GO" build -o "$W/vzguest" ./example)
+  (cd "$ROOT/go" && "$GO" build -o "$W/vzguest" ./example/vz)
 fi
 codesign -f -s - --entitlements "$W/e.plist" "$W/vzguest" 2>/dev/null
 fi
@@ -112,7 +112,8 @@ def netd(*args, ok=True):
     r = subprocess.run([sys.argv[1], *args], capture_output=True, text=True, timeout=30)
     assert (r.returncode == 0) == ok, (args, r.stdout, r.stderr)
     return r.stdout
-assert "vm2\t192.168.5.16\t52:54:00:00:00:0b" in netd("vm", "list")
+vms = netd("vm", "list")
+assert "vm2\t192.168.5.16\t52:54:00:00:00:0b" in vms and "\tfd6e:6574:6400::16\n" in vms, vms
 netd("wait", "vm2:7000")
 netd("wait", "vm2:1", "--timeout", "0.3", ok=False)
 for _ in range(2):
@@ -132,6 +133,16 @@ netd("forward", "remove", "127.0.0.1:15303", ok=False)
 netd("forward", "add", "127.0.0.1:15303/udp", "vm2:7000")
 subprocess.run([sys.executable, sys.argv[2], "15303"], check=True, timeout=60)
 netd("forward", "remove", "127.0.0.1:15303/udp")
+# The same to its IPv6 address.
+netd("wait", "[fd6e:6574:6400::16]:7000")
+netd("forward", "add", "[::1]:15303", "[fd6e:6574:6400::16]:7000")
+six = socket.create_connection(("::1", 15303), 3)
+six.sendall(b"R\0\0\0\1x")
+assert six.recv(9) == b"x"
+netd("forward", "add", "127.0.0.1:15303/udp", "[fd6e:6574:6400::16]:7000")
+assert netd("forward", "list").count("\tipv6\n") == 2
+subprocess.run([sys.executable, sys.argv[2], "15303"], check=True, timeout=60)
+print("VZ: ok forwards to an IPv6 address")
 c = subprocess.run([sys.argv[1], "connect", "vm2:7000"], input=b"R\0\0\0\1z", capture_output=True, timeout=30)
 assert c.stdout == b"z", c
 netd("vm", "remove", "vm2")

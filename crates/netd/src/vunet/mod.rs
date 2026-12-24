@@ -47,7 +47,7 @@ mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -242,32 +242,45 @@ pub struct Forwards {
     waker: Mutex<Option<Arc<Waker>>>,
 }
 
+/// A port of the guest, at its IPv4 address or the IPv6 one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct To {
+    pub port: u16,
+    pub ip6: bool,
+}
+
+impl From<u16> for To {
+    fn from(port: u16) -> Self {
+        To { port, ip6: false }
+    }
+}
+
 struct Forward {
     id: u64,
     listener: Listener,
-    port: u16,
+    to: To,
 }
 
 struct Dial {
     id: u64,
     stream: TcpStream,
-    port: u16,
+    to: To,
     /// Told when the guest accepts; dropped if it does not.
     opened: SyncSender<()>,
 }
 
 impl Forwards {
-    /// Takes over a listener whose connections, or datagrams, go to the guest's
-    /// port `port`.
-    pub fn add(&self, listener: impl Into<Listener>, port: u16) -> io::Result<()> {
-        let listener = listener.into();
+    /// Takes over a listener whose connections, or datagrams, go `to` a port of
+    /// the guest.
+    pub fn add(&self, listener: impl Into<Listener>, to: impl Into<To>) -> io::Result<()> {
+        let (listener, to) = (listener.into(), to.into());
         match &listener {
             Listener::Tcp(l) => l.set_nonblocking(true)?,
             Listener::Udp(s) => s.set_nonblocking(true)?,
         }
         let mut list = self.list.lock().unwrap();
         let id = self.last.load(Ordering::SeqCst) + 1;
-        list.push(Arc::new(Forward { id, listener, port }));
+        list.push(Arc::new(Forward { id, listener, to }));
         self.last.store(id, Ordering::SeqCst);
         drop(list);
         self.wake();
@@ -280,8 +293,8 @@ impl Forwards {
         }
     }
 
-    /// Connects to the guest's port `port`.
-    pub fn dial(&self, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    /// Connects to a port of the guest.
+    pub fn dial(&self, to: impl Into<To>, timeout: Duration) -> io::Result<TcpStream> {
         let (ours, stream) = os::tcp_pair()?;
         stream.set_nonblocking(true)?;
         let (opened, wait) = std::sync::mpsc::sync_channel(1);
@@ -289,7 +302,7 @@ impl Forwards {
             // Its lock is what keeps the numbers in order.
             let _list = self.list.lock().unwrap();
             let id = self.last.load(Ordering::SeqCst) + 1;
-            self.dials.lock().unwrap().push(Dial { id, stream, port, opened });
+            self.dials.lock().unwrap().push(Dial { id, stream, to: to.into(), opened });
             self.last.store(id, Ordering::SeqCst);
             id
         };
@@ -305,8 +318,8 @@ impl Forwards {
     }
 
     /// Where it listens, and the guest's ports.
-    pub fn list(&self) -> Vec<((Proto, SocketAddr), u16)> {
-        self.list.lock().unwrap().iter().filter_map(|f| Some((f.listener.addr().ok()?, f.port))).collect()
+    pub fn list(&self) -> Vec<((Proto, SocketAddr), To)> {
+        self.list.lock().unwrap().iter().filter_map(|f| Some((f.listener.addr().ok()?, f.to))).collect()
     }
 
     /// Stops listening on `addr`; connections stay. Returns false if there is
@@ -1469,7 +1482,7 @@ impl Dev {
             self.listening = self.forwards.last.load(Ordering::SeqCst);
             drop(list);
             for d in std::mem::take(&mut *self.forwards.clone().dials.lock().unwrap()) {
-                self.open_to_guest(d.stream.into(), d.port, Some(d.opened));
+                self.open_to_guest(d.stream.into(), d.to, Some(d.opened));
             }
         }
         let mut sig = self.tx_signalled;
@@ -1886,17 +1899,18 @@ impl Dev {
             os::no_sigpipe(&s);
             set_nodelay(s.as_raw_fd());
             set_buffers(s.as_raw_fd(), peer.ip());
-            self.open_to_guest(s.into(), f.port, None);
+            self.open_to_guest(s.into(), f.to, None);
         }
     }
 
     /// Connects a socket of the host to a port of the guest.
-    fn open_to_guest(&mut self, fd: OwnedFd, gport: u16, opened: Option<SyncSender<()>>) {
+    fn open_to_guest(&mut self, fd: OwnedFd, gport: To, opened: Option<SyncSender<()>>) {
         // Spread over the queue pairs that the guest uses.
         let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
         self.last_pair = to;
         let mac = self.port.guest.lock().unwrap().0;
-        let key = self.key_from_outside(false, gport, to);
+        // Closed if it has no such address yet.
+        let Some(key) = self.key_from_outside(false, gport, to) else { return };
         let iss = self.next_isn();
         let mut c = Tcp::new(key, mac, fd, State::SynSent, iss, self.now);
         c.widest = self.window;
@@ -1913,14 +1927,25 @@ impl Dev {
     }
 
     /// A new flow to the guest's port `gport` for the worker `to`. For the guest
-    /// it comes from the gateway.
-    fn key_from_outside(&mut self, udp: bool, gport: u16, to: usize) -> Key {
-        let ip = self.port.guest.lock().unwrap().1;
+    /// it comes from the gateway. None as long as its IPv6 address is not known.
+    fn key_from_outside(&mut self, udp: bool, gport: To, to: usize) -> Option<Key> {
+        let (ip, us): (IpAddr, IpAddr) = if gport.ip6 {
+            let us = self.net6?.gateway;
+            let known = *self.port.guest6.lock().unwrap();
+            let Some(ip) = known else {
+                // It may have been there before netd.
+                self.push_frame(wire::ping_all(OUR_MAC, us));
+                return None;
+            };
+            (ip.into(), us.into())
+        } else {
+            (self.port.guest.lock().unwrap().1.into(), self.lease.gateway.into())
+        };
         loop {
             self.next_port = self.next_port.wrapping_add(1);
-            let key = (ip.into(), gport, self.lease.gateway.into(), 0x8000 | self.next_port);
+            let key = (ip, gport.port, us, 0x8000 | self.next_port);
             if self.port.owner(&(udp, key), to, true).is_none() {
-                return key;
+                return Some(key);
             }
         }
     }
@@ -1952,6 +1977,26 @@ impl Dev {
             IpAddr::V6(ip) => ip.is_multicast() || ip.is_unicast_link_local() || ip.octets()[..10] == [0; 10] || self.net6.is_none_or(|n| n.contains(&ip)),
         };
         (!bad).then(|| SocketAddr::new(ip, port))
+    }
+
+    /// The guest's address from DHCPv6.
+    fn lease6(&self) -> Option<Ipv6Addr> {
+        let n = u32::from(self.port.ip).wrapping_sub(u32::from(self.lease.gateway) & !(u32::MAX >> self.lease.prefix));
+        self.net6.map(|net| net.guest(n))
+    }
+
+    /// The guest uses an address, or is about to. Of several, others get to know
+    /// the one that lasts longest.
+    fn uses6(&mut self, ip: Ipv6Addr) {
+        let Some(net) = self.net6.filter(|n| n.contains(&ip)) else { return };
+        if self.is_us(ip.into()) {
+            return;
+        }
+        let rank = |ip: Ipv6Addr| if Some(ip) == self.lease6() { 2 } else { u8::from(ip == net.made_up(self.guest_mac)) };
+        let mut known = self.port.guest6.lock().unwrap();
+        if known.is_none_or(|k| rank(ip) >= rank(k)) {
+            *known = Some(ip);
+        }
     }
 
     /// Tells the guest how to use IPv6.
@@ -2152,9 +2197,18 @@ impl Dev {
         let mut p = vec![0u8; len];
         segs_read(segs, l4, &mut p);
         let macs = (self.guest_mac, OUR_MAC);
+        if let IpAddr::V6(src) = ip.src {
+            self.uses6(src);
+        }
         match (p[0], ip.src) {
             (wire::ROUTER_SOLICITATION, IpAddr::V6(_)) => self.announce(),
             (wire::NEIGHBOR_SOLICITATION, IpAddr::V6(src)) => {
+                // Without a source it asks whether an address is free for itself.
+                if src.is_unspecified()
+                    && let Some(ip) = p.get(8..24).and_then(|t| <[u8; 16]>::try_from(t).ok())
+                {
+                    self.uses6(ip.into());
+                }
                 if let Some(r) = wire::neighbor_advert(&p, (macs.0, src), OUR_MAC, |ip| self.is_us(ip.into())) {
                     self.push_frame(r);
                 }
@@ -2442,8 +2496,9 @@ impl Dev {
         };
         let Some(tok) = found else {
             if opening {
-                if let IpAddr::V4(ip) = key.0 {
-                    self.port.guest.lock().unwrap().1 = ip;
+                match key.0 {
+                    IpAddr::V4(ip) => self.port.guest.lock().unwrap().1 = ip,
+                    IpAddr::V6(ip) => self.uses6(ip),
                 }
                 self.open(key, s);
             } else {
@@ -2600,6 +2655,19 @@ impl Dev {
             }
             return;
         }
+        if let (wire::DHCP6, IpAddr::V6(from)) = (key.3, key.0) {
+            let mut q = vec![0u8; len];
+            segs_read(whole, off, &mut q);
+            if let (Some(ip), Some(n)) = (self.lease6(), self.net6)
+                && let Some((r, bound)) = wire::dhcp6_reply(&q, (self.guest_mac, from), OUR_MAC, ip, n.dns)
+            {
+                if bound {
+                    self.uses6(ip);
+                }
+                self.push_frame(r);
+            }
+            return;
+        }
         if key.3 == 53 && self.is_dns(key.2) && len <= 512 && !self.names.read().unwrap().is_empty() {
             let mut q = vec![0u8; len];
             segs_read(whole, off, &mut q);
@@ -2673,12 +2741,15 @@ impl Dev {
             let (mac, ip) = *self.port.guest.lock().unwrap();
             if mac == UNKNOWN {
                 // Lost, as with a real network, but the next one gets there.
-                let ask = wire::arp_request((OUR_MAC, self.lease.gateway), ip);
+                let ask = match self.net6 {
+                    Some(n) if f.to.ip6 => wire::ping_all(OUR_MAC, n.gateway),
+                    _ => wire::arp_request((OUR_MAC, self.lease.gateway), ip),
+                };
                 self.push_frame(ask);
                 continue;
             }
             let tok = self.peers.get(&(f.id, addr)).copied().or_else(|| {
-                let key = self.key_from_outside(true, f.port, self.pair);
+                let key = self.key_from_outside(true, f.to, self.pair)?;
                 self.add_udp(Udp { key, mac, sock: Sock::Peer { forward: Arc::downgrade(f), id: f.id, addr }, used: self.now, foreign: 0 })
             });
             if let Some(u) = tok.and_then(|t| self.udp.get_mut(&t)) {
@@ -3346,6 +3417,11 @@ impl Attached {
     /// The MAC address it uses, once it has said something.
     pub fn mac(&self) -> Option<[u8; 6]> {
         Some(self.port.guest.lock().unwrap().0).filter(|m| *m != UNKNOWN)
+    }
+
+    /// The IPv6 address that it uses, once it is known.
+    pub fn ip6(&self) -> Option<Ipv6Addr> {
+        *self.port.guest6.lock().unwrap()
     }
 
     /// Ends its connections and frees its address and socket.

@@ -45,7 +45,7 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 | `control` | | null, and a descriptor: another connection for requests |
 | `vm_add` | `name`, `mac`, `ip`, `link`, `path`, `once`, all optional | the VM |
 | `vm_remove` | `vm` | null |
-| `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected` |
+| `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected`, and `ip6` once the VM uses an IPv6 address |
 | `forward_add` | `proto`, `host`, `vm`, `port` | the same |
 | `forward_remove` | `proto`, `host` | null |
 | `forward_list` | | a list of forwards |
@@ -55,7 +55,9 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 | `dial` | `vm`, `port`, `timeout_ms` | null, and a descriptor |
 | `wait_port` | `vm`, `port`, `timeout_ms` | null |
 
-* `vm` is a VM's name or IP address. Without it, forwards, `dial` and `wait_port`
+* `vm` is a VM's name, or one of its IP addresses. With its IPv6 address, forwards,
+  `dial` and `wait_port` reach the VM over IPv6, and otherwise over IPv4; forwards
+  to IPv6 have `"ip6": true` in results. Without `vm`, forwards, `dial` and `wait_port`
   take the first VM.
 * `host` is an address of the host like `127.0.0.1:8080`. With port 0 the host
   picks one, and the result has it.

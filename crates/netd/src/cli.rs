@@ -15,7 +15,7 @@ use crate::{fail, os, vunet};
 pub const USAGE: &str = "usage: netd COMMAND [--control PATH] ...
 with the control socket of a running netd, by default $NETD_CONTROL:
   info                                  show the network's addresses
-  vm list                               name, address, MAC address, link, state and socket of all VMs
+  vm list                               name, address, MAC address, link, state, socket and IPv6 address of all VMs
   vm add NAME --path PATH [--link LINK] [--mac MAC] [--ip IP]
                                         make a socket for the hypervisor of a new VM; LINK is
                                         vhost-user, stream, dgram or vz
@@ -27,7 +27,8 @@ with the control socket of a running netd, by default $NETD_CONTROL:
                                         with --link stream: -netdev stream,id=n0,addr.type=fd,addr.str={fd}
   vm remove VM                          a VM is given by name or address
   forward list
-  forward add ADDR:PORT[/udp] [VM:]PORT have connections to a port of the host go to one of a VM, or datagrams
+  forward add ADDR:PORT[/udp] [VM:]PORT have connections to a port of the host go to one of a VM, or datagrams;
+                                        with [IPV6]:PORT they come to the VM's IPv6 address
   forward remove ADDR:PORT[/udp]
   dns list | dns add NAME IP | dns remove NAME
                                         names that VMs can look up
@@ -87,9 +88,10 @@ fn parse<T: std::str::FromStr>(v: &str, what: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("bad {what}: {v}"))
 }
 
-/// [VM:]PORT
+/// [VM:]PORT, with an IPv6 address in brackets
 fn target(v: &str) -> Result<(String, u16), String> {
     let (vm, port) = v.rsplit_once(':').unwrap_or(("", v));
+    let vm = vm.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(vm);
     Ok((vm.into(), parse(port, "port")?))
 }
 
@@ -186,11 +188,12 @@ fn show(r: &Request, v: &Value) -> String {
     let line = |v: &Value, names: &[&str]| names.iter().map(|n| text(&v[*n])).collect::<Vec<_>>().join("\t") + "\n";
     let vm = |v: &Value| {
         let state = if v["connected"] == true { "connected" } else { "waiting" };
-        line(v, &["name", "ip", "mac", "link"]).trim_end().to_string() + &format!("\t{state}\t{}\n", text(&v["path"]))
+        line(v, &["name", "ip", "mac", "link"]).trim_end().to_string() + &format!("\t{state}\t{}\t{}\n", text(&v["path"]), text(&v["ip6"]))
     };
     let forward = |v: &Value| {
         let udp = if v["proto"] == "udp" { "/udp" } else { "" };
-        format!("{}{udp}\t{}:{}\n", text(&v["host"]), text(&v["vm"]), v["port"])
+        let ip6 = if v["ip6"] == true { "\tipv6" } else { "" };
+        format!("{}{udp}\t{}:{}{ip6}\n", text(&v["host"]), text(&v["vm"]), v["port"])
     };
     let list = |f: &dyn Fn(&Value) -> String| v.as_array().into_iter().flatten().map(f).collect();
     match r {
@@ -314,6 +317,7 @@ mod tests {
         );
         assert_eq!(request("forward add 127.0.0.1:0 a:80"), serde_json::json!({"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "a", "port": 80}));
         assert_eq!(request("forward add [::1]:53/udp 53"), serde_json::json!({"cmd": "forward_add", "proto": "udp", "host": "[::1]:53", "vm": "", "port": 53}));
+        assert_eq!(request("forward add [::1]:0 [fd00::15]:80"), serde_json::json!({"cmd": "forward_add", "host": "[::1]:0", "vm": "fd00::15", "port": 80}));
         assert_eq!(request("forward remove [::1]:53/udp"), serde_json::json!({"cmd": "forward_remove", "proto": "udp", "host": "[::1]:53"}));
         assert_eq!(request("wait 22 --timeout 1.5"), serde_json::json!({"cmd": "wait_port", "vm": "", "port": 22, "timeout_ms": 1500}));
         assert!(matches!(parsed("vm exec a -- qemu --x {fd}"), Ok(Action::Exec(_, _, c)) if c == ["qemu", "--x", "{fd}"]));

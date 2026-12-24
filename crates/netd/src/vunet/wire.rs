@@ -345,7 +345,8 @@ pub const NEIGHBOR_SOLICITATION: u8 = 135;
 const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 const ALL_NODES_MAC: Mac = [0x33, 0x33, 0, 0, 0, 1];
 
-/// What guests use of IPv6. They make up their own addresses.
+/// What guests use of IPv6. They get an address over DHCPv6, and those that do
+/// not ask make up their own.
 #[derive(Clone, Copy, Debug)]
 pub struct Net6 {
     /// Of 64 bits.
@@ -358,6 +359,19 @@ impl Net6 {
     /// The gateway's address on the link, as routers need one.
     pub const ROUTER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 
+    /// The address for the guest that has number `n` in the IPv4 network. It has
+    /// the same digits: 192.168.5.15 is ::15.
+    pub fn guest(&self, n: u32) -> Ipv6Addr {
+        let digits = n.to_string().bytes().fold(0u128, |x, d| x << 4 | u128::from(d - b'0'));
+        (u128::from(self.prefix) | digits).into()
+    }
+
+    /// The one that a guest makes up from its MAC address.
+    pub fn made_up(&self, m: Mac) -> Ipv6Addr {
+        let id = u64::from_be_bytes([m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]);
+        (u128::from(self.prefix) | u128::from(id)).into()
+    }
+
     pub fn contains(&self, ip: &Ipv6Addr) -> bool {
         ip.octets()[..8] == self.prefix.octets()[..8]
     }
@@ -368,7 +382,8 @@ pub const ROUTE_SECS: u16 = 9000;
 
 /// Tells all nodes of the prefix, the route and the DNS server.
 pub fn router_advert(us: Mac, n: &Net6) -> Vec<u8> {
-    let mut p = vec![134, 0, 0, 0, 64, 0];
+    // There is DHCPv6, for addresses and the DNS server.
+    let mut p = vec![134, 0, 0, 0, 64, 0xc0];
     p.extend(ROUTE_SECS.to_be_bytes());
     p.extend([0; 8]);
     p.extend([1, 1]);
@@ -382,6 +397,11 @@ pub fn router_advert(us: Mac, n: &Net6) -> Vec<u8> {
     p.extend(u32::from(ROUTE_SECS).to_be_bytes());
     p.extend(n.dns.octets());
     icmp_frame((ALL_NODES_MAC, us), Net6::ROUTER.into(), ALL_NODES.into(), &p)
+}
+
+/// Has everybody show their address.
+pub fn ping_all(us: Mac, ip: Ipv6Addr) -> Vec<u8> {
+    icmp_frame((ALL_NODES_MAC, us), ip.into(), ALL_NODES.into(), &[128, 0, 0, 0, 0, 0, 0, 0])
 }
 
 /// Answers the question who has an address that is `ours`.
@@ -403,11 +423,100 @@ pub fn neighbor_advert(p: &[u8], from: (Mac, Ipv6Addr), us: Mac, ours: impl Fn(I
 
 /// Whether an Ethernet frame is for a DHCP server.
 pub fn is_dhcp(f: &[u8]) -> bool {
-    if be16(f, 12) != ETHERTYPE_IP4 {
-        return false;
+    let (ip, port) = match be16(f, 12) {
+        ETHERTYPE_IP4 => (parse_ip4(&f[ETH..]).map(Ip::any), 67),
+        ETHERTYPE_IP6 => (parse_ip6(&f[ETH..]).map(Ip::any), DHCP6),
+        _ => return false,
+    };
+    ip.is_some_and(|ip| ip.proto == PROTO_UDP && f.len() >= ETH + ip.hlen + 4 && be16(f, ETH + ip.hlen + 2) == port)
+}
+
+/// The port of DHCPv6 servers.
+pub const DHCP6: u16 = 547;
+
+/// Answers a DHCPv6 client `to` with the address `ip`, and tells whether it has
+/// that from now on.
+pub fn dhcp6_reply(q: &[u8], to: (Mac, Ipv6Addr), us: Mac, ip: Ipv6Addr, dns: Ipv6Addr) -> Option<(Vec<u8>, bool)> {
+    const SOLICIT: u8 = 1;
+    const ADVERTISE: u8 = 2;
+    const REQUEST: u8 = 3;
+    const CONFIRM: u8 = 4;
+    const RENEW: u8 = 5;
+    const REBIND: u8 = 6;
+    const REPLY: u8 = 7;
+    const RELEASE: u8 = 8;
+    const DECLINE: u8 = 9;
+    const INFORMATION: u8 = 11;
+    let mut id = vec![0, 3, 0, 1];
+    id.extend(us);
+    let kind = *q.first()?;
+    let (mut client, mut server, mut wanted, mut held, mut rapid) = (None, None, None, None, false);
+    let mut o = q.get(4..)?;
+    while !o.is_empty() {
+        let v = o.get(4..4 + usize::from(be16(o.get(..4)?, 2)))?;
+        match be16(o, 0) {
+            1 => client = Some(v),
+            2 => server = Some(v),
+            3 if wanted.is_none() => {
+                wanted = Some(v.get(..4)?);
+                // The first address in it.
+                held = v.get(12..).filter(|a| a.len() >= 20 && be16(a, 0) == 5).map(|a| &a[4..20]);
+            }
+            14 => rapid = true,
+            _ => {}
+        }
+        o = &o[4 + v.len()..];
     }
-    let Some(ip) = parse_ip4(&f[ETH..]) else { return false };
-    ip.proto == PROTO_UDP && f.len() >= ETH + ip.hlen + 4 && be16(f, ETH + ip.hlen + 2) == 67
+    if server.is_some_and(|s| s != id) || (client.is_none() && kind != INFORMATION) {
+        return None; // the client chose another server
+    }
+    let mut r = vec![if kind == SOLICIT && !rapid { ADVERTISE } else { REPLY }];
+    r.extend(&q[1..4]);
+    let mut opt = |code: u16, v: &[u8]| {
+        r.extend(code.to_be_bytes());
+        r.extend((v.len() as u16).to_be_bytes());
+        r.extend(v);
+    };
+    if let Some(c) = client {
+        opt(1, c);
+    }
+    opt(2, &id);
+    let status = |code: u16| code.to_be_bytes();
+    let mut bound = false;
+    match kind {
+        SOLICIT | REQUEST | RENEW | REBIND => {
+            if let Some(iaid) = wanted {
+                // For a day, to be renewed after half of it.
+                let mut ia = iaid.to_vec();
+                for n in [43200u32, 69120] {
+                    ia.extend(n.to_be_bytes());
+                }
+                let mut address = |ip: &[u8], secs: u32| {
+                    ia.extend([0, 5, 0, 24]);
+                    ia.extend(ip);
+                    ia.extend(secs.to_be_bytes());
+                    ia.extend(secs.to_be_bytes());
+                };
+                address(&ip.octets(), 86400);
+                // The guest is to give up one from elsewhere.
+                if let Some(h) = held.filter(|h| *h != ip.octets() && kind != SOLICIT) {
+                    address(h, 0);
+                }
+                opt(3, &ia);
+                bound = kind != SOLICIT || rapid;
+            }
+            if kind == SOLICIT && rapid {
+                opt(14, &[]);
+            }
+        }
+        // Whether what it has is right here; if not, it asks anew.
+        CONFIRM => opt(13, &status(if held? == ip.octets() { 0 } else { 4 })),
+        RELEASE | DECLINE => opt(13, &status(0)),
+        INFORMATION => {}
+        _ => return None,
+    }
+    opt(23, &dns.octets());
+    Some((udp_frame((to.0, us), (Net6::ROUTER, DHCP6), (to.1, 546), &r), bound))
 }
 
 /// Answers a DNS query for a name that `find` knows, given in lower case.

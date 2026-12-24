@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use crate::vunet::Proto;
-use crate::vunet::{self, Attached, Listener, Names, Net6, Source, Switch};
+use crate::vunet::{self, Attached, Listener, Names, Net6, Source, Switch, To};
 
 /// A range of addresses. Its second address is the host, its third the DNS
 /// server, and guests begin at the fifteenth.
@@ -94,8 +94,8 @@ impl Subnet {
     }
 }
 
-/// The guests' IPv6 addresses. They make up their own; address 2 is the host,
-/// and 3 the DNS server.
+/// The guests' IPv6 addresses. Address 2 is the host, 3 the DNS server, and
+/// guests have the last digits of their IPv4 address: 192.168.5.15 is ::15.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Subnet6(Ipv6Addr);
 
@@ -138,6 +138,10 @@ impl Subnet6 {
 
     pub fn dns(&self) -> Ipv6Addr {
         self.at(DNS)
+    }
+
+    fn net(&self) -> Net6 {
+        Net6 { prefix: self.0, gateway: self.gateway(), dns: self.dns() }
     }
 }
 
@@ -288,6 +292,11 @@ impl NewVm {
 pub struct Vm {
     pub name: String,
     pub ip: Ipv4Addr,
+    /// The IPv6 address that it uses, once it is known: the guest takes one when
+    /// its network starts. With a DHCPv6 client that is the one netd has for it,
+    /// with the last digits of `ip`, and otherwise one that it made up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<Ipv6Addr>,
     /// The one that it was added with, or that it was seen to use.
     pub mac: Option<Mac>,
     pub link: Link,
@@ -304,6 +313,9 @@ pub struct Forward {
     pub host: SocketAddr,
     pub vm: String,
     pub port: u16,
+    /// Whether it leads to the guest's IPv6 address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ip6: bool,
 }
 
 /// How the network was set up.
@@ -357,6 +369,8 @@ struct Entry {
     id: u64,
     name: String,
     ip: Ipv4Addr,
+    /// The IPv6 address that it gets if it asks.
+    lease6: Option<Ipv6Addr>,
     mac: Option<Mac>,
     link: Link,
     path: Option<String>,
@@ -368,6 +382,7 @@ impl Entry {
         Vm {
             name: self.name.clone(),
             ip: self.ip,
+            ip6: self.served.ip6(),
             mac: self.served.mac().map(Mac).or(self.mac),
             link: self.link,
             path: self.path.clone(),
@@ -379,10 +394,14 @@ impl Entry {
 impl Guests {
     /// By name or address; the first if `vm` is empty.
     fn find(&self, vm: &str) -> Result<&Entry, String> {
-        let ip = vm.parse::<Ipv4Addr>().ok();
+        let is = |g: &Entry| match vm.parse() {
+            Ok(IpAddr::V4(ip)) => g.ip == ip,
+            Ok(IpAddr::V6(ip)) => g.lease6 == Some(ip) || g.served.ip6() == Some(ip),
+            Err(_) => vm.is_empty() || g.name == vm,
+        };
         self.list
             .iter()
-            .find(|g| vm.is_empty() || g.name == vm || Some(g.ip) == ip)
+            .find(|g| is(g))
             .ok_or_else(|| if vm.is_empty() { "there is no VM".into() } else { format!("no VM {vm}") })
     }
 
@@ -435,7 +454,7 @@ impl Network {
             prefix: o.subnet.prefix,
             dns: o.subnet.dns(),
             resolver: o.resolver.unwrap_or_else(vunet::host_resolver),
-            net6: o.subnet6.map(|s| Net6 { prefix: s.0, gateway: s.gateway(), dns: s.dns() }),
+            net6: o.subnet6.map(|s| s.net()),
             names: names.clone(),
             aliases: aliases.clone(),
             loopback: o.host_access,
@@ -511,7 +530,8 @@ impl Network {
             None => format!("{}: {e}", new.name),
         })?;
         guests.last = id;
-        let entry = Entry { id, name: new.name, ip, mac: new.mac, link: new.link, path: new.path, served: Arc::new(served) };
+        let lease6 = self.0.subnet6.map(|s| s.net().guest(u32::from(ip) - self.0.subnet.start));
+        let entry = Entry { id, name: new.name, ip, lease6, mac: new.mac, link: new.link, path: new.path, served: Arc::new(served) };
         let vm = entry.vm();
         guests.list.push(entry);
         eprintln!("netd: VM {} has the address {ip}", vm.name);
@@ -562,21 +582,29 @@ impl Network {
         self.0.guests.lock().unwrap().find(vm).map(Entry::vm)
     }
 
+    /// Its IPv6 address stands for the VM at that address, everything else for
+    /// its IPv4 one.
+    fn target(&self, vm: &str, port: u16) -> Result<(String, Arc<Attached>, To), String> {
+        let (name, served) = self.served(vm)?;
+        Ok((name, served, To { port, ip6: vm.parse::<Ipv6Addr>().is_ok() }))
+    }
+
     fn served(&self, vm: &str) -> Result<(String, Arc<Attached>), String> {
         self.0.guests.lock().unwrap().find(vm).map(|g| (g.name.clone(), g.served.clone()))
     }
 
     /// Has connections or datagrams to an address of the host go to a port of a guest, given
-    /// by name or address, or the first if `vm` is empty. The address is
-    /// returned, as the host picks the port if it is 0.
+    /// by name or address, or the first if `vm` is empty. They come to the
+    /// guest's IPv6 address if `vm` is that, and else to the IPv4 one, whatever `host` is. The address
+    /// is returned, as the host picks the port if it is 0.
     pub fn forward(&self, proto: Proto, host: SocketAddr, vm: &str, port: u16) -> Result<SocketAddr, String> {
-        let (name, served) = self.served(vm)?;
+        let (name, served, to) = self.target(vm, port)?;
         if port == 0 {
             return Err("a VM has no port 0".into());
         }
         let l = Listener::bind(proto, host).map_err(|e| format!("forward {host}: {e}"))?;
         let host = l.addr().map_err(|e| format!("forward {host}: {e}"))?.1;
-        served.forwards.add(l, port).map_err(|e| format!("forward {host}: {e}"))?;
+        served.forwards.add(l, to).map_err(|e| format!("forward {host}: {e}"))?;
         eprintln!("netd: forwarding {host}{} to port {port} of {name}", if proto.is_tcp() { "" } else { "/udp" });
         Ok(host)
     }
@@ -589,23 +617,23 @@ impl Network {
 
     pub fn forwards(&self) -> Vec<Forward> {
         let guests = self.0.guests.lock().unwrap();
-        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|((proto, host), port)| Forward { proto, host, vm: g.name.clone(), port }).collect::<Vec<_>>();
+        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|((proto, host), To { port, ip6 })| Forward { proto, host, vm: g.name.clone(), port, ip6 }).collect::<Vec<_>>();
         guests.list.iter().flat_map(of).collect()
     }
 
     /// Connects to a TCP port of a guest without a port of the host that others
     /// could use.
     pub fn dial(&self, vm: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
-        let (name, served) = self.served(vm)?;
-        served.forwards.dial(port, timeout).map_err(|e| failed(&name, port, &e))
+        let (name, served, to) = self.target(vm, port)?;
+        served.forwards.dial(to, timeout).map_err(|e| failed(&name, port, &e))
     }
 
     /// Waits until a guest accepts connections to a TCP port. The guest may also
     /// be added in that time.
     pub fn wait_port(&self, vm: &str, port: u16, timeout: Duration) -> Result<(), String> {
         let end = Instant::now() + timeout;
-        let (name, served) = loop {
-            match self.served(vm) {
+        let (name, served, to) = loop {
+            match self.target(vm, port) {
                 Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
                 r => break r?,
             }
@@ -620,7 +648,7 @@ impl Network {
             if left.is_zero() {
                 return Err(failed(&name, port, &last));
             }
-            match served.forwards.dial(port, left.min(Duration::from_secs(2))) {
+            match served.forwards.dial(to, left.min(Duration::from_secs(2))) {
                 Ok(_) => return Ok(()),
                 // The last try may have been cut short.
                 Err(e) if e.kind() == io::ErrorKind::TimedOut && left < Duration::from_secs(2) => {}

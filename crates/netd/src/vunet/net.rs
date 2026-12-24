@@ -11,7 +11,7 @@
 //! arrive on another queue are passed to that worker's inbox.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -234,6 +234,8 @@ pub struct Port {
     pub pairs: Vec<Pair>,
     /// The guest's own addresses as last seen.
     pub guest: Mutex<(Mac, Ipv4Addr)>,
+    /// And its IPv6 address, once it is known.
+    pub guest6: Mutex<Option<Ipv6Addr>>,
     /// The queue pair in charge of each flow.
     flows: Mutex<HashMap<Flow, usize>>,
 }
@@ -241,7 +243,7 @@ pub struct Port {
 impl Port {
     fn new(index: usize, ip: Ipv4Addr) -> Self {
         let pair = |_| Pair { rx: Mutex::default(), waiters: Mutex::default(), waiting: AtomicBool::new(false), inbox: Inbox::new(), load: AtomicUsize::new(0) };
-        Port { index, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new(([0xff; 6], ip)), flows: Mutex::default() }
+        Port { index, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new(([0xff; 6], ip)), guest6: Mutex::default(), flows: Mutex::default() }
     }
 
     /// Who is in charge of a flow; with `claim`, `pair` is from now on if
@@ -376,6 +378,7 @@ impl Net {
         }
         p.flows.lock().unwrap().clear();
         *p.guest.lock().unwrap() = ([0xff; 6], p.ip);
+        *p.guest6.lock().unwrap() = None;
     }
 }
 

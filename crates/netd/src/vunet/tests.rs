@@ -2,7 +2,7 @@
 
 use super::*;
 use std::io::{Read, Write};
-use std::net::{Ipv6Addr, TcpStream, UdpSocket};
+use std::net::{TcpStream, UdpSocket};
 
 const QSIZE: u16 = 256;
 const BUF: u64 = 4096;
@@ -958,7 +958,7 @@ fn udp_forwards_reach_the_guest_and_lead_back() {
     let l = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     forwards.add(l, 53).unwrap();
-    assert_eq!(forwards.list(), [((Proto::Udp, addr), 53)]);
+    assert_eq!(forwards.list(), [((Proto::Udp, addr), 53.into())]);
     let clients = [(); 2].map(|()| {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.connect(addr).unwrap();
@@ -1031,6 +1031,109 @@ fn guests_learn_of_ipv6() {
 
     g.dev.net6 = None;
     assert!(ask(&mut g, local, &[133, 0, 0, 0, 0, 0, 0, 0]).is_none());
+}
+
+/// Options of a DHCPv6 message.
+fn options6(m: &[u8]) -> HashMap<u16, Vec<u8>> {
+    let (mut o, mut all) = (&m[4..], HashMap::new());
+    while !o.is_empty() {
+        let len = usize::from(wire::be16(o, 2));
+        all.insert(wire::be16(o, 0), o[4..4 + len].to_vec());
+        o = &o[4 + len..];
+    }
+    all
+}
+
+#[test]
+fn guests_get_the_ipv6_address_with_their_digits() {
+    for (n, ip) in [(15, "fd6e:6574:6400::15"), (254, "fd6e:6574:6400::254"), (123_456, "fd6e:6574:6400::12:3456")] {
+        assert_eq!(NET6.guest(n).to_string(), ip);
+    }
+    let mut g = Guest::new(ALL, vec![]);
+    let local: Ipv6Addr = "fe80::5054:ff:fe01:203".parse().unwrap();
+    let ip = g.dev.lease6().unwrap();
+    assert!(g.dev.port.ip.to_string().ends_with(&format!(".{}", ip.to_string().rsplit(':').next().unwrap())));
+    let known = |g: &Guest| *g.dev.port.guest6.lock().unwrap();
+    let option = |code: u16, v: &[u8]| [&code.to_be_bytes()[..], &(v.len() as u16).to_be_bytes(), v].concat();
+    let client = option(1, b"client");
+    let ia = |ip: Option<Ipv6Addr>| option(3, &[&[0, 0, 0, 9][..], &[0; 8], &ip.map_or(vec![], |ip| option(5, &[&ip.octets()[..], &[0; 8]].concat()))].concat());
+    let ask = |g: &mut Guest, kind: u8, options: &[&[u8]]| {
+        let m = [&[kind, 1, 2, 3][..], &options.concat()].concat();
+        let f = wire::udp_frame(([0x33, 0x33, 0, 1, 0, 2], GUEST_MAC), (local, 546), ("ff02::1:2".parse::<Ipv6Addr>().unwrap(), 547), &m);
+        assert!(wire::is_dhcp(&f));
+        g.send_raw(&f);
+        g.run();
+        g.recv().pop().map(|p| {
+            assert_eq!(p.frame, wire::udp_frame((GUEST_MAC, OUR_MAC), (Net6::ROUTER, 547), (local, 546), &p.frame[ETH + IP6 + UDP..]));
+            let m = p.frame[ETH + IP6 + UDP..].to_vec();
+            assert_eq!(m[1..4], [1, 2, 3]);
+            (m[0], options6(&m))
+        })
+    };
+    let (kind, o) = ask(&mut g, 1, &[&client, &ia(None)]).unwrap();
+    assert_eq!((kind, &o[&1][..], &o[&3][..4], &o[&3][16..32], &o[&23][..]), (2, &b"client"[..], &[0, 0, 0, 9][..], &ip.octets()[..], &NET6.dns.octets()[..]));
+    assert_eq!(known(&g), None);
+    let us = option(2, &o[&2]);
+    assert!(ask(&mut g, 3, &[&client, &option(2, b"other"), &ia(None)]).is_none());
+    // One from another network is taken back.
+    let (kind, o) = ask(&mut g, 3, &[&client, &us, &ia(Some("fd00::9".parse().unwrap()))]).unwrap();
+    assert_eq!((kind, o[&3].len(), &o[&3][o[&3].len() - 8..]), (7, 12 + 2 * 28, &[0; 8][..]));
+    assert_eq!(known(&g), Some(ip));
+    // At once, if the guest likes.
+    assert_eq!(ask(&mut g, 1, &[&client, &ia(None), &option(14, &[])]).unwrap().0, 7);
+    let confirm = |g: &mut Guest, ip| ask(g, 4, &[&client, &ia(Some(ip))]).unwrap().1[&13].clone();
+    assert_eq!((confirm(&mut g, ip), confirm(&mut g, GUEST6)), (vec![0, 0], vec![0, 4]));
+    // Only wants to know the DNS server.
+    assert!(!ask(&mut g, 11, &[]).unwrap().1.contains_key(&3));
+    // Whatever is cut off does no harm.
+    let whole = [&client[..], &us, &ia(Some(ip))].concat();
+    for n in 0..whole.len() {
+        ask(&mut g, 3, &[&whole[..n]]);
+    }
+    // The address stays the known one while the guest has others too.
+    g.send_raw(&wire::icmp_frame((OUR_MAC, GUEST_MAC), GUEST6.into(), NET6.gateway.into(), &[&[135, 0, 0, 0, 0, 0, 0, 0][..], &NET6.gateway.octets()].concat()));
+    g.run();
+    assert_eq!(known(&g), Some(ip));
+}
+
+/// The same for one without DHCPv6, whose address is seen.
+#[test]
+fn forwards_reach_ipv6_addresses() {
+    let mut g = Guest::new(ALL, vec![]);
+    let forwards = g.dev.forwards.clone();
+    let l = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    forwards.add(l, To { port: 53, ip6: true }).unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = tcp.local_addr().unwrap();
+    forwards.add(tcp, To { port: 80, ip6: true }).unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+    c.connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Its address is not known yet, so it is asked for that.
+    c.send(b"lost").unwrap();
+    assert_eq!(g.until(|g| g.recv().pop()).frame, wire::ping_all(OUR_MAC, NET6.gateway));
+    assert!(g.dev.udp.is_empty());
+    // It asks whether somebody has a temporary address already, then its own,
+    // and another temporary one.
+    for ip in [Ipv6Addr::from(u128::from(GUEST6) ^ 77), GUEST6, Ipv6Addr::from(u128::from(GUEST6) ^ 78)] {
+        let icmp = [&[135, 0, 0, 0, 0, 0, 0, 0][..], &ip.octets()].concat();
+        g.send_raw(&wire::icmp_frame((OUR_MAC, GUEST_MAC), Ipv6Addr::UNSPECIFIED.into(), "ff02::1:ff01:203".parse().unwrap(), &icmp));
+        g.run();
+    }
+    assert_eq!(*g.dev.port.guest6.lock().unwrap(), Some(GUEST6));
+    c.send(b"hi").unwrap();
+    let f = g.until(|g| g.recv().pop()).frame;
+    let sport = wire::be16(&f, ETH + IP6);
+    assert_eq!(f, wire::udp_frame((GUEST_MAC, OUR_MAC), (NET6.gateway, sport), (GUEST6, 53), b"hi"));
+    g.send_raw(&wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST6, 53), (NET6.gateway, sport), b"you"));
+    g.run();
+    let mut d = [0; 9];
+    assert_eq!((c.recv(&mut d).unwrap(), &d[..3]), (3, &b"you"[..]));
+    let _client = TcpStream::connect(web).unwrap();
+    let f = g.until(|g| g.recv().pop()).frame;
+    let (ip, s) = (wire::parse_ip6(&f[ETH..]).unwrap(), wire::parse_tcp(&f[ETH + IP6..]).unwrap());
+    assert_eq!((ip.src, ip.dst, s.dport, s.flags), (NET6.gateway, GUEST6, 80, SYN));
 }
 
 #[test]

@@ -247,7 +247,7 @@ fn connects_to_ports_of_guests() {
 
     // The host picks the port; it is free once the VM is removed.
     let host = net.forward(Proto::Tcp, "127.0.0.1:0".parse().unwrap(), "a", 22).unwrap();
-    assert_eq!(net.forwards(), [crate::Forward { proto: Proto::Tcp, host, vm: "a".into(), port: 22 }]);
+    assert_eq!(net.forwards(), [crate::Forward { proto: Proto::Tcp, host, vm: "a".into(), port: 22, ip6: false }]);
     echo(TcpStream::connect(host).unwrap());
     net.remove_vm("a").unwrap();
     assert!(TcpStream::connect(host).is_err() && net.forwards().is_empty());
