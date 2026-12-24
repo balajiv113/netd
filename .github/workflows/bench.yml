@@ -16,6 +16,9 @@ on:
       mac:
         description: "The same for the Mac and compare_mac.py"
         default: ""
+      base:
+        description: "A full commit ID whose build for Go takes part on Linux, too"
+        default: ""
       profile:
         description: "Also show what the Linux host's CPUs do"
         type: boolean
@@ -73,9 +76,17 @@ jobs:
       - name: Compare
         env:
           WAYS: ${{ inputs.linux }}
+          BASE: ${{ inputs.base }}
           PROFILE: ${{ inputs.profile }}
         run: |
           read -ra ways <<< "$WAYS"
+          gunzip -c go/bin/linux-amd64.gz > target/release/netd-go
+          if [ -n "$BASE" ]; then
+            git fetch -q --depth 1 origin "$BASE"
+            git show "$BASE:go/bin/linux-amd64.gz" | gunzip > target/release/netd-base
+            ways+=("netd:bin=$PWD/target/release/netd-go" "netd:bin=$PWD/target/release/netd-base")
+          fi
+          chmod +x target/release/netd-*
           if [ "$PROFILE" = true ]; then
             sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" >/dev/null
             ways+=(--profile "$PWD/profile-")
