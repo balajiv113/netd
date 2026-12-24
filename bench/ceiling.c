@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 enum { ROOM = 68 << 10, CHUNK = 128 << 10 };
-static int batch = 8, PIECE = 64 << 10, PIECES = 32, nodelay, nonblock, work; // 2 MB, like a window
+static int batch = 8, PIECE = 64 << 10, PIECES = 32, nodelay, nonblock, work, touch; // 2 MB, like a window
 static atomic_long writes, full, waits;
 struct conn { int out, in; char *mem; _Atomic unsigned long made, sent; atomic_long got; pthread_t t[3]; };
 static atomic_int stop;
@@ -57,6 +57,8 @@ static void *relay(void *p) {
 		if (k > batch) k = batch;
 		for (unsigned long j = 0; j < k; j++) v[j] = (struct iovec){c->mem + (direct ? j : (i + j) % PIECES) * ROOM + (PIECE & 4095 ? 66 : 0), PIECE};
 		struct iovec *w = v, *end = v + k;
+		// One load for each cache line gets the data here before the kernel's copy.
+		if (touch) for (struct iovec *x = v; x < end; x++) for (size_t at = 0; at < x->iov_len; at += 64) (void)*((volatile char *)x->iov_base + at);
 		while (w < end) {
 			ssize_t r = writev(c->out, w, end - w);
 			writes++;
@@ -115,7 +117,7 @@ int main(int argc, char **argv) {
 	int only = argc > 1;
 	for (int i = 1; i < argc; i++)
 		if (sscanf(argv[i], "batch=%d", &batch) + sscanf(argv[i], "piece=%d", &PIECE) + sscanf(argv[i], "window=%d", &PIECES) + sscanf(argv[i], "nodelay=%d", &nodelay)
-			+ sscanf(argv[i], "nonblock=%d", &nonblock) + sscanf(argv[i], "work=%d", &work) < -5) return 1;
+			+ sscanf(argv[i], "nonblock=%d", &nonblock) + sscanf(argv[i], "touch=%d", &touch) + sscanf(argv[i], "work=%d", &work) < -6) return 1;
 	for (int k = 1; k <= (only ? 1 : 4); k += 3) {
 		double r[2][5] = {0};
 		for (int i = 0; i < 5; i++) for (int d = 0; d < 2; d++) if (!d || !only) r[d][i] = run(k, d);
