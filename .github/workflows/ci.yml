@@ -132,8 +132,6 @@ jobs:
             sleep 10
           done
           echo "the Linux job has made no guest"; exit 1
-      - name: Two VMs
-        run: NO_BUILD=1 LINK=qemu SECS=2 NO_HOST=1 bench/vmtest/vz.sh
       - name: Go package
         env:
           GOWORK: "off"
@@ -142,3 +140,8 @@ jobs:
         run: |
           { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo
             NO_BUILD=1 python3 bench/compare_mac.py --rounds 1 native qemu-netd; } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Last, and with small guests: two VMs have frozen this machine, which
+      # then reports nothing.
+      - name: Two VMs
+        timeout-minutes: 5
+        run: NO_BUILD=1 LINK=qemu SECS=2 NO_HOST=1 VCPUS=1 bench/vmtest/vz.sh

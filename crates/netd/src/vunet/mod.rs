@@ -59,7 +59,7 @@ use crate::os::{self, Event, Poller, Waker, Watch, connect_nb, errno, linger_res
 use crate::seg::{Seg, segs_iov, segs_len, segs_range, segs_read, segs_write};
 use kept::{Kept, Spare};
 use mem::Mem;
-use net::{Msg, Net, Pair, Port};
+use net::{Data, Loan, Msg, Net, Pair, Port};
 use ring::{Popped, Ring, Vring};
 use virtio as vn;
 use wire::{ACK, ETH, FIN, IP4, Lease, Mac, PSH, RST, SYN, TCP, UDP};
@@ -129,6 +129,9 @@ const FORWARD_WAIT: Duration = Duration::from_millis(100);
 const FORWARD_BATCH: usize = 128 << 10;
 /// Data packets that arrive for another worker before the flow moves.
 const MOVE_AFTER: u32 = 16;
+/// Smaller packets are copied for another worker: that costs less than getting
+/// the descriptor back from there.
+const LEND_MIN: usize = 4096;
 /// How long packets on one queue may be overtaken by those on another before
 /// the guest is told of a gap.
 const GAP_WAIT: Duration = Duration::from_millis(2);
@@ -516,13 +519,15 @@ struct Piece {
     len: usize,
     /// Set on the last piece of a packet: the TX descriptor to give back.
     head: Option<u16>,
+    /// The same if the packet came through another queue.
+    loan: Option<Box<Loan>>,
     own: Option<Box<[u8]>>,
 }
 
 impl Piece {
     fn copied(data: Vec<u8>) -> Self {
         let own = data.into_boxed_slice();
-        Piece { ptr: own.as_ptr(), len: own.len(), head: None, own: Some(own) }
+        Piece { ptr: own.as_ptr(), len: own.len(), head: None, loan: None, own: Some(own) }
     }
 }
 
@@ -942,6 +947,10 @@ impl Tcp {
         Ok(())
     }
 
+    fn borrows(&self, pair: usize) -> bool {
+        self.txq.iter().any(|p| p.loan.as_ref().is_some_and(|l| l.pair == pair))
+    }
+
     fn holds(&self) -> bool {
         self.txq.iter().any(|p| p.own.is_none())
     }
@@ -1069,8 +1078,10 @@ struct Stats {
     fwd_bytes: u64,
     fwd_dropped: u64,
     fwd_waits: u64,
-    /// Packets passed to other workers, and flows received from them.
+    /// Packets passed to other workers, those of them that were not copied, and
+    /// flows received.
     relayed: u64,
+    lent: u64,
     moved: u64,
 }
 
@@ -1178,6 +1189,8 @@ struct Dev {
     later: Vec<u64>,
     /// Descriptors of dropped connections, to be given back.
     orphans: Vec<(u16, u32)>,
+    /// The packet at hand, if it is from another worker's queue.
+    loan: Option<Box<Loan>>,
 
     segs: Vec<Seg>,
     iov: Vec<libc::iovec>,
@@ -1266,6 +1279,7 @@ impl Dev {
             starved: Vec::new(),
             later: Vec::new(),
             orphans: Vec::new(),
+            loan: None,
             segs: Vec::with_capacity(1024),
             iov: Vec::with_capacity(1100),
             junk: Vec::new(),
@@ -1481,7 +1495,9 @@ impl Dev {
         }
         // Lost, as on a real network; the sender's TCP repeats them.
         done.extend(self.fwd.drain(..).map(|f| (f.head, 0)));
-        self.held = 0;
+        done.extend(self.me().inbox.returned().into_iter().map(|h| (h, 0)));
+        // The others are on loan.
+        self.held -= done.len();
         if let (false, Some(mem)) = (done.is_empty(), &self.mem) {
             let mut q = Queue::new(&self.vrings[TXQ], mem, &mut self.tx_signalled);
             q.publish(&done);
@@ -1489,9 +1505,22 @@ impl Dev {
         }
     }
 
+    /// Copies what is on loan from another worker of this guest, whose queue
+    /// is about to stop.
+    fn end_loans(&mut self, pair: usize) {
+        self.reap(true);
+        for c in self.tcp.values_mut().filter(|c| c.borrows(pair)) {
+            c.unhold(&mut self.orphans);
+        }
+        self.me().inbox.end_loans(pair);
+    }
+
     fn stop_vring(&mut self, index: usize) {
         if index == TXQ {
             self.release_held();
+            debug_assert_eq!(self.held, 0, "loans must have ended");
+            self.me().inbox.end_term();
+            self.held = 0;
             self.stopped = true;
         }
         if index == TXQ {
@@ -2122,8 +2151,9 @@ impl Dev {
     // ---- other workers of this guest ----
 
     /// Finds the flow of a packet, passing the packet on if another worker is
-    /// in charge (Err). With `claim`, a flow that nobody has is now ours.
-    fn lookup(&mut self, udp: bool, key: Key, segs: &[Seg], claim: bool) -> Result<Option<u64>, ()> {
+    /// in charge (Err: whether `head` stays in use). With `claim`, a flow that
+    /// nobody has is now ours.
+    fn lookup(&mut self, udp: bool, key: Key, segs: &[Seg], claim: bool, head: Option<u16>) -> Result<Option<u64>, bool> {
         let get = |s: &Self| if udp { &s.udp_keys } else { &s.keys }.get(&key).copied();
         if let Some(tok) = get(self) {
             return Ok(Some(tok));
@@ -2138,12 +2168,24 @@ impl Dev {
                 Ok(get(self))
             }
             Some(p) => {
-                let mut data = vec![0u8; segs_len(segs)].into_boxed_slice();
-                segs_read(segs, 0, &mut data);
+                let lent = head.filter(|_| segs_len(segs) >= LEND_MIN).zip(self.mem.clone());
+                let held = lent.is_some();
+                let data = if let Some(mut l) = self.loan.take() {
+                    l.segs = segs.to_vec();
+                    Data::Loan(l)
+                } else if let Some((head, mem)) = lent {
+                    let term = self.me().inbox.term();
+                    self.stats.lent += 1;
+                    Data::Loan(Box::new(Loan { segs: segs.to_vec(), head, port: self.port.clone(), pair: self.pair, term, _mem: mem }))
+                } else {
+                    let mut d = vec![0u8; segs_len(segs)].into_boxed_slice();
+                    segs_read(segs, 0, &mut d);
+                    Data::Copy(d)
+                };
                 self.stats.relayed += 1;
                 self.fwd_at = Some(self.now);
                 self.port.pairs[p].inbox.send(Msg::Packet { from: self.pair, data });
-                Err(())
+                Err(held)
             }
         }
     }
@@ -2151,14 +2193,25 @@ impl Dev {
     /// Handles what other workers have sent.
     fn receive(&mut self) {
         // Flows first: one that has left and come back follows packets for it.
-        let (packets, flows): (VecDeque<_>, VecDeque<_>) = self.me().inbox.take().into_iter().partition(|m| matches!(m, Msg::Packet { .. }));
+        let (msgs, returned) = self.me().inbox.take();
+        self.orphans.extend(returned.into_iter().map(|h| (h, 0)));
+        let (packets, flows): (VecDeque<_>, VecDeque<_>) = msgs.into_iter().partition(|m| matches!(m, Msg::Packet { .. }));
         flows.into_iter().for_each(|m| self.adopt(m));
         for m in packets {
-            let Msg::Packet { from, mut data } = m else { unreachable!("only packets are left") };
+            let Msg::Packet { from, data } = m else { unreachable!("only packets are left") };
             self.stats.tx_pkts += 1;
             self.from = Some(from);
-            let seg = Seg { ptr: data.as_mut_ptr(), len: data.len() };
-            self.on_packet(&[seg], 0, false);
+            match data {
+                Data::Copy(mut d) => {
+                    self.on_packet(&[Seg { ptr: d.as_mut_ptr(), len: d.len() }], 0, false);
+                }
+                Data::Loan(mut l) => {
+                    let segs = std::mem::take(&mut l.segs);
+                    self.loan = Some(l);
+                    self.on_packet(&segs, 0, false);
+                    self.loan = None;
+                }
+            }
             self.from = None;
             if let Some(tok) = self.moving.take() {
                 self.migrate(tok, from);
@@ -2205,7 +2258,10 @@ impl Dev {
     fn tcp_in(&mut self, key: Key, s: &wire::Seg, segs: &[Seg], mut off: usize, mut len: usize, head: Option<u16>) -> bool {
         let fin = s.flags & FIN != 0;
         let opening = s.flags & (SYN | ACK | RST) == SYN;
-        let Ok(found) = self.lookup(false, key, segs, opening) else { return false };
+        let found = match self.lookup(false, key, segs, opening, head) {
+            Ok(f) => f,
+            Err(held) => return held,
+        };
         let Some(tok) = found else {
             if opening {
                 self.port.guest.lock().unwrap().1 = key.0;
@@ -2329,10 +2385,12 @@ impl Dev {
         }
         let mut held = false;
         if len > 0 {
-            if head.is_some() && !c.slow {
-                segs_range(segs, off, len, |ptr, len| c.txq.push_back(Piece { ptr, len, head: None, own: None }));
-                c.txq.back_mut().unwrap().head = head;
-                held = true;
+            let loan = if c.slow { None } else { self.loan.take() };
+            if loan.is_some() || (head.is_some() && !c.slow) {
+                segs_range(segs, off, len, |ptr, len| c.txq.push_back(Piece { ptr, len, head: None, loan: None, own: None }));
+                let last = c.txq.back_mut().unwrap();
+                held = head.is_some();
+                (last.head, last.loan) = (head, loan);
             } else {
                 let mut d = vec![0u8; len];
                 segs_read(segs, off, &mut d);
@@ -2370,7 +2428,7 @@ impl Dev {
                 return;
             }
         }
-        let Ok(found) = self.lookup(true, key, whole, true) else { return };
+        let Ok(found) = self.lookup(true, key, whole, true, None) else { return };
         let Some(tok) = found.or_else(|| self.open_udp(key)) else {
             self.port.release(&(true, key), self.pair);
             return;
@@ -3155,12 +3213,15 @@ fn serve_once(sw: &Switch, attach: Attach, place: Place, port: &Arc<Port>, forwa
             _ => return Err(io::ErrorKind::Unsupported.into()),
         }
     };
-    std::thread::scope(|s| {
+    let ended = std::thread::scope(|s| {
         let threads = workers.iter().try_for_each(|w| std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run()).map(drop));
         let ended = threads.and_then(|()| run());
         workers.iter().for_each(Worker::stop);
         ended
-    })
+    });
+    // Loans in there would keep the guest's memory.
+    port.pairs.iter().for_each(|p| p.inbox.reset(None));
+    ended
 }
 
 #[cfg(test)]

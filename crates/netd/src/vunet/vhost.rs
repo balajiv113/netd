@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use super::mem::{Mem, Share};
-use super::{MAX_PAIRS, Worker, virtio};
+use super::{MAX_PAIRS, TXQ, Worker, virtio};
 use crate::os;
 
 const HDR: usize = 12;
@@ -196,7 +196,18 @@ impl<'a> Session<'a> {
             GET_VRING_BASE => {
                 let index = m.u32(0)?;
                 let (w, q) = self.worker(index)?;
-                let base = w.lock().stop_queue(q);
+                let mut dev = w.lock();
+                if q == TXQ {
+                    // While this one is locked it lends nothing more. No worker
+                    // ever waits for another.
+                    let pair = index as usize / 2;
+                    for (_, o) in self.workers.iter().enumerate().filter(|(i, _)| *i != pair) {
+                        o.lock().end_loans(pair);
+                        o.wake();
+                    }
+                }
+                let base = dev.stop_queue(q);
+                drop(dev);
                 return Ok(Some([index.to_ne_bytes(), u32::from(base).to_ne_bytes()].concat()));
             }
             SET_VRING_KICK => {

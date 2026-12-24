@@ -12,6 +12,8 @@
 //! its TCP connections itself, which needs no agent in the guest (see `vunet`).
 
 mod cli;
+#[cfg(all(target_os = "linux", target_env = "musl", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod clock;
 pub mod control;
 mod network;
 mod os;

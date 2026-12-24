@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::{Key, MAX_PAIRS, OUR_MAC, Tcp, Udp};
+use crate::seg::{Seg, segs_len, segs_read};
 use super::mem::Mem;
 use super::ring::Vring;
 use super::wire::Mac;
@@ -39,18 +40,53 @@ pub struct RxSide {
 /// Something for another worker of the same guest.
 pub enum Msg {
     /// A packet, virtio-net header included, that arrived on queue pair `from`.
-    Packet { from: usize, data: Box<[u8]> },
+    Packet { from: usize, data: Data },
     /// Flows that move there for good.
     Tcp(Box<Tcp>),
     Udp(Udp),
 }
 
+pub enum Data {
+    Copy(Box<[u8]>),
+    Loan(Box<Loan>),
+}
+
+/// A packet that is still where the guest has put it. The TX descriptor goes
+/// back to the worker of its queue when this is dropped, wherever that happens.
+pub struct Loan {
+    pub segs: Vec<Seg>,
+    pub head: u16,
+    pub port: Arc<Port>,
+    pub pair: usize,
+    /// As told by `Inbox::term`.
+    pub term: u32,
+    /// Only to keep the memory mapped.
+    pub _mem: Arc<Mem>,
+}
+
+impl Loan {
+    pub fn copy(&self) -> Box<[u8]> {
+        let mut data = vec![0u8; segs_len(&self.segs)].into_boxed_slice();
+        segs_read(&self.segs, 0, &mut data);
+        data
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.port.pairs[self.pair].inbox.give_back(self.term, self.head);
+    }
+}
+
 // SAFETY: a connection's raw pointers refer to memory it owns by the time it
-// is sent (see Dev::migrate).
+// is sent (see Dev::migrate), and a loan's to memory that it keeps mapped.
 unsafe impl Send for Msg {}
 
 pub struct Inbox {
     msgs: Mutex<VecDeque<Msg>>,
+    /// Descriptors of loans that have ended, and the term of the present ones.
+    /// The queue has started over since those of other terms.
+    back: Mutex<(u32, Vec<u16>)>,
     pending: AtomicBool,
     asleep: AtomicBool,
     wake: Mutex<Option<Arc<Waker>>>,
@@ -58,12 +94,13 @@ pub struct Inbox {
 
 impl Inbox {
     fn new() -> Self {
-        Inbox { msgs: Mutex::default(), pending: AtomicBool::new(false), asleep: AtomicBool::new(true), wake: Mutex::default() }
+        Inbox { msgs: Mutex::default(), back: Mutex::default(), pending: AtomicBool::new(false), asleep: AtomicBool::new(true), wake: Mutex::default() }
     }
 
     /// Starts over for a new worker, which is woken through `wake`.
     pub fn reset(&self, wake: Option<Arc<Waker>>) {
         self.msgs.lock().unwrap().clear();
+        self.end_term();
         self.pending.store(false, Ordering::SeqCst);
         self.asleep.store(true, Ordering::SeqCst);
         *self.wake.lock().unwrap() = wake;
@@ -79,22 +116,70 @@ impl Inbox {
             q.push_back(m);
             self.pending.store(true, Ordering::SeqCst);
         }
+        self.rouse();
+        true
+    }
+
+    fn give_back(&self, term: u32, head: u16) {
+        {
+            let mut b = self.back.lock().unwrap();
+            if b.0 != term {
+                return;
+            }
+            b.1.push(head);
+            self.pending.store(true, Ordering::SeqCst);
+        }
+        self.rouse();
+    }
+
+    pub fn term(&self) -> u32 {
+        self.back.lock().unwrap().0
+    }
+
+    /// Descriptors that are still out are not to come back.
+    pub fn end_term(&self) {
+        let mut b = self.back.lock().unwrap();
+        b.0 = b.0.wrapping_add(1);
+        b.1.clear();
+    }
+
+    /// Descriptors that have come back.
+    pub fn returned(&self) -> Vec<u16> {
+        std::mem::take(&mut self.back.lock().unwrap().1)
+    }
+
+    /// Copies the packets that are on loan from a queue pair.
+    pub fn end_loans(&self, pair: usize) {
+        for m in self.msgs.lock().unwrap().iter_mut() {
+            if let Msg::Packet { data, .. } = m
+                && let Data::Loan(l) = data
+                && l.pair == pair
+            {
+                *data = Data::Copy(l.copy());
+            }
+        }
+    }
+
+    fn rouse(&self) {
         fence(Ordering::SeqCst);
         if self.asleep.load(Ordering::SeqCst) && self.asleep.swap(false, Ordering::SeqCst)
             && let Some(w) = &*self.wake.lock().unwrap()
         {
             w.wake();
         }
-        true
     }
 
-    pub fn take(&self) -> VecDeque<Msg> {
+    /// Messages, and descriptors that have come back.
+    pub fn take(&self) -> (VecDeque<Msg>, Vec<u16>) {
         if !self.pending.load(Ordering::Acquire) {
-            return VecDeque::new();
+            return Default::default();
         }
-        let mut q = self.msgs.lock().unwrap();
-        self.pending.store(false, Ordering::SeqCst);
-        std::mem::take(&mut *q)
+        let msgs = {
+            let mut q = self.msgs.lock().unwrap();
+            self.pending.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *q)
+        };
+        (msgs, self.returned())
     }
 
     /// Takes only the flows, leaving packets for later.

@@ -1454,3 +1454,72 @@ fn fixes_receive_buffers_for_local_peers_only() {
     // Linux reports twice what was asked for.
     assert_eq!(after, if *super::RCVBUF > 0 { (if cfg!(target_os = "linux") { 2 } else { 1 }) * *super::RCVBUF } else { before });
 }
+
+/// Large packets that come through another queue are not copied, and their
+/// descriptors return to it.
+#[test]
+fn packets_are_lent_to_the_other_worker() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let data = pattern(3 * 60_000);
+    let mut got = vec![0; 60_000];
+    let mut parts = data.chunks(60_000);
+    p.send(&mut b, ACK, &[], parts.next().unwrap());
+    b.run();
+    assert_eq!((b.dev.held, b.dev.stats.lent, b.tx_done), (1, 1, 0));
+    a.run();
+    b.run();
+    assert_eq!((b.dev.held, a.dev.stats.tx_copied, b.tx_done), (0, 0, usize::from(b.avail[TXQ])));
+    s.read_exact(&mut got).unwrap();
+    assert!(got == data[..60_000]);
+    // The queue stops before the other worker has seen the packet.
+    p.send(&mut b, ACK, &[], parts.next().unwrap());
+    b.run();
+    assert_eq!(b.dev.held, 1);
+    a.dev.end_loans(1);
+    b.run();
+    assert_eq!((b.dev.held, b.tx_done), (0, usize::from(b.avail[TXQ])));
+    a.run();
+    s.read_exact(&mut got).unwrap();
+    assert!(got == data[60_000..120_000]);
+    // Lost with its connection.
+    p.send(&mut b, ACK, &[], parts.next().unwrap());
+    b.run();
+    let tok = *a.dev.tcp.keys().next().unwrap();
+    a.dev.remove(tok);
+    a.run();
+    b.run();
+    assert_eq!((b.dev.held, b.tx_done), (0, usize::from(b.avail[TXQ])));
+}
+
+/// A connection that nobody reads from holds no other queue's descriptors.
+#[test]
+fn lent_packets_of_a_stuck_connection() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let tok = *a.dev.tcp.keys().next().unwrap();
+    let chunk = pattern(60_000);
+    let mut sent = 0;
+    while b.dev.held < 4 {
+        // Both, or the connection would move.
+        for g in [&mut a, &mut b] {
+            p.send(g, ACK, &[], &chunk);
+            g.run();
+            sent += 1;
+        }
+        a.run();
+        b.run();
+    }
+    assert!(a.dev.tcp[&tok].borrows(1));
+    a.dev.end_loans(1);
+    a.run();
+    b.run();
+    assert_eq!((b.dev.held, b.tx_done), (0, usize::from(b.avail[TXQ])));
+    let reader = std::thread::spawn(move || {
+        let mut got = vec![0; sent * 60_000];
+        s.read_exact(&mut got).unwrap();
+        got
+    });
+    a.until(|a| a.dev.tcp.values().all(|c| c.txq_bytes == 0).then_some(()));
+    assert!(reader.join().unwrap().chunks(60_000).all(|c| c == chunk));
+}
