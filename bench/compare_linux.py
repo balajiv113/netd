@@ -157,7 +157,9 @@ def main():
         subprocess.run([ROOT / "bench" / "vmtest" / "netvm.sh"], env={**E, "INITRD_OUT": str(initrd)}, check=True)
     runs = {n: [] for n in a.ways}
     for i in range(a.rounds):
-        for n in a.ways:
+        # Nobody always has the same predecessor.
+        k = i % len(a.ways)
+        for n in (a.ways[k:] + a.ways[:k])[:: 1 if i // len(a.ways) % 2 == 0 else -1]:
             b0, t0 = cpu()
             r = measure(n, initrd, a.secs, all(r.get("crr_secs", 0) < 10 for r in runs[n]))
             b1, t1 = cpu()
