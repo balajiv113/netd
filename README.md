@@ -66,26 +66,28 @@ connections.
 | QEMU, gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 | 43 |
 | QEMU, slirp | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 | 929 |
 
-That is the best of the processors that were measured. With 1 connection, the share
-of the loopback varies a lot between them:
+That is the best of the processors that were measured. The share of the loopback
+varies a lot between them:
 
-| | up, 1 | down, 1 |
-|---|---|---|
-| AMD EPYC 9V45, 9V74 | 100 to 110 % | 111 to 126 % |
-| Intel Xeon 8573C | 76 % | 93 % |
-| Intel Xeon 6973P-C | 60 % | 90 % |
-| AMD EPYC 7763 | 53 % | 82 % |
-
-With 4 connections, netd reaches 27 to 49 % of a loopback that has all 4 CPUs of
-the host, and more is not to be expected: the VM has only 2 of them, and data is
-copied three times on its way instead of twice. On equal terms, with the loopback
-limited to 2 CPUs too, netd has 86 to 133 % of it:
-
-| AMD EPYC 7763 | up, 1 | up, 4 | down, 1 | down, 4 |
+| netd | up, 1 | down, 1 | up, 4 | down, 4 |
 |---|---|---|---|---|
-| **QEMU, netd** | **18.4** | **36.6** | **28.5** | **36.7** |
-| _loopback, 2 CPUs like the VM_ | _21.4_ (86 %) | _40.2_ (91 %) | _21.4_ (133 %) | _41.6_ (88 %) |
-| _loopback, all 4 CPUs_ | _34.9_ (53 %) | _82.9_ (44 %) | _34.7_ (82 %) | _81.5_ (45 %) |
+| AMD EPYC 9V45, 9V74 | 100 to 110 % | 94 to 126 % | 40 to 49 % | 37 to 44 % |
+| Intel Xeon 6975P-C | 68 to 83 % | 87 to 90 % | 35 % | 31 % |
+| Intel Xeon 8573C, 8370C | 73 to 77 % | 90 to 93 % | 34 % | 27 % |
+| Intel Xeon 6973P-C | 60 to 75 % | 90 to 94 % | 31 % | 27 % |
+| AMD EPYC 7763, with [`-cpu` as below](#4-qemu-on-linux) | 65 to 81 % | 73 to 88 % | 44 % | 43 % |
+| AMD EPYC 7763, plain `-cpu host` | 37 to 53 % | 72 to 84 % | 43 % | 43 % |
+
+| tap + vhost-net, in the same runs | up, 1 | down, 1 | up, 4 | down, 4 |
+|---|---|---|---|---|
+| AMD EPYC 9V74 | 96 to 127 % | 118 % | 26 % | 34 % |
+| Intel Xeon 6973P-C | 74 % | 66 % | 22 % | 20 % |
+| AMD EPYC 7763, with `-cpu` as below | 79 to 94 % | 28 to 36 % | 31 % | 34 % |
+
+With 4 connections, these computers cannot do much better: they have two cores with
+two threads each, and data for a VM is copied three times instead of twice. The
+copies alone, without a VM or a network card (`bench/ceiling.c`), reach 51 to 75 %
+of the loopback with 4 connections, and 91 to 157 % with one.
 
 In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
 
@@ -94,7 +96,7 @@ In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of I
 * VMs with 2 CPUs. macOS: medians of three rounds with `bench/compare_mac.py`;
   VM to VM: single runs of `bench/vmtest/vz.sh`. Readings:
   [`macos-m1.json`](bench/baseline/macos-m1.json).
-* Linux: GitHub's 4-CPU runners, whose processors differ. netd ran on another one
+* Linux: GitHub's 4-CPU runners, whose processors differ. In the first table, netd ran on another one
   (AMD EPYC 9V45) than the others, so compare the percentages. Speeds of netd are
   from `bench.yml`, latency and connections from `ci.yml`. Readings of the others:
   [`linux-kvm.json`](bench/baseline/linux-kvm.json).
@@ -135,6 +137,8 @@ cmd.ExtraFiles = card.Files                          // needed on macOS, none on
 err = cmd.Start()
 card.Close()                                         // the VM is removed when QEMU ends
 ```
+
+With KVM, use `"-cpu", "host"+n.Info().CPUFlags`: it is faster on some AMD processors.
 
 **Code-Hex/vz**, on macOS 27:
 
@@ -203,6 +207,10 @@ qemu-system-x86_64 ... \
 ```
 
 `size` has to be the VM's memory size (`-m`). Full speed needs Linux 6.9 or later.
+
+On some AMD processors, such as EPYC 7003 (Zen 3), the way in which Linux copies is
+at times ten times slower, which halves uploads. netd says so when it starts, and
+`netd info` has it as `cpu_flags`: use `-cpu host,-fsrm,-erms` there.
 
 ### 5. Any hypervisor with a Unix socket
 
