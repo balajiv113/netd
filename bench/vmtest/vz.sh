@@ -48,9 +48,10 @@ head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5 -q "$W/www/blob")
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
 # Should anything hang, what is known by then is worth more than waiting.
-( sleep "${LIMIT:-240}" >/dev/null 2>&1
+( set +e; sleep "${LIMIT:-240}" >/dev/null 2>&1
+  touch "$W/hangs"
   { echo "VZ: FAIL hangs; running:"; ps -axo pid,ppid,etime,command | grep -E "$W|nbench|qemu" | grep -v grep | cut -c1-200; tail -n 15 "$W"/*.log "$W/fwd.txt" | cut -c1-300; } >&2
-  touch "$W/hangs"; pkill -P $$ ) & PIDS+=($!)
+  pkill -P $$ ) & PIDS+=($!)
 python3 -B "$ROOT/bench/vmtest/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
 sleep 0.5
