@@ -52,17 +52,19 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::os::{self, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
 use crate::seg::{Seg, segs_iov, segs_len, segs_range, segs_read, segs_write};
 use kept::{Kept, Spare};
+use serde::{Deserialize, Serialize};
 use mem::Mem;
 use net::{Data, Loan, Msg, Net, Pair, Port};
 use ring::{Popped, Ring, Vring};
 use virtio as vn;
-use wire::{ACK, ETH, FIN, IP4, Lease, Mac, PSH, RST, SYN, TCP, UDP};
+pub use wire::Net6;
+use wire::{ACK, ETH, FIN, IP4, IP6, Lease, Mac, PSH, RST, SYN, TCP, UDP};
 use writer::Writer;
 
 /// Queue pairs offered per guest; QEMU's `queues=` picks how many are used.
@@ -72,12 +74,14 @@ const RXQ: usize = 0;
 const TXQ: usize = 1;
 
 const VNET: usize = 12;
-/// virtio-net, Ethernet, IPv4 and TCP headers in front of the payload.
+/// virtio-net, Ethernet, IPv4 and TCP headers in front of the payload; `hdrs`
+/// has them for either IP.
 const HDRS: usize = VNET + ETH + IP4 + TCP;
 /// Offered over DHCP. With 64 KiB segments either way the MTU does not limit
 /// throughput much, but a large one lets the guest's congestion window, which
 /// counts segments, open at once.
 pub const MTU: u16 = 65520;
+/// With IPv4.
 const OUR_MSS: u16 = MTU - (IP4 + TCP) as u16;
 const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
 
@@ -119,6 +123,8 @@ const SYN_TRIES: u32 = 6;
 const FAST_TICK: Duration = Duration::from_millis(10);
 const SLOW_TICK: Duration = Duration::from_secs(5);
 const UDP_IDLE: Duration = Duration::from_secs(90);
+/// How often guests are told of IPv6 again, well before they forget it.
+const ANNOUNCE: Duration = Duration::from_secs(wire::ROUTE_SECS as u64 / 3);
 const MAX_TCP: usize = 16384;
 const MAX_UDP: usize = 4096;
 /// Whole frames (ARP, DHCP, UDP, resets) waiting for RX buffers.
@@ -155,6 +161,8 @@ pub struct Config {
     /// Address the guest sends DNS queries to, and where they really go.
     pub dns: Ipv4Addr,
     pub resolver: SocketAddr,
+    /// None for a network without IPv6.
+    pub net6: Option<Net6>,
     /// Names that are answered here.
     pub names: Arc<Names>,
     pub aliases: Vec<IpAddr>,
@@ -164,7 +172,63 @@ pub struct Config {
 }
 
 /// Host names, in lower case and without a final dot.
-pub type Names = RwLock<HashMap<String, Ipv4Addr>>;
+pub type Names = RwLock<HashMap<String, IpAddr>>;
+
+/// What a port of the host is forwarded for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Proto {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl Proto {
+    pub fn is_tcp(&self) -> bool {
+        *self == Proto::Tcp
+    }
+}
+
+/// A port of the host.
+pub enum Listener {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+
+impl From<TcpListener> for Listener {
+    fn from(l: TcpListener) -> Self {
+        Listener::Tcp(l)
+    }
+}
+
+impl From<UdpSocket> for Listener {
+    fn from(s: UdpSocket) -> Self {
+        Listener::Udp(s)
+    }
+}
+
+impl Listener {
+    pub fn bind(proto: Proto, addr: SocketAddr) -> io::Result<Self> {
+        Ok(match proto {
+            Proto::Tcp => Listener::Tcp(TcpListener::bind(addr)?),
+            Proto::Udp => Listener::Udp(UdpSocket::bind(addr)?),
+        })
+    }
+
+    pub fn addr(&self) -> io::Result<(Proto, SocketAddr)> {
+        Ok(match self {
+            Listener::Tcp(l) => (Proto::Tcp, l.local_addr()?),
+            Listener::Udp(s) => (Proto::Udp, s.local_addr()?),
+        })
+    }
+
+    fn fd(&self) -> RawFd {
+        match self {
+            Listener::Tcp(l) => l.as_raw_fd(),
+            Listener::Udp(s) => s.as_raw_fd(),
+        }
+    }
+}
 
 /// Host listeners and the guest port each leads to.
 #[derive(Default)]
@@ -180,7 +244,7 @@ pub struct Forwards {
 
 struct Forward {
     id: u64,
-    listener: TcpListener,
+    listener: Listener,
     port: u16,
 }
 
@@ -193,9 +257,14 @@ struct Dial {
 }
 
 impl Forwards {
-    /// Takes over a listener whose connections go to the guest's port `port`.
-    pub fn add(&self, listener: TcpListener, port: u16) -> io::Result<()> {
-        listener.set_nonblocking(true)?;
+    /// Takes over a listener whose connections, or datagrams, go to the guest's
+    /// port `port`.
+    pub fn add(&self, listener: impl Into<Listener>, port: u16) -> io::Result<()> {
+        let listener = listener.into();
+        match &listener {
+            Listener::Tcp(l) => l.set_nonblocking(true)?,
+            Listener::Udp(s) => s.set_nonblocking(true)?,
+        }
         let mut list = self.list.lock().unwrap();
         let id = self.last.load(Ordering::SeqCst) + 1;
         list.push(Arc::new(Forward { id, listener, port }));
@@ -236,17 +305,17 @@ impl Forwards {
     }
 
     /// Where it listens, and the guest's ports.
-    pub fn list(&self) -> Vec<(SocketAddr, u16)> {
-        self.list.lock().unwrap().iter().filter_map(|f| Some((f.listener.local_addr().ok()?, f.port))).collect()
+    pub fn list(&self) -> Vec<((Proto, SocketAddr), u16)> {
+        self.list.lock().unwrap().iter().filter_map(|f| Some((f.listener.addr().ok()?, f.port))).collect()
     }
 
     /// Stops listening on `addr`; connections stay. Returns false if there is
     /// no such forward.
-    pub fn remove(&self, addr: SocketAddr) -> bool {
+    pub fn remove(&self, proto: Proto, addr: SocketAddr) -> bool {
         let mut list = self.list.lock().unwrap();
         let n = list.len();
         // Closing it also ends the watch.
-        list.retain(|f| f.listener.local_addr().ok() != Some(addr));
+        list.retain(|f| f.listener.addr().ok() != Some((proto, addr)));
         list.len() < n
     }
 }
@@ -534,8 +603,19 @@ impl Piece {
 /// What the guest's address is until its first packet.
 const UNKNOWN: Mac = [0xff; 6];
 
-/// Guest address and port, remote address and port.
-type Key = (Ipv4Addr, u16, Ipv4Addr, u16);
+/// Guest address and port, remote address and port. Pings have their number and
+/// 0 for ports.
+type Key = (IpAddr, u16, IpAddr, u16);
+
+/// Size of all headers in front of payload.
+fn hdrs(key: &Key) -> usize {
+    HDRS - IP4 + wire::ip_len(&key.0)
+}
+
+/// The largest payload of a packet from the guest.
+fn our_mss(key: &Key) -> u16 {
+    OUR_MSS - (wire::ip_len(&key.0) - IP4) as u16
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -711,7 +791,7 @@ impl Tcp {
         self.acked = self.rcv_nxt;
         self.right = self.rcv_nxt;
         self.seen.1 = self.rcv_nxt;
-        self.mss = usize::from(s.mss.unwrap_or(536).clamp(88, OUR_MSS));
+        self.mss = usize::from(s.mss.unwrap_or(536).clamp(88, our_mss(&self.key)));
         self.snd_wnd = u32::from(s.wnd);
         if let Some(w) = s.wscale {
             self.scale = w;
@@ -1034,10 +1114,31 @@ fn segs_copy(src: &[Seg], dst: &[Seg], len: usize) {
     });
 }
 
+/// Where a guest's datagrams go.
+enum Sock {
+    /// Connected to the remote end.
+    Udp(UdpSocket),
+    /// The same for pings, and the number that they have on the host.
+    Ping(UdpSocket, u16),
+    /// The guest's port is forwarded, and this is one of those who use that.
+    /// The forward's socket serves them all, and is not kept from closing.
+    Peer { forward: Weak<Forward>, id: u64, addr: SocketAddr },
+}
+
+impl Sock {
+    /// What to watch for datagrams of this flow alone.
+    fn own(&self) -> Option<&UdpSocket> {
+        match self {
+            Sock::Udp(s) | Sock::Ping(s, _) => Some(s),
+            Sock::Peer { .. } => None,
+        }
+    }
+}
+
 struct Udp {
     key: Key,
     mac: Mac,
-    sock: UdpSocket,
+    sock: Sock,
     used: Instant,
     /// As in Tcp.
     foreign: u32,
@@ -1113,6 +1214,9 @@ struct Dev {
     stats: Stats,
     stats_at: Option<Instant>,
     lease: Lease,
+    net6: Option<Net6>,
+    /// When to tell the guest of it, by the first worker.
+    announce_at: Option<Instant>,
     resolver: SocketAddr,
     names: Arc<Names>,
     aliases: Vec<IpAddr>,
@@ -1182,6 +1286,8 @@ struct Dev {
     keys: HashMap<Key, u64>,
     udp: HashMap<u64, Udp>,
     udp_keys: HashMap<Key, u64>,
+    /// Those from outside, by forward.
+    peers: HashMap<(u64, SocketAddr), u64>,
     frames: VecDeque<Vec<u8>>,
     /// Connections to service now / when RX buffers arrive / before sleeping.
     work: Vec<u64>,
@@ -1218,6 +1324,8 @@ impl Dev {
             stats: Stats::default(),
             stats_at: std::env::var_os("NETD_STATS").map(|_| Instant::now()),
             lease: Lease { guest: port.ip, gateway: cfg.gateway, dns: cfg.dns, prefix: cfg.prefix, mtu: MTU },
+            net6: cfg.net6,
+            announce_at: cfg.net6.filter(|_| pair == 0).map(|_| Instant::now()),
             resolver: cfg.resolver,
             names: cfg.names.clone(),
             aliases: cfg.aliases.clone(),
@@ -1274,6 +1382,7 @@ impl Dev {
             keys: HashMap::new(),
             udp: HashMap::new(),
             udp_keys: HashMap::new(),
+            peers: HashMap::new(),
             frames: VecDeque::new(),
             work: Vec::new(),
             starved: Vec::new(),
@@ -1356,7 +1465,7 @@ impl Dev {
             let forwards = self.forwards.clone();
             let list = forwards.list.lock().unwrap();
             for f in list.iter().filter(|f| f.id > self.listening) {
-                if let Err(e) = self.poller.add(f.listener.as_raw_fd(), Watch::Read, LISTENER_BIT | f.id) {
+                if let Err(e) = self.poller.add(f.listener.fd(), Watch::Read, LISTENER_BIT | f.id) {
                     eprintln!("netd: forward: {e}");
                 }
             }
@@ -1384,7 +1493,8 @@ impl Dev {
 
     /// When to run at the latest.
     fn deadline(&self) -> Option<Instant> {
-        self.tick.map(|t| t.1)
+        self.mem.as_ref()?;
+        [self.tick.map(|t| t.1), self.announce_at].into_iter().flatten().min()
     }
 
     fn run_queues(&mut self, rx: &Mutex<Vring>, txq: &mut Queue) -> bool {
@@ -1403,6 +1513,10 @@ impl Dev {
             }
             if self.tick.is_some_and(|t| t.1 <= self.now) {
                 self.on_tick();
+            }
+            if self.announce_at.is_some_and(|t| t <= self.now) {
+                self.announce();
+                self.announce_at = Some(self.now + ANNOUNCE);
             }
             self.receive();
             let writing = self.reap(false);
@@ -1540,7 +1654,9 @@ impl Dev {
         self.keys.clear();
         self.udp.clear();
         self.udp_keys.clear();
+        self.peers.clear();
         self.frames.clear();
+        self.announce_at = self.announce_at.map(|_| self.now);
         self.work.clear();
         self.starved.clear();
         self.later.clear();
@@ -1754,8 +1870,12 @@ impl Dev {
     fn accept_forward(&mut self, id: u64) {
         // It may have been removed since the event.
         let Some(f) = self.forwards.list.lock().unwrap().iter().find(|f| f.id == id).cloned() else { return };
+        let listener = match &f.listener {
+            Listener::Tcp(l) => l,
+            Listener::Udp(s) => return self.udp_forward(&f, s),
+        };
         loop {
-            let (s, peer) = match f.listener.accept() {
+            let (s, peer) = match listener.accept() {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) => {
@@ -1778,14 +1898,8 @@ impl Dev {
         // Spread over the queue pairs that the guest uses.
         let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
         self.last_pair = to;
-        let (mac, ip) = *self.port.guest.lock().unwrap();
-        let key = loop {
-            self.next_port = self.next_port.wrapping_add(1);
-            let key = (ip, gport, self.lease.gateway, 0x8000 | self.next_port);
-            if self.port.owner(&(false, key), to, true).is_none() {
-                break key;
-            }
-        };
+        let mac = self.port.guest.lock().unwrap().0;
+        let key = self.key_from_outside(false, gport, to);
         let iss = self.next_isn();
         let mut c = Tcp::new(key, mac, fd, State::SynSent, iss, self.now);
         c.widest = self.window;
@@ -1801,18 +1915,54 @@ impl Dev {
         }
     }
 
+    /// A new flow to the guest's port `gport` for the worker `to`. For the guest
+    /// it comes from the gateway.
+    fn key_from_outside(&mut self, udp: bool, gport: u16, to: usize) -> Key {
+        let ip = self.port.guest.lock().unwrap().1;
+        loop {
+            self.next_port = self.next_port.wrapping_add(1);
+            let key = (ip.into(), gport, self.lease.gateway.into(), 0x8000 | self.next_port);
+            if self.port.owner(&(udp, key), to, true).is_none() {
+                return key;
+            }
+        }
+    }
+
+    fn is_dns(&self, ip: IpAddr) -> bool {
+        ip == self.lease.dns || self.net6.is_some_and(|n| ip == n.dns)
+    }
+
+    /// Whether an address is one of ours, for ARP and pings.
+    fn is_us(&self, ip: IpAddr) -> bool {
+        ip == self.lease.gateway || self.is_dns(ip) || self.net6.is_some_and(|n| ip == n.gateway || ip == Net6::ROUTER) || self.aliases.contains(&ip)
+    }
+
     /// Where a guest destination leads; None for addresses that would reach
-    /// the host's loopback or a group without going through an alias.
-    fn target(&self, ip: Ipv4Addr, port: u16) -> Option<SocketAddr> {
-        if ip == self.lease.dns && port == 53 {
+    /// the host's loopback, its links or a group without going through an
+    /// alias.
+    fn target(&self, ip: IpAddr, port: u16) -> Option<SocketAddr> {
+        if self.is_dns(ip) && port == 53 {
             return Some(self.resolver);
         }
-        if !self.loopback && (ip == self.lease.gateway || self.aliases.contains(&IpAddr::V4(ip))) {
-            return None;
+        let host = ip == self.lease.gateway || self.aliases.contains(&ip);
+        if host {
+            return self.loopback.then(|| crate::map_dst(&self.aliases, SocketAddr::new(ip, port)));
         }
-        let dst = crate::map_dst(&self.aliases, SocketAddr::new(IpAddr::V4(ip), port));
-        let bad = ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.octets()[0] == 0;
-        (!bad && !self.net.owns_ip(ip)).then_some(dst)
+        let bad = match ip {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.octets()[0] == 0 || self.net.owns_ip(ip),
+            // The unspecified one, loopback, and IPv4 in disguise begin with
+            // 80 zeros.
+            IpAddr::V6(ip) => ip.is_multicast() || ip.is_unicast_link_local() || ip.octets()[..10] == [0; 10] || self.net6.is_none_or(|n| n.contains(&ip)),
+        };
+        (!bad).then(|| SocketAddr::new(ip, port))
+    }
+
+    /// Tells the guest how to use IPv6.
+    fn announce(&mut self) {
+        if let Some(n) = &self.net6 {
+            let f = wire::router_advert(OUR_MAC, n);
+            self.push_frame(f);
+        }
     }
 
     fn open(&mut self, key: Key, s: &wire::Seg) {
@@ -1856,10 +2006,9 @@ impl Dev {
     }
 
     fn queue_reset(&mut self, key: Key, seq: u32, ack: u32, flags: u8) {
-        let mut b = vec![0u8; ETH + IP4 + TCP];
-        wire::eth(&mut b, self.guest_mac, OUR_MAC, wire::ETHERTYPE_IP4);
-        wire::ip4(&mut b[ETH..], key.2, key.0, wire::PROTO_TCP, IP4 + TCP);
-        let t = &mut b[ETH + IP4..];
+        let mut b = vec![0u8; ETH + wire::ip_len(&key.0) + TCP];
+        let at = wire::eth_ip(&mut b, (self.guest_mac, OUR_MAC), key.2, key.0, wire::PROTO_TCP, TCP);
+        let t = &mut b[at..];
         wire::tcp(t, key.3, key.1, seq, ack, flags, 0);
         let c = !wire::fold(wire::sum(wire::pseudo(key.2, key.0, wire::PROTO_TCP, TCP), t));
         t[16..18].copy_from_slice(&c.to_be_bytes());
@@ -1962,18 +2111,18 @@ impl Dev {
         if dst != OUR_MAC && !wire::is_dhcp(&f[..n - VNET]) {
             self.flood(segs);
         }
-        match wire::be16(f, 12) {
+        let ip = match wire::be16(f, 12) {
             wire::ETHERTYPE_ARP => {
-                let us = |ip: Ipv4Addr| ip == self.lease.gateway || ip == self.lease.dns || self.aliases.contains(&IpAddr::V4(ip));
-                if let Some(r) = wire::arp_reply(&f[ETH..], OUR_MAC, us) {
+                if let Some(r) = wire::arp_reply(&f[ETH..], OUR_MAC, |ip| self.is_us(ip.into())) {
                     self.push_frame(r);
                 }
                 return false;
             }
-            wire::ETHERTYPE_IP4 => {}
+            wire::ETHERTYPE_IP4 => wire::parse_ip4(&f[ETH..]).map(wire::Ip::any),
+            wire::ETHERTYPE_IP6 if self.net6.is_some() => wire::parse_ip6(&f[ETH..]).map(wire::Ip::any),
             _ => return false,
-        }
-        let Some(ip) = wire::parse_ip4(&f[ETH..]) else { return false };
+        };
+        let Some(ip) = ip else { return false };
         let l4 = VNET + ETH + ip.hlen;
         let l4_len = ip.total - ip.hlen;
         if l4 + l4_len > total || l4 > n {
@@ -1988,25 +2137,49 @@ impl Dev {
             }
             wire::PROTO_UDP if h.len() >= UDP => {
                 let len = usize::from(wire::be16(h, 4));
-                if (UDP..=l4_len).contains(&len) {
+                if (UDP..=l4_len).contains(&len) && wire::be16(h, 2) != 0 {
                     let key = (ip.src, wire::be16(h, 0), ip.dst, wire::be16(h, 2));
                     self.udp_in(key, segs, l4 + UDP, len - UDP);
                 }
                 false
             }
-            wire::PROTO_ICMP => {
-                let ours = ip.dst == self.lease.gateway || ip.dst == self.lease.dns || self.aliases.contains(&IpAddr::V4(ip.dst));
-                if ours {
-                    let mut p = vec![0u8; l4_len];
-                    segs_read(segs, l4, &mut p);
-                    if let Some(r) = wire::echo_reply((self.guest_mac, OUR_MAC), &ip, &p) {
-                        self.push_frame(r);
-                    }
-                }
-                false
-            }
+            wire::PROTO_ICMP if ip.src.is_ipv4() && h.len() >= 8 => self.icmp_in(&ip, segs, l4, l4_len),
+            wire::PROTO_ICMP6 if ip.src.is_ipv6() && h.len() >= 8 => self.icmp_in(&ip, segs, l4, l4_len),
             _ => false,
         }
+    }
+
+    /// Answers what is for us, and passes other pings on. The packet is done
+    /// with then, so this returns false.
+    fn icmp_in(&mut self, ip: &wire::Ip, segs: &[Seg], l4: usize, len: usize) -> bool {
+        let mut p = vec![0u8; len];
+        segs_read(segs, l4, &mut p);
+        let macs = (self.guest_mac, OUR_MAC);
+        match (p[0], ip.src) {
+            (wire::ROUTER_SOLICITATION, IpAddr::V6(_)) => self.announce(),
+            (wire::NEIGHBOR_SOLICITATION, IpAddr::V6(src)) => {
+                if let Some(r) = wire::neighbor_advert(&p, (macs.0, src), OUR_MAC, |ip| self.is_us(ip.into())) {
+                    self.push_frame(r);
+                }
+            }
+            (kind, _) if kind != wire::echo(&ip.src).0 => {}
+            _ if self.is_us(ip.dst) => {
+                if let Some(r) = wire::echo_reply(macs, ip, &p) {
+                    self.push_frame(r);
+                }
+            }
+            _ => {
+                let key = (ip.src, wire::be16(&p, 4), ip.dst, 0);
+                if let Some(tok) = self.udp_flow(key, segs)
+                    && let Sock::Ping(s, id) = &self.udp[&tok].sock
+                {
+                    p[4..6].copy_from_slice(&id.to_be_bytes());
+                    wire::icmp_checksum(&mut p, 0);
+                    let _ = s.send(&p);
+                }
+            }
+        }
+        false
     }
 
     // ---- guest -> guest ----
@@ -2060,7 +2233,13 @@ impl Dev {
         // Checksums can be completed on the way, as sockets carry no metadata.
         let (from, at) = (VNET + usize::from(u16::from_le_bytes([h[6], h[7]])), usize::from(u16::from_le_bytes([h[8], h[9]])));
         let complete = csum && h[1] == 0 && !has(vn::F_GUEST_CSUM);
-        let digestible = if complete { from + at + 2 <= len } else { (h[1] == 0 || has(vn::F_GUEST_TSO4)) && (!csum || has(vn::F_GUEST_CSUM)) };
+        let gso = match h[1] {
+            0 => true,
+            vn::HDR_GSO_TCPV4 => has(vn::F_GUEST_TSO4),
+            vn::HDR_GSO_TCPV6 => has(vn::F_GUEST_TSO6),
+            _ => false,
+        };
+        let digestible = if complete { from + at + 2 <= len } else { gso && (!csum || has(vn::F_GUEST_CSUM)) };
         if !fits || !digestible {
             q.st.next_avail = start;
             self.stats.fwd_dropped += 1;
@@ -2239,7 +2418,9 @@ impl Dev {
         let poller = self.poller.clone();
         let forget = |fd: RawFd| poller.remove(fd);
         if let Some(u) = self.udp.remove(&tok) {
-            forget(u.sock.as_raw_fd());
+            if let Some(s) = u.sock.own() {
+                forget(s.as_raw_fd());
+            }
             self.udp_keys.remove(&u.key);
             self.port.hand_over((true, u.key), to, Msg::Udp(Udp { foreign: 0, ..u }));
         } else if let Some(mut c) = self.tcp.remove(&tok) {
@@ -2264,7 +2445,9 @@ impl Dev {
         };
         let Some(tok) = found else {
             if opening {
-                self.port.guest.lock().unwrap().1 = key.0;
+                if let IpAddr::V4(ip) = key.0 {
+                    self.port.guest.lock().unwrap().1 = ip;
+                }
                 self.open(key, s);
             } else {
                 self.refuse(key, s, len as u32 + u32::from(fin));
@@ -2420,7 +2603,7 @@ impl Dev {
             }
             return;
         }
-        if key.3 == 53 && key.2 == self.lease.dns && len <= 512 && !self.names.read().unwrap().is_empty() {
+        if key.3 == 53 && self.is_dns(key.2) && len <= 512 && !self.names.read().unwrap().is_empty() {
             let mut q = vec![0u8; len];
             segs_read(whole, off, &mut q);
             if let Some(r) = wire::dns_reply(&q, |name| self.names.read().unwrap().get(name).copied()) {
@@ -2428,41 +2611,109 @@ impl Dev {
                 return;
             }
         }
-        let Ok(found) = self.lookup(true, key, whole, true, None) else { return };
+        let Some(tok) = self.udp_flow(key, whole) else { return };
+        // Errors (full socket, earlier ICMP error) lose the datagram, as a
+        // network would.
+        match &self.udp[&tok].sock {
+            Sock::Udp(s) => {
+                self.iov.clear();
+                segs_iov(whole, off, len, &mut self.iov);
+                unsafe { libc::writev(s.as_raw_fd(), self.iov.as_ptr(), self.iov.len().min(1024) as i32) };
+            }
+            Sock::Peer { forward, addr, .. } => {
+                if let Some(f) = forward.upgrade()
+                    && let Listener::Udp(s) = &f.listener
+                {
+                    let mut d = vec![0u8; len];
+                    segs_read(whole, off, &mut d);
+                    let _ = s.send_to(&d, addr);
+                }
+            }
+            Sock::Ping(..) => {}
+        }
+    }
+
+    /// The flow of a datagram from the guest, opened if it is new. None if it
+    /// leads nowhere, or was passed on to another worker.
+    fn udp_flow(&mut self, key: Key, whole: &[Seg]) -> Option<u64> {
+        let found = self.lookup(true, key, whole, true, None).ok()?;
         let Some(tok) = found.or_else(|| self.open_udp(key)) else {
             self.port.release(&(true, key), self.pair);
-            return;
+            return None;
         };
         let u = self.udp.get_mut(&tok).unwrap();
         u.foreign = if self.from.is_some() { u.foreign + 1 } else { u.foreign.saturating_sub(1) };
-        if u.foreign >= MOVE_AFTER {
+        // One worker reads for all who use a forward.
+        if u.foreign >= MOVE_AFTER && u.sock.own().is_some() {
             self.moving = Some(tok);
         }
         u.used = self.now;
-        self.iov.clear();
-        segs_iov(whole, off, len, &mut self.iov);
-        // Errors (full socket, earlier ICMP error) lose the datagram, as a
-        // network would.
-        unsafe { libc::writev(u.sock.as_raw_fd(), self.iov.as_ptr(), self.iov.len().min(1024) as i32) };
+        Some(tok)
     }
 
     fn open_udp(&mut self, key: Key) -> Option<u64> {
         let dst = self.target(key.2, key.3)?;
+        let sock = if key.3 == 0 {
+            Sock::Ping(os::ping_socket(dst).ok()?, self.next_tok as u16)
+        } else {
+            let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
+            Sock::Udp(UdpSocket::bind(any).and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s)).ok()?)
+        };
+        self.add_udp(Udp { key, mac: self.guest_mac, sock, used: self.now, foreign: 0 })
+    }
+
+    /// Passes on what has come for a forwarded port.
+    fn udp_forward(&mut self, f: &Arc<Forward>, s: &UdpSocket) {
+        let mut junk = std::mem::take(&mut self.junk);
+        junk.resize(junk.len().max(65536), 0);
+        for _ in 0..32 {
+            let (n, addr) = match s.recv_from(&mut junk) {
+                Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // Of an earlier datagram to someone who has left.
+                Err(_) => continue,
+            };
+            let (mac, ip) = *self.port.guest.lock().unwrap();
+            if mac == UNKNOWN {
+                // Lost, as with a real network, but the next one gets there.
+                let ask = wire::arp_request((OUR_MAC, self.lease.gateway), ip);
+                self.push_frame(ask);
+                continue;
+            }
+            let tok = self.peers.get(&(f.id, addr)).copied().or_else(|| {
+                let key = self.key_from_outside(true, f.port, self.pair);
+                self.add_udp(Udp { key, mac, sock: Sock::Peer { forward: Arc::downgrade(f), id: f.id, addr }, used: self.now, foreign: 0 })
+            });
+            if let Some(u) = tok.and_then(|t| self.udp.get_mut(&t)) {
+                (u.used, u.mac) = (self.now, mac);
+                Self::to_guest(&mut self.frames, u, &junk[..n]);
+            }
+        }
+        self.junk = junk;
+    }
+
+    fn to_guest(frames: &mut VecDeque<Vec<u8>>, u: &Udp, data: &[u8]) {
+        if data.len() + wire::ip_len(&u.key.0) + UDP <= usize::from(MTU) && frames.len() < MAX_FRAMES {
+            let (guest, remote) = ((u.key.0, u.key.1), (u.key.2, u.key.3));
+            frames.push_back(wire::udp_frame((u.mac, OUR_MAC), remote, guest, data));
+        }
+    }
+
+    fn add_udp(&mut self, u: Udp) -> Option<u64> {
         if self.udp.len() >= MAX_UDP {
             let oldest = self.udp.iter().min_by_key(|(_, u)| u.used).map(|(&t, _)| t)?;
             self.close_udp(oldest);
         }
-        let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
-        let sock = UdpSocket::bind(any).and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s)).ok()?;
-        self.add_udp(Udp { key, mac: self.guest_mac, sock, used: self.now, foreign: 0 })
-    }
-
-    fn add_udp(&mut self, u: Udp) -> Option<u64> {
         let tok = UDP_BIT | self.next_tok;
         self.next_tok += 1;
-        if self.poller.add(u.sock.as_raw_fd(), Watch::Read, tok).is_err() {
-            self.port.release(&(true, u.key), self.pair);
-            return None;
+        match &u.sock {
+            Sock::Peer { id, addr, .. } => drop(self.peers.insert((*id, *addr), tok)),
+            Sock::Udp(s) | Sock::Ping(s, _) => {
+                if self.poller.add(s.as_raw_fd(), Watch::Read, tok).is_err() {
+                    self.port.release(&(true, u.key), self.pair);
+                    return None;
+                }
+            }
         }
         self.udp_keys.insert(u.key, tok);
         self.udp.insert(tok, u);
@@ -2472,6 +2723,9 @@ impl Dev {
     fn close_udp(&mut self, tok: u64) {
         if let Some(u) = self.udp.remove(&tok) {
             self.udp_keys.remove(&u.key);
+            if let Sock::Peer { id, addr, .. } = u.sock {
+                self.peers.remove(&(id, addr));
+            }
             self.port.release(&(true, u.key), self.pair);
         }
     }
@@ -2482,12 +2736,21 @@ impl Dev {
         self.junk.resize(self.junk.len().max(65536), 0);
         for _ in 0..32 {
             // An error is consumed by reading it; the flow stays usable.
-            let Ok(n) = u.sock.recv(&mut self.junk) else { break };
-            if n + IP4 + UDP > usize::from(MTU) || self.frames.len() >= MAX_FRAMES {
-                continue;
+            match &u.sock {
+                Sock::Udp(s) => {
+                    let Ok(n) = s.recv(&mut self.junk) else { break };
+                    Self::to_guest(&mut self.frames, u, &self.junk[..n]);
+                }
+                Sock::Ping(s, id) => {
+                    let Ok(n) = s.recv(&mut self.junk) else { break };
+                    let Some(p) = os::ping_reply(&mut self.junk[..n], u.key.0.is_ipv4(), *id) else { continue };
+                    if p[0] == wire::echo(&u.key.0).1 && self.frames.len() < MAX_FRAMES {
+                        p[4..6].copy_from_slice(&u.key.1.to_be_bytes());
+                        self.frames.push_back(wire::icmp_frame((u.mac, OUR_MAC), u.key.2, u.key.0, p));
+                    }
+                }
+                Sock::Peer { .. } => return,
             }
-            let (guest, remote) = ((u.key.0, u.key.1), (u.key.2, u.key.3));
-            self.frames.push_back(wire::udp_frame((u.mac, OUR_MAC), remote, guest, &self.junk[..n]));
         }
     }
 
@@ -2670,16 +2933,17 @@ impl Dev {
         if c.need & NEED_SYN != 0 {
             let first = c.state == State::SynSent;
             let scale = (first || c.our_scale > 0).then_some(WSCALE);
-            let opts = wire::syn_options(OUR_MSS, scale);
+            let opts = wire::syn_options(our_mss(&c.key), scale);
             let flags = if first { SYN } else { SYN | ACK };
             let seq = c.snd_una;
             if first {
-                c.mac = self.port.guest.lock().unwrap().0; // the guest may have shown up since
+                let (mac, ip) = *self.port.guest.lock().unwrap();
+                c.mac = mac; // the guest may have shown up since
                 if c.mac == UNKNOWN {
                     // It may have been there before netd, and have nothing to
                     // say. It would ignore a packet for an address not its own.
                     c.need &= !NEED_SYN;
-                    let ask = wire::arp_request((OUR_MAC, self.lease.gateway), c.key.0);
+                    let ask = wire::arp_request((OUR_MAC, self.lease.gateway), ip);
                     self.push_frame(ask);
                     return Ok(true);
                 }
@@ -2737,7 +3001,7 @@ impl Dev {
     fn send_ctl(&mut self, tok: u64, rxq: &mut Queue, seq: u32, flags: u8, opts: &[u8]) -> bool {
         let start = rxq.st.next_avail;
         let (mut segs, mut chains) = (Vec::new(), Vec::new());
-        let need = HDRS + opts.len();
+        let need = hdrs(&self.tcp[&tok].key) + opts.len();
         if rxq.take(need, self.has(vn::F_MRG_RXBUF), &mut segs, &mut chains) < need {
             rxq.st.next_avail = start;
             return false;
@@ -2754,23 +3018,22 @@ impl Dev {
         let c = self.tcp.get_mut(&tok).unwrap();
         let (src, dst) = (c.key.2, c.key.0);
         let l4_len = TCP + opts.len() + o.payload;
-        let mut b = [0u8; HDRS + 16];
-        let hlen = HDRS + opts.len();
+        let mut b = [0u8; HDRS - IP4 + IP6 + 16];
+        let hlen = hdrs(&c.key) + opts.len();
         if partial {
             b[0] = vn::HDR_F_NEEDS_CSUM;
-            b[6..8].copy_from_slice(&((ETH + IP4) as u16).to_le_bytes());
+            b[6..8].copy_from_slice(&((ETH + wire::ip_len(&src)) as u16).to_le_bytes());
             b[8..10].copy_from_slice(&16u16.to_le_bytes());
         }
         if o.gso > 0 {
-            b[1] = vn::HDR_GSO_TCPV4;
+            b[1] = if src.is_ipv4() { vn::HDR_GSO_TCPV4 } else { vn::HDR_GSO_TCPV6 };
             b[2..4].copy_from_slice(&((hlen - VNET) as u16).to_le_bytes());
             b[4..6].copy_from_slice(&(o.gso as u16).to_le_bytes());
         }
         b[10..12].copy_from_slice(&(o.bufs as u16).to_le_bytes());
         let p = &mut b[VNET..];
-        wire::eth(p, c.mac, OUR_MAC, wire::ETHERTYPE_IP4);
-        wire::ip4(&mut p[ETH..], src, dst, wire::PROTO_TCP, IP4 + l4_len);
-        let t = &mut p[ETH + IP4..];
+        let at = wire::eth_ip(p, (c.mac, OUR_MAC), src, dst, wire::PROTO_TCP, l4_len);
+        let t = &mut p[at..];
         let syn = o.flags & SYN != 0;
         let scale = if syn { 0 } else { c.our_scale };
         // Rounded up: rounding down would take back part of the offered window.
@@ -2796,14 +3059,17 @@ impl Dev {
     /// buffers; false when out of buffers.
     fn send_data(&mut self, tok: u64, rxq: &mut Queue) -> io::Result<bool> {
         let merge = self.has(vn::F_MRG_RXBUF);
-        let tso = self.has(vn::F_GUEST_TSO4) && self.has(vn::F_GUEST_CSUM);
+        let (tso4, tso6) = (self.has(vn::F_GUEST_TSO4), self.has(vn::F_GUEST_TSO6));
+        let csum = self.has(vn::F_GUEST_CSUM);
         let c = self.tcp.get_mut(&tok).unwrap();
+        let tso = csum && if c.key.0.is_ipv4() { tso4 } else { tso6 };
+        let hdrs = hdrs(&c.key);
         if !c.readable && c.unsent() == 0 || c.eof || c.fin_acked {
             return Ok(true);
         }
         let inflight = c.inflight() as usize;
         let mss = c.mss;
-        let packet = if tso { (65535 - IP4 - TCP) / mss * mss } else { mss };
+        let packet = if tso { (65535 - wire::ip_len(&c.key.0) - TCP) / mss * mss } else { mss };
         let wnd = c.snd_wnd as usize;
         // The reserve never holds back the only packet: a guest short of memory
         // shrinks its window below it, and would have no reason to report.
@@ -2846,17 +3112,17 @@ impl Dev {
         let mut total = 0;
         let mut dry = false;
         while total < want && iov.len() < 900 {
-            let need = HDRS + packet.min(want - total);
+            let need = hdrs + packet.min(want - total);
             let (s0, c0) = (segs.len(), chains.len());
             let got = rxq.take(need, merge, &mut segs, &mut chains);
             dry = got < need && (merge || chains.len() == c0);
-            if got <= HDRS {
+            if got <= hdrs {
                 segs.truncate(s0);
                 chains.truncate(c0);
                 break;
             }
-            let payload = got.min(need) - HDRS;
-            segs_iov(&segs[s0..], HDRS, payload, &mut iov);
+            let payload = got.min(need) - hdrs;
+            segs_iov(&segs[s0..], hdrs, payload, &mut iov);
             packets.push((s0, c0, chains.len(), payload));
             total += payload;
             if dry {
@@ -2930,7 +3196,7 @@ impl Dev {
                 }
                 let payload = cap.min(left);
                 left -= payload;
-                let filled = fill(&chains[c0..c1], HDRS + payload);
+                let filled = fill(&chains[c0..c1], hdrs + payload);
                 let c = self.tcp.get_mut(&tok).unwrap();
                 let seq = c.snd_nxt;
                 c.snd_nxt = seq.wrapping_add(payload as u32);

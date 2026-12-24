@@ -242,8 +242,8 @@ struct netd_vz_card *netd_vz_card_new(const char *path, const struct netd_vz_ops
 }
 
 uint64_t netd_vz_card_features(void) {
-    // CSUM, GUEST_CSUM, MTU, MAC, GUEST_TSO4, HOST_TSO4, STATUS
-    return 1 << 0 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 7 | 1 << 11 | 1 << 16 | MERGE;
+    // CSUM, GUEST_CSUM, MTU, MAC, GUEST_TSO4 and 6, HOST_TSO4 and 6, STATUS
+    return 1 << 0 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 11 | 1 << 12 | 1 << 16 | MERGE;
 }
 
 void netd_vz_card_config(const uint8_t mac[6], uint8_t config[NETD_VZ_CONFIG]) {
@@ -397,7 +397,7 @@ static void hear(struct netd_vz_card *c) {
 static bool greet(struct netd_vz_card *c) {
     int fds[4] = {-1, -1, -1, -1}; // memory, kicks for TX and RX, call
     struct netd_vz_hello h;
-    uint64_t net = 1ull << 0 | 1ull << 1 | 1ull << 7 | 1ull << 11 | MERGE | 1ull << 32; // offloads, and VERSION_1
+    uint64_t net = 1ull << 0 | 1ull << 1 | 1ull << 7 | 1ull << 8 | 1ull << 11 | 1ull << 12 | MERGE | 1ull << 32; // offloads, and VERSION_1
     uint64_t features = c->features & net;
     bool ok = receive(c->sock, &h, fds) && !memcmp(h.magic, NETD_VZ_MAGIC, 8) && h.rx_slots > 0 && h.rx_slots <= NETD_VZ_QUEUE &&
               h.size >= NETD_VZ_SLOTS + (uint64_t)(h.rx_slots + NETD_VZ_QUEUE) * NETD_VZ_SLOT && memchr(h.service, 0, sizeof h.service);

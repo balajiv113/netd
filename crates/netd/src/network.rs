@@ -2,19 +2,19 @@
 //! C functions and the command line do the same things through `control`.
 //!
 //! ```no_run
-//! use netd::{Link, Network, NewVm, Options};
+//! use netd::{Link, Network, NewVm, Options, Proto};
 //!
 //! let net = Network::start(Options::default())?;
 //! let vm = net.add_vm(NewVm { link: Link::Stream, path: Some("/tmp/vm1.sock".into()), ..NewVm::named("vm1") })?;
 //! // Now start a hypervisor with -netdev stream,id=n0,addr.type=unix,addr.path=/tmp/vm1.sock
-//! net.forward("127.0.0.1:8080".parse().unwrap(), "vm1", 80)?;
+//! net.forward(Proto::Tcp, "127.0.0.1:8080".parse().unwrap(), "vm1", 80)?;
 //! println!("{} is http://127.0.0.1:8080", vm.ip);
 //! # Ok::<(), String>(())
 //! ```
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::vunet::{self, Attached, Names, Source, Switch};
+pub use crate::vunet::Proto;
+use crate::vunet::{self, Attached, Listener, Names, Net6, Source, Switch};
 
 /// A range of addresses. Its second address is the host, its third the DNS
 /// server, and guests begin at the fifteenth.
@@ -91,6 +92,64 @@ impl Subnet {
         let i = u32::from(ip).wrapping_sub(self.start);
         i > DNS && i < u32::MAX >> self.prefix
     }
+}
+
+/// The guests' IPv6 addresses. They make up their own; address 2 is the host,
+/// and 3 the DNS server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Subnet6(Ipv6Addr);
+
+/// A private one, so guests prefer IPv4 for everything that has both, and do
+/// without IPv6 if the host has none.
+impl Default for Subnet6 {
+    fn default() -> Self {
+        Subnet6(Ipv6Addr::new(0xfd6e, 0x6574, 0x6400, 0, 0, 0, 0, 0))
+    }
+}
+
+impl FromStr for Subnet6 {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("bad subnet {s}: it has to look like fd00:1:2:3::/64");
+        let ip: Ipv6Addr = s.strip_suffix("/64").and_then(|ip| ip.parse().ok()).ok_or_else(bad)?;
+        // Global or unique local.
+        if ip.octets()[8..] != [0; 8] || !matches!(ip.octets()[0], 0x20..=0x3f | 0xfc..=0xfd) {
+            return Err(bad());
+        }
+        Ok(Subnet6(ip))
+    }
+}
+
+impl std::fmt::Display for Subnet6 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/64", self.0)
+    }
+}
+
+impl Subnet6 {
+    fn at(&self, i: u32) -> Ipv6Addr {
+        (u128::from(self.0) + u128::from(i)).into()
+    }
+
+    pub fn gateway(&self) -> Ipv6Addr {
+        self.at(GATEWAY)
+    }
+
+    pub fn dns(&self) -> Ipv6Addr {
+        self.at(DNS)
+    }
+}
+
+/// An address of the host to forward: 127.0.0.1:53/udp, or without /udp for
+/// TCP.
+pub(crate) fn host_port(s: &str) -> Result<(Proto, SocketAddr), String> {
+    let (proto, addr) = match s.rsplit_once('/') {
+        Some((a, "udp")) => (Proto::Udp, a),
+        Some((a, "tcp")) => (Proto::Tcp, a),
+        _ => (Proto::Tcp, s),
+    };
+    Ok((proto, addr.parse().map_err(|_| format!("bad address of the host: {s}"))?))
 }
 
 /// How a hypervisor hands over packets.
@@ -176,6 +235,8 @@ impl From<Mac> for String {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub subnet: Subnet,
+    /// None for guests without IPv6.
+    pub subnet6: Option<Subnet6>,
     /// Where DNS queries go; by default to the host's first nameserver.
     pub resolver: Option<SocketAddr>,
     /// More addresses that lead to the host's loopback, as the gateway does.
@@ -191,7 +252,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { subnet: Subnet::default(), resolver: None, aliases: vec![], host_access: true, leases: None, busy_poll: Duration::from_micros(50) }
+        Options { subnet: Subnet::default(), subnet6: Some(Subnet6::default()), resolver: None, aliases: vec![], host_access: true, leases: None, busy_poll: Duration::from_micros(50) }
     }
 }
 
@@ -235,9 +296,11 @@ pub struct Vm {
     pub connected: bool,
 }
 
-/// A TCP address of the host that leads to a port of a guest.
+/// An address of the host that leads to a port of a guest.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Forward {
+    #[serde(default, skip_serializing_if = "Proto::is_tcp")]
+    pub proto: Proto,
     pub host: SocketAddr,
     pub vm: String,
     pub port: u16,
@@ -253,6 +316,13 @@ pub struct Info {
     pub subnet: String,
     pub gateway: Ipv4Addr,
     pub dns: Ipv4Addr,
+    /// These are missing without IPv6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet6: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway6: Option<Ipv6Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns6: Option<Ipv6Addr>,
     pub mtu: u16,
 }
 
@@ -262,6 +332,7 @@ pub struct Network(Arc<Inner>);
 
 struct Inner {
     subnet: Subnet,
+    subnet6: Option<Subnet6>,
     /// Addresses that no guest gets.
     aliases: Vec<IpAddr>,
     leases: Option<PathBuf>,
@@ -345,6 +416,7 @@ impl Network {
         let gateway = o.subnet.gateway();
         let mut aliases = o.aliases;
         aliases.push(gateway.into());
+        aliases.extend(o.subnet6.map(|s| IpAddr::from(s.gateway())));
         let mut guests = Guests::default();
         if let Some(path) = &o.leases {
             let read = match std::fs::read(path) {
@@ -360,12 +432,13 @@ impl Network {
             prefix: o.subnet.prefix,
             dns: o.subnet.dns(),
             resolver: o.resolver.unwrap_or_else(vunet::host_resolver),
+            net6: o.subnet6.map(|s| Net6 { prefix: s.0, gateway: s.gateway(), dns: s.dns() }),
             names: names.clone(),
             aliases: aliases.clone(),
             loopback: o.host_access,
             busy_poll: o.busy_poll,
         });
-        Ok(Network(Arc::new(Inner { subnet: o.subnet, aliases, leases: o.leases, switch, names, guests: Mutex::new(guests) })))
+        Ok(Network(Arc::new(Inner { subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, guests: Mutex::new(guests) })))
     }
 
     pub fn info(&self) -> Info {
@@ -376,6 +449,9 @@ impl Network {
             subnet: self.0.subnet.to_string(),
             gateway: self.0.subnet.gateway(),
             dns: self.0.subnet.dns(),
+            subnet6: self.0.subnet6.map(|s| s.to_string()),
+            gateway6: self.0.subnet6.map(|s| s.gateway()),
+            dns6: self.0.subnet6.map(|s| s.dns()),
             mtu: vunet::MTU,
         }
     }
@@ -486,27 +562,30 @@ impl Network {
         self.0.guests.lock().unwrap().find(vm).map(|g| (g.name.clone(), g.served.clone()))
     }
 
-    /// Has connections to an address of the host go to a port of a guest, given
+    /// Has connections or datagrams to an address of the host go to a port of a guest, given
     /// by name or address, or the first if `vm` is empty. The address is
     /// returned, as the host picks the port if it is 0.
-    pub fn forward(&self, host: SocketAddr, vm: &str, port: u16) -> Result<SocketAddr, String> {
+    pub fn forward(&self, proto: Proto, host: SocketAddr, vm: &str, port: u16) -> Result<SocketAddr, String> {
         let (name, served) = self.served(vm)?;
-        let l = TcpListener::bind(host).map_err(|e| format!("forward {host}: {e}"))?;
-        let host = l.local_addr().map_err(|e| format!("forward {host}: {e}"))?;
+        if port == 0 {
+            return Err("a VM has no port 0".into());
+        }
+        let l = Listener::bind(proto, host).map_err(|e| format!("forward {host}: {e}"))?;
+        let host = l.addr().map_err(|e| format!("forward {host}: {e}"))?.1;
         served.forwards.add(l, port).map_err(|e| format!("forward {host}: {e}"))?;
-        eprintln!("netd: forwarding {host} to port {port} of {name}");
+        eprintln!("netd: forwarding {host}{} to port {port} of {name}", if proto.is_tcp() { "" } else { "/udp" });
         Ok(host)
     }
 
     /// Ends that; connections that were made stay.
-    pub fn unforward(&self, host: SocketAddr) -> Result<(), String> {
+    pub fn unforward(&self, proto: Proto, host: SocketAddr) -> Result<(), String> {
         let guests = self.0.guests.lock().unwrap();
-        if guests.list.iter().any(|g| g.served.forwards.remove(host)) { Ok(()) } else { Err(format!("{host} is not forwarded")) }
+        if guests.list.iter().any(|g| g.served.forwards.remove(proto, host)) { Ok(()) } else { Err(format!("{host} is not forwarded")) }
     }
 
     pub fn forwards(&self) -> Vec<Forward> {
         let guests = self.0.guests.lock().unwrap();
-        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|(host, port)| Forward { host, vm: g.name.clone(), port }).collect::<Vec<_>>();
+        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|((proto, host), port)| Forward { proto, host, vm: g.name.clone(), port }).collect::<Vec<_>>();
         guests.list.iter().flat_map(of).collect()
     }
 
@@ -548,7 +627,7 @@ impl Network {
     }
 
     /// Gives a name an address in the guests' DNS, in place of the one it had.
-    pub fn add_name(&self, name: &str, ip: Ipv4Addr) -> Result<(), String> {
+    pub fn add_name(&self, name: &str, ip: IpAddr) -> Result<(), String> {
         let name = plain(name);
         if name.is_empty() || name.len() > 253 || name.split('.').any(|l| l.is_empty() || l.len() > 63) || !name.is_ascii() {
             return Err(format!("bad host name {name:?}"));
@@ -561,7 +640,7 @@ impl Network {
         self.0.names.write().unwrap().remove(&plain(name)).map(drop).ok_or_else(|| format!("no name {name}"))
     }
 
-    pub fn names(&self) -> BTreeMap<String, Ipv4Addr> {
+    pub fn names(&self) -> BTreeMap<String, IpAddr> {
         self.0.names.read().unwrap().iter().map(|(n, ip)| (n.clone(), *ip)).collect()
     }
 }

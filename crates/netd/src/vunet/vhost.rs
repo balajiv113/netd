@@ -29,7 +29,9 @@ const P_MQ: u64 = 1;
 const FEATURES: u64 = 1 << virtio::F_CSUM
     | 1 << virtio::F_GUEST_CSUM
     | 1 << virtio::F_GUEST_TSO4
+    | 1 << virtio::F_GUEST_TSO6
     | 1 << virtio::F_HOST_TSO4
+    | 1 << virtio::F_HOST_TSO6
     | 1 << virtio::F_MRG_RXBUF
     // QEMU serves the control queue itself.
     | 1 << virtio::F_CTRL_VQ
@@ -292,7 +294,7 @@ mod tests {
         mem.set_len(1 << 20).unwrap();
 
         let gateway = Ipv4Addr::new(192, 168, 5, 2);
-        let cfg = Config { gateway, prefix: 24, names: Arc::default(), loopback: true, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: "127.0.0.1:53".parse().unwrap(), aliases: vec![], busy_poll: Duration::ZERO };
+        let cfg = Config { gateway, prefix: 24, names: Arc::default(), loopback: true, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: "127.0.0.1:53".parse().unwrap(), aliases: vec![], net6: None, busy_poll: Duration::ZERO };
         let net = Net::new([Ipv4Addr::new(192, 168, 5, 15)]);
         let workers: Vec<_> = (0..MAX_PAIRS).map(|p| Worker::new(Dev::new(&cfg, net.clone(), net.port(0).unwrap(), p, Arc::default()).unwrap())).collect();
         let (s, theirs) = UnixStream::pair().unwrap();

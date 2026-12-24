@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boots two guests on `netd --vhost-user-net` (no agent, no root) and tests
-# DHCP, DNS, UDP, TCP in both directions with integrity checks, port forwards,
-# and guest-to-guest traffic. Works without KVM (slowly).
+# DHCP, DNS, UDP, TCP in both directions with integrity checks, IPv6, pings,
+# port forwards, and guest-to-guest traffic. Works without KVM (slowly).
 #   bench/vmtest/netvm.sh
 # Needs: qemu-system-$(uname -m), iperf3, cpio, gzip, python3, and a readable
 # KERNEL with built-in virtio-net plus a static BUSYBOX. By default those that
@@ -45,7 +45,7 @@ if [ -n "$A" ]; then ip addr add $A/24 dev eth0; else udhcpc -i eth0 -q -n -t 5 
 grep NETVM /tmp/dhcp.log
 if [ "$role" = b ]; then
   iperf3 -s >/dev/null 2>&1 &
-  nbench server 0.0.0.0:7000 &
+  nbench server [::]:7000 &
   while :; do say ready; sleep 1; ping -c1 -W1 192.168.5.2 >/dev/null; done
 fi
 G=192.168.5.2; B=192.168.5.16
@@ -91,6 +91,14 @@ sum=$(wget -q -O - http://$G:7080/blob | md5sum | cut -d' ' -f1)
 grep -q "blob=$sum" /proc/cmdline && say "ok download integrity" || say "FAIL download integrity $sum"
 wget -q -O - http://$G:7080/small | grep -q small-file && say "ok eof" || say "FAIL eof"
 dd if=/dev/zero bs=65536 count=300 2>/dev/null | tr '\0' x | nc $G 7081 | grep -q "19660800 1" && say "ok upload integrity" || say "FAIL upload integrity"
+G6=fd6e:6574:6400::2; B6=fd6e:6574:6400:0:5054:ff:fe00:b
+i=0; until ping -c1 -W1 $G6 >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 10 ] || { say "FAIL ping gateway over IPv6"; ip -6 addr; ip -6 route; break; }; sleep 0.5; done
+ip -6 route | grep -q '^default via fe80::2' && say "ok ipv6 route" || say "FAIL ipv6 route"
+nslookup -type=aaaa test.netd fd6e:6574:6400::3 2>/dev/null | grep -q fd99::7 && say "ok ipv6 dns" || say "FAIL ipv6 dns"
+sum=$(wget -q -O - http://[$G6]:7080/blob | md5sum | cut -d' ' -f1)
+grep -q "blob=$sum" /proc/cmdline && say "ok ipv6 download integrity" || say "FAIL ipv6 download integrity $sum"
+O=$(grep -o 'ping=[^ ]*' /proc/cmdline | cut -d= -f2)
+[ -z "$O" ] || { ping -c2 -W5 $O | grep -q ' 0% packet loss' && say "ok ping beyond" || say "FAIL ping beyond $O"; }
 say "refused $(nbench crr $G:1 1 2>&1)"
 perf() { # name target iperf-args
   local n=$1 t=$2; shift 2
@@ -103,10 +111,12 @@ perf() { # name target iperf-args
 }
 perf up1 $G; perf down1 $G -R; perf up4 $G -P 4; perf down4 $G -P 4 -R
 perf udp $G -u -b 200M -l 1400
+say "ipv6 up1 $(nbench up [$G6]:7000 $S 1 2>&1)"; say "ipv6 down1 $(nbench down [$G6]:7000 $S 1 2>&1)"
 say "rr $(nbench rr $G:7000 2000 2>&1)"
 say "crr $(nbench crr $G:7000 2 2>&1)"
 i=0; until ping -c1 -W1 $B >/dev/null; do i=$((i+1)); [ $i -lt 90 ] || { say "FAIL ping guest b"; break; }; done
 perf g2g-up1 $B; perf g2g-down1 $B -R; perf g2g-up4 $B -P 4; perf g2g-bidir $B --bidir
+say "ipv6 g2g-up1 $(nbench up [$B6]:7000 $S 1 2>&1)"
 say "g2g-rr $(nbench rr $B:7000 2000 2>&1)"
 say "g2g-crr $(nbench crr $B:7000 2 2>&1)"
 grep -q tool=nbench /proc/cmdline && { say DONE; sleep 1; poweroff -f; }
@@ -129,9 +139,14 @@ trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
 python3 -B "$ROOT/bench/vmtest/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
 iperf3 -s -p 5201 >"$W/iperf.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
+"$N/nbench" server [::1]:7000 >"$W/nb6.log" 2>&1 & PIDS+=($!)
+# Another address of the host than the loopback, if pings are allowed.
+PING=$(ip route get 192.0.2.1 2>/dev/null | grep -o 'src [0-9.]*' | cut -d' ' -f2 || true)
+python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 1)' 2>/dev/null || PING=
 OPT=--vhost-user-net; [ "$LINK" = vhost ] || OPT=--net-stream
 NETD_STATS=$([ -n "${STRESS:-}" ] && echo 2 || echo 1) "$N/netd" "$OPT" "$W/a.sock" "$OPT" "$W/b.sock" --dns 127.0.0.1:7053 \
-  --forward 127.0.0.1:15301=5301 --forward 127.0.0.1:15302=192.168.5.16:5201 >"$W/netd.log" 2>&1 & PIDS+=($!); NETD=$!
+  --forward 127.0.0.1:15301=5301 --forward 127.0.0.1:15302=192.168.5.16:5201 \
+  --forward 127.0.0.1:15303/udp=192.168.5.16:7000 >"$W/netd.log" 2>&1 & PIDS+=($!); NETD=$!
 for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 ARCH=$(uname -m); ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
 case $ARCH in
@@ -148,7 +163,7 @@ guest() { # role mac
   fi
   exec timeout "${TIMEOUT:-240}" "qemu-system-$ARCH" "${M[@]}" -accel $ACCEL -smp 2 -m 512 -nodefaults -display none \
     "${NET[@]}" \
-    -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM${STRESS:+ stress=$STRESS}" \
+    -kernel "$KERNEL" -initrd "$W/initrd.gz" -append "console=$CON rdinit=/init quiet role=$1 secs=$SECS blob=$SUM${PING:+ ping=$PING}${STRESS:+ stress=$STRESS}" \
     -serial "file:$W/$1.log" -no-reboot
 }
 guest b 52:54:00:00:00:0b 2>"$W/qemu-b.log" & PIDS+=($!)
@@ -158,6 +173,7 @@ if grep -q fwd-ready "$W/a.log"; then
   for f in fwd-a:15301 fwd-b:15302; do
     echo "NETVM: host perf ${f%:*} $(iperf3 -c 127.0.0.1 -p "${f#*:}" -t "$SECS" -O 1 --connect-timeout 5000 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')"
   done > "$W/fwd.txt"
+  python3 "$ROOT/bench/vmtest/udp.py" 15303 | sed 's/^/NETVM: host /' >> "$W/fwd.txt"
   echo "NETVM: host netd open fds $(ls "/proc/$NETD/fd" | wc -l)" >> "$W/fwd.txt"
 fi
 wait $Q || true
@@ -172,7 +188,7 @@ cat "$W"/qemu-?.log
 echo "logs: $W"
 if grep -q DONE "$W/out.txt" && ! grep -qE 'FAIL|error -|"errors":[1-9].*"conns":[1-9]' "$W/out.txt" &&
   [ "$(grep -c 'perf .* [1-9][0-9.]* [MG]bits/sec' "$W/out.txt")" -eq 11 ] &&
-  [ "$(grep -c '"errors":0' "$W/out.txt")" -eq 2 ] && grep -q 'refused {"conns":0,"errors":[1-9]' "$W/out.txt"; then
+  [ "$(grep -c '"errors":0' "$W/out.txt")" -eq 2 ] && grep -q 'ok udp forward' "$W/out.txt" && [ "$(grep -c 'ipv6 .*gbps' "$W/out.txt")" -eq 3 ] && grep -q 'refused {"conns":0,"errors":[1-9]' "$W/out.txt"; then
   echo "NETVM: PASS"
 else
   grep 'netd: stats' "$W/netd.log" | tail -4

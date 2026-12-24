@@ -32,8 +32,8 @@ char *_Nonnull netd_call(const char *_Nonnull request, int fd, int *_Nullable re
 void netd_free(char *_Nullable answer);
 
 // Adds a port forward while netd runs: "127.0.0.1:8080=192.168.5.16:80", or
-// "127.0.0.1:8080=80" for the first guest. Removes the one that listens on
-// "127.0.0.1:8080"; its connections stay. Both return like netd_start and can
+// "127.0.0.1:8080=80" for the first guest, or "127.0.0.1:53/udp=53". Removes the
+// one that listens on "127.0.0.1:8080" or "127.0.0.1:53/udp"; connections stay. Both return like netd_start and can
 // be called from any thread.
 const char *_Nullable netd_forward(const char *_Nonnull forward);
 const char *_Nullable netd_unforward(const char *_Nonnull address);

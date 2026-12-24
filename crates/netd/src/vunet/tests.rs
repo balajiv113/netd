@@ -2,7 +2,7 @@
 
 use super::*;
 use std::io::{Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{Ipv6Addr, TcpStream, UdpSocket};
 
 const QSIZE: u16 = 256;
 const BUF: u64 = 4096;
@@ -12,10 +12,19 @@ const TX_SLOT: u64 = 0x1_0000 + 256;
 const GUEST_MAC: Mac = [0x52, 0x54, 0, 1, 2, 3];
 const HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 2);
 const GUEST: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 15);
+const NET6: Net6 = {
+    const fn at(i: u16) -> Ipv6Addr {
+        Ipv6Addr::new(0xfd6e, 0x6574, 0x6400, 0, 0, 0, 0, i)
+    }
+    Net6 { prefix: at(0), gateway: at(2), dns: at(3) }
+};
+const GUEST6: Ipv6Addr = Ipv6Addr::new(0xfd6e, 0x6574, 0x6400, 0, 0x5054, 0xff, 0xfe01, 0x203);
 const ALL: u32 = 1 << vn::F_CSUM
     | 1 << vn::F_GUEST_CSUM
     | 1 << vn::F_GUEST_TSO4
+    | 1 << vn::F_GUEST_TSO6
     | 1 << vn::F_HOST_TSO4
+    | 1 << vn::F_HOST_TSO6
     | 1 << vn::F_MRG_RXBUF;
 
 struct Guest {
@@ -33,8 +42,17 @@ struct Packet {
 }
 
 impl Packet {
+    fn ip(&self) -> wire::Ip {
+        let p = &self.frame[ETH..];
+        match wire::be16(&self.frame, 12) {
+            wire::ETHERTYPE_IP4 => wire::parse_ip4(p).unwrap().any(),
+            wire::ETHERTYPE_IP6 => wire::parse_ip6(p).unwrap().any(),
+            t => panic!("{t:x}"),
+        }
+    }
+
     fn tcp(&self) -> (wire::Seg, &[u8]) {
-        let ip = wire::parse_ip4(&self.frame[ETH..]).unwrap();
+        let ip = self.ip();
         assert_eq!(ip.total + ETH, self.frame.len());
         let t = &self.frame[ETH + ip.hlen..];
         let s = wire::parse_tcp(t).unwrap();
@@ -68,12 +86,14 @@ impl Guest {
             loopback: true,
             dns: Ipv4Addr::new(192, 168, 5, 3),
             resolver: "127.0.0.1:53".parse().unwrap(),
-            aliases: vec![IpAddr::V4(HOST)],
+            net6: Some(NET6),
+            aliases: vec![HOST.into(), NET6.gateway.into()],
             busy_poll: Duration::ZERO,
         };
         let shared = Arc::new(Forwards::default());
         forwards.into_iter().for_each(|(l, p)| shared.add(l, p).unwrap());
         let mut dev = Dev::new(&cfg, net.clone(), net.port(index).unwrap(), pair, shared).unwrap();
+        dev.announce_at = None;
         let mem = Arc::new(Mem::anonymous(&[(0, 64 << 20)]).unwrap());
         dev.set_memory(mem.clone());
         dev.set_features(u64::from(features) | 1 << vn::F_EVENT_IDX);
@@ -174,7 +194,7 @@ impl Guest {
 /// The guest's side of one connection.
 struct Peer {
     sport: u16,
-    dst: (Ipv4Addr, u16),
+    dst: (IpAddr, u16),
     seq: u32,
     ack: u32,
     wnd: u16,
@@ -187,15 +207,15 @@ struct Peer {
 impl Peer {
     fn new(sport: u16, port: u16) -> Self {
         // Close to wrapping, to cover sequence arithmetic.
-        Peer { sport, dst: (HOST, port), seq: u32::MAX - 5000, ack: 0, wnd: 0x4000, data: vec![], fin: false, reset: false, scale: true }
+        Peer { sport, dst: (HOST.into(), port), seq: u32::MAX - 5000, ack: 0, wnd: 0x4000, data: vec![], fin: false, reset: false, scale: true }
     }
 
     fn send(&mut self, g: &mut Guest, flags: u8, opts: &[u8], data: &[u8]) {
         let l4 = TCP + opts.len() + data.len();
-        let mut f = vec![0u8; ETH + IP4 + l4];
-        wire::eth(&mut f, OUR_MAC, GUEST_MAC, wire::ETHERTYPE_IP4);
-        wire::ip4(&mut f[ETH..], GUEST, self.dst.0, wire::PROTO_TCP, IP4 + l4);
-        let t = &mut f[ETH + IP4..];
+        let mut f = vec![0u8; ETH + wire::ip_len(&self.dst.0) + l4];
+        let src = if self.dst.0.is_ipv4() { GUEST.into() } else { GUEST6.into() };
+        let at = wire::eth_ip(&mut f, (OUR_MAC, GUEST_MAC), src, self.dst.0, wire::PROTO_TCP, l4);
+        let t = &mut f[at..];
         wire::tcp(t, self.sport, self.dst.1, self.seq, self.ack, flags, self.wnd);
         t[12] = (((TCP + opts.len()) / 4) as u8) << 4;
         t[TCP..TCP + opts.len()].copy_from_slice(opts);
@@ -215,7 +235,7 @@ impl Peer {
         }
         assert_eq!((s.flags, s.ack), (SYN | ACK, self.seq));
         assert_eq!(s.wscale, self.scale.then_some(WSCALE));
-        assert_eq!(s.mss, Some(OUR_MSS));
+        assert_eq!(s.mss, Some(if self.dst.0.is_ipv4() { OUR_MSS } else { OUR_MSS - 20 }));
         self.ack = s.seq.wrapping_add(1);
         self.send(g, ACK, &[], &[]);
     }
@@ -267,6 +287,18 @@ fn connected_with(g: &mut Guest, mss: u16, wnd: u16) -> (Peer, TcpStream) {
     let (l, port) = listener();
     let mut p = Peer::new(40000, port);
     p.wnd = wnd;
+    accepted(g, l, p, mss)
+}
+
+/// The same over IPv6.
+fn connected6(g: &mut Guest, mss: u16) -> (Peer, TcpStream) {
+    let l = TcpListener::bind("[::1]:0").unwrap();
+    let mut p = Peer::new(40000, l.local_addr().unwrap().port());
+    p.dst.0 = NET6.gateway.into();
+    accepted(g, l, p, mss)
+}
+
+fn accepted(g: &mut Guest, l: TcpListener, mut p: Peer, mss: u16) -> (Peer, TcpStream) {
     p.connect(g, mss);
     g.run();
     let s = l.accept().unwrap().0;
@@ -278,6 +310,11 @@ fn connected_with(g: &mut Guest, mss: u16, wnd: u16) -> (Peer, TcpStream) {
 
 #[test]
 fn upload_then_clean_close() {
+    upload(connected);
+    upload(connected6);
+}
+
+fn upload(connected: fn(&mut Guest, u16) -> (Peer, TcpStream)) {
     let mut g = Guest::new(ALL, vec![]);
     let (mut p, mut s) = connected(&mut g, OUR_MSS);
     let data = pattern(1_000_000);
@@ -390,14 +427,15 @@ fn stop_waits_for_other_writers() {
 fn download(features: u32, peek_off: bool, mss: u16, lose_every: usize) {
     // Matters without a peek offset only.
     for bounce in [false, true] {
-        download_to(features, peek_off, bounce, mss, lose_every);
+        download_to(connected, features, peek_off, bounce, mss, lose_every);
+        download_to(connected6, features, peek_off, bounce, mss, lose_every);
         if peek_off && os::probe_peek_off() {
             break;
         }
     }
 }
 
-fn download_to(features: u32, peek_off: bool, bounce: bool, mss: u16, lose_every: usize) {
+fn download_to(connected: fn(&mut Guest, u16) -> (Peer, TcpStream), features: u32, peek_off: bool, bounce: bool, mss: u16, lose_every: usize) {
     let mut g = Guest::new(features, vec![]);
     g.dev.peek_off &= peek_off;
     g.dev.bounce = bounce;
@@ -752,13 +790,19 @@ fn refuses_closed_ports_and_host_loopback() {
     let mut g = Guest::new(ALL, vec![]);
     let (l, port) = listener();
     let mut p = Peer::new(1, port);
-    p.dst.0 = Ipv4Addr::LOCALHOST;
+    p.dst.0 = Ipv4Addr::LOCALHOST.into();
     p.connect(&mut g, 1460);
     assert!(p.reset);
     p = Peer::new(2, port);
-    p.dst.0 = Ipv4Addr::UNSPECIFIED;
+    p.dst.0 = Ipv4Addr::UNSPECIFIED.into();
     p.connect(&mut g, 1460);
     assert!(p.reset);
+    for (i, ip) in ["::1", "::", "::ffff:127.0.0.1", "::127.0.0.1", "fe80::1", "ff02::1", "fd6e:6574:6400::99"].iter().enumerate() {
+        p = Peer::new(10 + i as u16, port);
+        p.dst.0 = ip.parse().unwrap();
+        p.connect(&mut g, 1460);
+        assert!(p.reset, "{ip}");
+    }
     drop(l);
     p = Peer::new(3, port);
     p.connect(&mut g, 1460);
@@ -842,8 +886,8 @@ fn forwards_come_and_go() {
     introduce(&mut g);
     let syn = g.until(|g| g.recv().first().map(|p| p.tcp().0));
     assert_eq!((syn.flags, syn.dport), (SYN, 80));
-    assert!(forwards.remove(addr));
-    assert!(!forwards.remove(addr));
+    assert!(!forwards.remove(Proto::Udp, addr) && forwards.remove(Proto::Tcp, addr));
+    assert!(!forwards.remove(Proto::Tcp, addr));
     assert!(TcpStream::connect(addr).is_err());
     // The port is free at once; what was accepted before stays.
     forwards.add(TcpListener::bind(("127.0.0.1", port)).unwrap(), 81).unwrap();
@@ -891,14 +935,154 @@ fn udp_round_trip_and_expiry() {
 }
 
 #[test]
+fn udp_over_ipv6() {
+    let mut g = Guest::new(ALL, vec![]);
+    let s = UdpSocket::bind("[::1]:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    g.send_raw(&wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST6, 5000), (NET6.gateway, port), b"ping"));
+    g.run();
+    let mut b = [0; 16];
+    let (n, from) = s.recv_from(&mut b).unwrap();
+    assert_eq!(&b[..n], b"ping");
+    s.send_to(b"pong", from).unwrap();
+    let r = g.until(|g| g.recv().pop());
+    assert_eq!(r.frame, wire::udp_frame((GUEST_MAC, OUR_MAC), (NET6.gateway, port), (GUEST6, 5000), b"pong"));
+}
+
+/// Two on the host use a forwarded UDP port of the guest, which answers
+/// through another queue.
+#[test]
+fn udp_forwards_reach_the_guest_and_lead_back() {
+    let (mut a, mut b) = two_queues(vec![]);
+    let forwards = a.dev.forwards.clone();
+    let l = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    forwards.add(l, 53).unwrap();
+    assert_eq!(forwards.list(), [((Proto::Udp, addr), 53)]);
+    let clients = [(); 2].map(|()| {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    });
+    // Nobody knows yet where the guest is.
+    clients[0].send(b"lost").unwrap();
+    introduce(&mut a);
+    a.run();
+    let mut ports = Vec::new();
+    for (i, c) in clients.iter().enumerate() {
+        for round in 0..2 * MOVE_AFTER as u8 {
+            c.send(&[i as u8, round]).unwrap();
+            let f = a.until(|a| a.recv().pop()).frame;
+            let sport = wire::be16(&f, ETH + IP4);
+            assert_eq!(f, wire::udp_frame((GUEST_MAC, OUR_MAC), (HOST, sport), (GUEST, 53), &[i as u8, round]));
+            if round == 0 {
+                ports.push(sport);
+            }
+            assert_eq!(ports[i], sport);
+            b.send_raw(&wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST, 53), (HOST, sport), &[round, i as u8]));
+            b.run();
+            a.run();
+            let mut d = [0; 9];
+            assert_eq!((c.recv(&mut d).unwrap(), &d[..2]), (2, &[round, i as u8][..]));
+        }
+    }
+    assert!(ports[0] != ports[1] && a.dev.udp.len() == 2 && b.dev.udp.is_empty());
+    // The port is free at once, and what the guest still sends goes nowhere.
+    assert!(!forwards.remove(Proto::Tcp, addr) && forwards.remove(Proto::Udp, addr));
+    let again = UdpSocket::bind(addr).unwrap();
+    a.send_raw(&wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST, 53), (HOST, ports[0]), b"late"));
+    a.run();
+    a.dev.now += UDP_IDLE + Duration::from_secs(1);
+    a.dev.on_tick();
+    assert!(a.dev.udp.is_empty() && a.dev.udp_keys.is_empty() && a.dev.peers.is_empty());
+    drop(again);
+}
+
+#[test]
+fn guests_learn_of_ipv6() {
+    let mut g = Guest::new(ALL, vec![]);
+    let local: Ipv6Addr = "fe80::5054:ff:fe01:203".parse().unwrap();
+    let ask = |g: &mut Guest, src: Ipv6Addr, icmp: &[u8]| {
+        g.send_raw(&wire::icmp_frame((OUR_MAC, GUEST_MAC), src.into(), "ff02::2".parse().unwrap(), icmp));
+        g.run();
+        g.recv().pop().map(|p| (p.ip(), p.frame[ETH + IP6..].to_vec()))
+    };
+    let (ip, ra) = ask(&mut g, local, &[133, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert_eq!((ip.src, ip.dst.to_string().as_str(), ra[0]), (Net6::ROUTER.into(), "ff02::1", 134));
+    assert!(ra.windows(16).any(|w| w == NET6.prefix.octets()) && ra.ends_with(&NET6.dns.octets()));
+    let who = |ip: Ipv6Addr| [&[135, 0, 0, 0, 0, 0, 0, 0][..], &ip.octets()].concat();
+    for ip in [NET6.gateway, NET6.dns, Net6::ROUTER] {
+        let (from, na) = ask(&mut g, GUEST6, &who(ip)).unwrap();
+        assert_eq!((from.src, from.dst, na[0], na[4]), (ip.into(), GUEST6.into(), 136, 0xe0));
+        assert_eq!((&na[8..24], &na[26..32]), (&ip.octets()[..], &OUR_MAC[..]));
+        // A guest that would like to have it is told, too.
+        assert_eq!(ask(&mut g, Ipv6Addr::UNSPECIFIED, &who(ip)).unwrap().0.dst.to_string(), "ff02::1");
+    }
+    assert!(ask(&mut g, GUEST6, &who(GUEST6)).is_none());
+    // Without a question at the start, after a reset, and now and then.
+    g.dev.announce_at = Some(Instant::now());
+    g.run();
+    assert_eq!(g.recv().pop().unwrap().frame[ETH + IP6], 134);
+    let next = g.dev.deadline().unwrap();
+    assert!(next > Instant::now() + ANNOUNCE / 2);
+    g.dev.guest_restarted();
+    assert!(g.dev.deadline().unwrap() <= Instant::now());
+
+    g.dev.net6 = None;
+    assert!(ask(&mut g, local, &[133, 0, 0, 0, 0, 0, 0, 0]).is_none());
+}
+
+#[test]
+fn pings_are_answered_and_passed_on() {
+    // This system may have the address that guests have in the other tests.
+    let mut g = Guest::on(Net::new([Ipv4Addr::new(10, 255, 255, 254)]), 0, 0, ALL, vec![]);
+    let mut ping = |src: IpAddr, dst: IpAddr| {
+        let (request, reply) = wire::echo(&src);
+        let icmp = [&[request, 0, 0, 0, 0x12, 0x34, 0, 7][..], b"payload"].concat();
+        g.send_raw(&wire::icmp_frame((OUR_MAC, GUEST_MAC), src, dst, &icmp));
+        g.run();
+        let mut want = icmp.clone();
+        want[0] = reply;
+        (g.recv().pop().map(|p| p.frame), wire::icmp_frame((GUEST_MAC, OUR_MAC), dst, src, &want))
+    };
+    for (src, dst) in [(GUEST.into(), HOST.into()), (GUEST6.into(), NET6.gateway.into()), (GUEST6.into(), NET6.dns.into())] {
+        let (got, want) = ping(src, dst);
+        assert_eq!(got, Some(want));
+    }
+    // Any other address that answers: the one that this system would use to
+    // reach the internet, if there is one and pings are allowed.
+    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let Some(IpAddr::V4(own)) = s.connect("192.0.2.1:9").ok().and_then(|()| s.local_addr().ok()).map(|a| a.ip()) else { return };
+    if os::ping_socket((own, 0).into()).is_err() {
+        eprintln!("no pings on this system");
+        return;
+    }
+    let (got, want) = ping(GUEST.into(), own.into());
+    let got = got.unwrap_or_else(|| g.until(|g| g.recv().pop()).frame);
+    assert_eq!(got, want);
+    // UDP to port 0 is not a ping.
+    g.send_raw(&wire::udp_frame((OUR_MAC, GUEST_MAC), (GUEST, 0x1234), (own, 0), b"x"));
+    g.run();
+    assert_eq!(g.dev.udp.len(), 1);
+}
+
+#[test]
 fn garbage_is_ignored() {
+    // Mutated addresses must not lead anywhere real.
+    garbage(HOST.into(), IP4, 16, &[127, 0, 0, 1]);
+    garbage(NET6.gateway.into(), IP6, 24, &Ipv6Addr::LOCALHOST.octets());
+}
+
+fn garbage(to: IpAddr, hlen: usize, at_dst: usize, dst: &[u8]) {
     let mut g = Guest::new(ALL, vec![]);
     let (_l, port) = listener();
     let good = {
         let mut p = Peer::new(9, port);
+        p.dst.0 = to;
         p.send(&mut g, SYN, &wire::syn_options(1460, Some(7)), &[]);
         let at = TX_BUFS + VNET as u64;
-        let mut f = vec![0; ETH + IP4 + TCP + 8];
+        let mut f = vec![0; ETH + hlen + TCP + 8];
         g.mem.read_slice(&mut f, at);
         f
     };
@@ -908,11 +1092,10 @@ fn garbage_is_ignored() {
         x = x.wrapping_mul(1664525).wrapping_add(1013904223);
         let mut f = good.clone();
         f[(x >> 8) as usize % good.len()] = x as u8;
-        f[ETH + (x >> 16) as usize % 40] ^= (x >> 24) as u8;
+        f[ETH + (x >> 16) as usize % (hlen + 20)] ^= (x >> 24) as u8;
         f.truncate(good.len() - if i % 3 == 0 { (x >> 5) as usize % good.len() } else { 0 });
-        // Mutated addresses must not lead anywhere real.
-        if f.len() >= ETH + 20 {
-            f[ETH + 16..ETH + 20].copy_from_slice(&[127, 0, 0, 1]);
+        if f.len() >= ETH + hlen {
+            f[ETH + at_dst..ETH + hlen].copy_from_slice(dst);
         }
         g.send_raw(&f);
         g.run();
@@ -1101,7 +1284,7 @@ fn connections_follow_the_data() {
     p.send(&mut a, FIN | ACK, &[], &[]);
     a.run();
     b.until(|b| b.dev.tcp.is_empty().then_some(()));
-    assert_eq!(a.dev.port.owner(&(false, (GUEST, p.sport, HOST, p.dst.1)), 0, false), None);
+    assert_eq!(a.dev.port.owner(&(false, (GUEST.into(), p.sport, HOST.into(), p.dst.1)), 0, false), None);
 }
 
 #[test]
@@ -1307,6 +1490,7 @@ fn echo_over_link(link: link::Link, send: impl Fn(&[u8]), recv: impl Fn() -> Vec
     let cfg = Config {
         gateway: HOST,
         prefix: 24,
+        net6: None,
         names: Arc::default(),
         loopback: true,
         dns: Ipv4Addr::new(192, 168, 5, 3),

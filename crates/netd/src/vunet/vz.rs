@@ -32,7 +32,9 @@ const SHARED: u64 = 1 << 56;
 const FEATURES: u64 = 1 << virtio::F_CSUM
     | 1 << virtio::F_GUEST_CSUM
     | 1 << virtio::F_GUEST_TSO4
+    | 1 << virtio::F_GUEST_TSO6
     | 1 << virtio::F_HOST_TSO4
+    | 1 << virtio::F_HOST_TSO6
     | 1 << virtio::F_MRG_RXBUF
     | 1 << virtio::F_VERSION_1;
 /// Buffers for packets to the guest if it cannot lend its own; few, so that they stay in the caches.

@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::network::{Link, Mac, Network, NewVm};
+use crate::network::{Link, Mac, Network, NewVm, Proto};
 use crate::os;
 
 /// The version of what is below. Additions do not change it.
@@ -57,14 +57,20 @@ pub enum Request {
     VmList {},
     /// The result is the `Forward`, with the port that `host` got.
     ForwardAdd {
+        #[serde(default, skip_serializing_if = "Proto::is_tcp")]
+        proto: Proto,
         host: SocketAddr,
         #[serde(default)]
         vm: String,
         port: u16,
     },
-    ForwardRemove { host: SocketAddr },
+    ForwardRemove {
+        #[serde(default, skip_serializing_if = "Proto::is_tcp")]
+        proto: Proto,
+        host: SocketAddr,
+    },
     ForwardList {},
-    DnsAdd { name: String, ip: Ipv4Addr },
+    DnsAdd { name: String, ip: IpAddr },
     DnsRemove { name: String },
     /// An object of names and addresses.
     DnsList {},
@@ -102,11 +108,11 @@ pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Op
         Request::VmAdd { name, mac, ip, link, path, once } => value(net.add_vm(NewVm { name, mac, ip, link, path, once, socket: fd })?),
         Request::VmRemove { vm } => value(net.remove_vm(&vm)?),
         Request::VmList {} => value(net.vms()),
-        Request::ForwardAdd { host, vm, port } => {
-            let host = net.forward(host, &vm, port)?;
-            value(net.forwards().into_iter().find(|f| f.host == host))
+        Request::ForwardAdd { proto, host, vm, port } => {
+            let host = net.forward(proto, host, &vm, port)?;
+            value(net.forwards().into_iter().find(|f| (f.proto, f.host) == (proto, host)))
         }
-        Request::ForwardRemove { host } => value(net.unforward(host)?),
+        Request::ForwardRemove { proto, host } => value(net.unforward(proto, host)?),
         Request::ForwardList {} => value(net.forwards()),
         Request::DnsAdd { name, ip } => value(net.add_name(&name, ip)?),
         Request::DnsRemove { name } => value(net.remove_name(&name)?),

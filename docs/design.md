@@ -70,8 +70,14 @@ Frames are copied once more by the hypervisor, and need checksums.
 
 ### Limits
 
-* IPv4 only between guest and host; guests can use IPv6 among themselves.
-* No ICMP beyond the gateway.
+* The guests' IPv6 addresses are private ones, so guests prefer IPv4 for what has
+  both. Reaching the internet over IPv6 takes a host that can.
+* A guest that forwards packets itself, as with Docker, may ignore router
+  advertisements: Linux then wants `net.ipv6.conf.eth0.accept_ra=2`.
+* Forwards of host ports, IPv6 ones too, reach the guest over IPv4.
+* Of ICMP only pings get beyond the gateway. On Linux netd's group has to be within
+  `net.ipv4.ping_group_range`, as is the default of most distributions.
+* IP fragments and IPv6 extension headers are dropped.
 * MAC addresses cannot be taken over from a running guest, but IP addresses are not
   policed.
 * A netd inside a program ends with it.

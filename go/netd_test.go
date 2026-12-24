@@ -79,6 +79,18 @@ func TestEverythingWithoutAVM(t *testing.T) {
 	}
 	check(t, n.Unforward(host.String()))
 	fails(t, n.Unforward(host.String()), "not forwarded")
+	if i := n.Info(); i.Subnet6 != netip.MustParsePrefix("fd6e:6574:6400::/64") || i.Gateway6 != netip.MustParseAddr("fd6e:6574:6400::2") {
+		t.Fatal(i)
+	}
+	host, err = n.ForwardUDP("127.0.0.1:0", "a", 53)
+	check(t, err)
+	fs, err = other.Forwards()
+	check(t, err)
+	if !slices.Equal(fs, []Forward{{Proto: "udp", Host: host, VM: "a", Port: 53}}) {
+		t.Fatal(fs)
+	}
+	fails(t, n.Unforward(host.String()), "not forwarded")
+	check(t, n.UnforwardUDP(host.String()))
 	check(t, n.AddName("db.internal", a.IP))
 	names, err := n.Names()
 	check(t, err)
@@ -135,6 +147,8 @@ func TestEverythingWithoutAVM(t *testing.T) {
 func TestBadOptionsAreExplained(t *testing.T) {
 	_, err := Spawn(Options{Subnet: "10.0.0.0/30", Program: os.Getenv("NETD")})
 	fails(t, err, "only /8 to /27")
+	_, err = Spawn(Options{Subnet6: "fd00::/48", Program: os.Getenv("NETD")})
+	fails(t, err, "bad subnet fd00::/48")
 	_, err = Spawn(Options{Resolver: netip.MustParseAddrPort("127.0.0.1:53"), Leases: "/", Program: os.Getenv("NETD")})
 	fails(t, err, "netd: /: ")
 }
@@ -229,6 +243,11 @@ func TestQEMU(t *testing.T) {
 		c, err = net.Dial("tcp", host.String())
 		check(t, err)
 		echo(t, c)
+		host, err = n.ForwardUDP("127.0.0.1:0", name, 7000)
+		check(t, err)
+		c, err = net.Dial("udp", host.String())
+		check(t, err)
+		echoUDP(t, c)
 	}
 }
 
@@ -257,6 +276,22 @@ func qemu(t *testing.T, kernel, initrd string) *exec.Cmd {
 		}
 	})
 	return cmd
+}
+
+// echoUDP uses the same server as echo.
+func echoUDP(t *testing.T, c net.Conn) {
+	t.Helper()
+	defer c.Close()
+	b := make([]byte, 9)
+	for range 50 { // datagrams may get lost
+		_, err := c.Write([]byte("ping"))
+		check(t, err)
+		check(t, c.SetDeadline(time.Now().Add(100*time.Millisecond)))
+		if n, err := c.Read(b); err == nil && string(b[:n]) == "ping" {
+			return
+		}
+	}
+	t.Fatal("no answer")
 }
 
 // echo uses the server of crates/nbench.

@@ -1,7 +1,8 @@
 //! Packet formats for the vhost-user-net device: parsing and building of
-//! Ethernet, ARP, IPv4, TCP, UDP, ICMP and DHCP. No I/O and no state.
+//! Ethernet, ARP, IP, TCP, UDP, ICMP, neighbour discovery and DHCP. No I/O and
+//! no state.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::seg::{self, segs_range};
 
@@ -9,13 +10,16 @@ pub type Mac = [u8; 6];
 
 pub const ETH: usize = 14;
 pub const IP4: usize = 20;
+pub const IP6: usize = 40;
 pub const TCP: usize = 20;
 pub const UDP: usize = 8;
 pub const ETHERTYPE_IP4: u16 = 0x0800;
 pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const ETHERTYPE_IP6: u16 = 0x86dd;
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
+pub const PROTO_ICMP6: u8 = 58;
 
 pub const FIN: u8 = 1;
 pub const SYN: u8 = 2;
@@ -73,8 +77,12 @@ pub fn segs_sum(segs: &[seg::Seg], off: usize, len: usize) -> u64 {
 
 /// Unfolded sum of the pseudo header; folded, it is what a checksum field
 /// holds when the checksum is left to the receiver (virtio NEEDS_CSUM).
-pub fn pseudo(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4_len: usize) -> u64 {
-    sum(sum(0, &src.octets()), &dst.octets()) + u64::from(proto) + l4_len as u64
+pub fn pseudo(src: impl Into<IpAddr>, dst: impl Into<IpAddr>, proto: u8, l4_len: usize) -> u64 {
+    let add = |acc, ip| match ip {
+        IpAddr::V4(ip) => sum(acc, &ip.octets()),
+        IpAddr::V6(ip) => sum(acc, &ip.octets()),
+    };
+    add(add(0, src.into()), dst.into()) + u64::from(proto) + l4_len as u64
 }
 
 pub fn eth(b: &mut [u8], dst: Mac, src: Mac, ethertype: u16) {
@@ -96,17 +104,50 @@ pub fn ip4(b: &mut [u8], src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: usize) 
     b[10..12].copy_from_slice(&c.to_be_bytes());
 }
 
+fn ip6(b: &mut [u8], src: Ipv6Addr, dst: Ipv6Addr, proto: u8, l4_len: usize) {
+    b[..4].copy_from_slice(&[0x60, 0, 0, 0]);
+    b[4..6].copy_from_slice(&(l4_len as u16).to_be_bytes());
+    b[6] = proto;
+    // What neighbour discovery needs.
+    b[7] = if proto == PROTO_ICMP6 { 255 } else { 64 };
+    b[8..24].copy_from_slice(&src.octets());
+    b[24..40].copy_from_slice(&dst.octets());
+}
+
+/// Size of the IP header in front of packets for `ip`.
+pub fn ip_len(ip: &IpAddr) -> usize {
+    if ip.is_ipv4() { IP4 } else { IP6 }
+}
+
+/// Writes Ethernet and IP headers for two addresses of a kind, and returns
+/// their size. `macs` are those of the receiver and the sender.
+pub fn eth_ip(b: &mut [u8], macs: (Mac, Mac), src: IpAddr, dst: IpAddr, proto: u8, l4_len: usize) -> usize {
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            eth(b, macs.0, macs.1, ETHERTYPE_IP4);
+            ip4(&mut b[ETH..], s, d, proto, IP4 + l4_len);
+            ETH + IP4
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            eth(b, macs.0, macs.1, ETHERTYPE_IP6);
+            ip6(&mut b[ETH..], s, d, proto, l4_len);
+            ETH + IP6
+        }
+        _ => unreachable!("addresses of a packet are of a kind"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ip {
-    pub src: Ipv4Addr,
-    pub dst: Ipv4Addr,
+pub struct Ip<A = IpAddr> {
+    pub src: A,
+    pub dst: A,
     pub proto: u8,
     pub hlen: usize,
     pub total: usize,
 }
 
 /// Parses an IPv4 header; None for anything malformed or fragmented.
-pub fn parse_ip4(b: &[u8]) -> Option<Ip> {
+pub fn parse_ip4(b: &[u8]) -> Option<Ip<Ipv4Addr>> {
     if b.len() < IP4 || b[0] >> 4 != 4 {
         return None;
     }
@@ -117,6 +158,22 @@ pub fn parse_ip4(b: &[u8]) -> Option<Ip> {
     }
     let ip = |o: usize| Ipv4Addr::new(b[o], b[o + 1], b[o + 2], b[o + 3]);
     Some(Ip { src: ip(12), dst: ip(16), proto: b[9], hlen, total })
+}
+
+/// Parses an IPv6 header. Packets with extension headers, fragments among them,
+/// have a `proto` that nobody handles.
+pub fn parse_ip6(b: &[u8]) -> Option<Ip<Ipv6Addr>> {
+    if b.len() < IP6 || b[0] >> 4 != 6 {
+        return None;
+    }
+    let ip = |o: usize| <[u8; 16]>::try_from(&b[o..o + 16]).unwrap().into();
+    Some(Ip { src: ip(8), dst: ip(24), proto: b[6], hlen: IP6, total: IP6 + usize::from(be16(b, 4)) })
+}
+
+impl<A: Into<IpAddr>> Ip<A> {
+    pub fn any(self) -> Ip {
+        Ip { src: self.src.into(), dst: self.dst.into(), proto: self.proto, hlen: self.hlen, total: self.total }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,12 +255,12 @@ pub fn syn_options(mss: u16, wscale: Option<u8>) -> Vec<u8> {
 }
 
 /// Builds a UDP frame with a complete checksum.
-pub fn udp_frame(macs: (Mac, Mac), src: (Ipv4Addr, u16), dst: (Ipv4Addr, u16), data: &[u8]) -> Vec<u8> {
+pub fn udp_frame(macs: (Mac, Mac), src: (impl Into<IpAddr>, u16), dst: (impl Into<IpAddr>, u16), data: &[u8]) -> Vec<u8> {
+    let (src, dst) = ((src.0.into(), src.1), (dst.0.into(), dst.1));
     let l4 = UDP + data.len();
-    let mut b = vec![0u8; ETH + IP4 + l4];
-    eth(&mut b, macs.0, macs.1, ETHERTYPE_IP4);
-    ip4(&mut b[ETH..], src.0, dst.0, PROTO_UDP, IP4 + l4);
-    let u = &mut b[ETH + IP4..];
+    let mut b = vec![0u8; ETH + ip_len(&src.0) + l4];
+    let at = eth_ip(&mut b, macs, src.0, dst.0, PROTO_UDP, l4);
+    let u = &mut b[at..];
     u[..2].copy_from_slice(&src.1.to_be_bytes());
     u[2..4].copy_from_slice(&dst.1.to_be_bytes());
     u[4..6].copy_from_slice(&(l4 as u16).to_be_bytes());
@@ -248,21 +305,100 @@ pub fn arp_request(us: (Mac, Ipv4Addr), ip: Ipv4Addr) -> Vec<u8> {
     b
 }
 
+/// Builds a frame with an ICMP message, whose checksum is filled in.
+pub fn icmp_frame(macs: (Mac, Mac), src: IpAddr, dst: IpAddr, icmp: &[u8]) -> Vec<u8> {
+    let proto = if src.is_ipv4() { PROTO_ICMP } else { PROTO_ICMP6 };
+    let mut b = vec![0u8; ETH + ip_len(&src) + icmp.len()];
+    let at = eth_ip(&mut b, macs, src, dst, proto, icmp.len());
+    let p = &mut b[at..];
+    p.copy_from_slice(icmp);
+    icmp_checksum(p, if src.is_ipv4() { 0 } else { pseudo(src, dst, proto, icmp.len()) });
+    b
+}
+
+/// Fills in the checksum of an ICMP message. Only the one of IPv6 has a
+/// `pseudo` header, which the system adds for sockets.
+pub fn icmp_checksum(p: &mut [u8], pseudo: u64) {
+    p[2..4].fill(0);
+    let c = !fold(sum(pseudo, p));
+    p[2..4].copy_from_slice(&c.to_be_bytes());
+}
+
+/// The types of an ICMP echo request and its reply.
+pub fn echo(ip: &IpAddr) -> (u8, u8) {
+    if ip.is_ipv4() { (8, 0) } else { (128, 129) }
+}
+
 /// Answers an ICMP echo request.
 pub fn echo_reply(macs: (Mac, Mac), ip: &Ip, icmp: &[u8]) -> Option<Vec<u8>> {
-    if icmp.len() < 8 || icmp[0] != 8 {
+    let (request, reply) = echo(&ip.src);
+    if icmp.len() < 8 || icmp[0] != request {
         return None;
     }
-    let mut b = vec![0u8; ETH + IP4 + icmp.len()];
-    eth(&mut b, macs.0, macs.1, ETHERTYPE_IP4);
-    ip4(&mut b[ETH..], ip.dst, ip.src, PROTO_ICMP, IP4 + icmp.len());
-    let p = &mut b[ETH + IP4..];
-    p.copy_from_slice(icmp);
-    p[0] = 0;
-    p[2..4].fill(0);
-    let c = !fold(sum(0, p));
-    p[2..4].copy_from_slice(&c.to_be_bytes());
-    Some(b)
+    let mut p = icmp.to_vec();
+    p[0] = reply;
+    Some(icmp_frame(macs, ip.dst, ip.src, &p))
+}
+
+pub const ROUTER_SOLICITATION: u8 = 133;
+pub const NEIGHBOR_SOLICITATION: u8 = 135;
+const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+const ALL_NODES_MAC: Mac = [0x33, 0x33, 0, 0, 0, 1];
+
+/// What guests use of IPv6. They make up their own addresses.
+#[derive(Clone, Copy, Debug)]
+pub struct Net6 {
+    /// Of 64 bits.
+    pub prefix: Ipv6Addr,
+    pub gateway: Ipv6Addr,
+    pub dns: Ipv6Addr,
+}
+
+impl Net6 {
+    /// The gateway's address on the link, as routers need one.
+    pub const ROUTER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+
+    pub fn contains(&self, ip: &Ipv6Addr) -> bool {
+        ip.octets()[..8] == self.prefix.octets()[..8]
+    }
+}
+
+/// How long guests keep the route unless it is announced again, in seconds.
+pub const ROUTE_SECS: u16 = 9000;
+
+/// Tells all nodes of the prefix, the route and the DNS server.
+pub fn router_advert(us: Mac, n: &Net6) -> Vec<u8> {
+    let mut p = vec![134, 0, 0, 0, 64, 0];
+    p.extend(ROUTE_SECS.to_be_bytes());
+    p.extend([0; 8]);
+    p.extend([1, 1]);
+    p.extend(us);
+    // On the link, and for addresses; for ever.
+    p.extend([3, 4, 64, 0xc0]);
+    p.extend([0xff; 8]);
+    p.extend([0; 4]);
+    p.extend(n.prefix.octets());
+    p.extend([25, 3, 0, 0]);
+    p.extend(u32::from(ROUTE_SECS).to_be_bytes());
+    p.extend(n.dns.octets());
+    icmp_frame((ALL_NODES_MAC, us), Net6::ROUTER.into(), ALL_NODES.into(), &p)
+}
+
+/// Answers the question who has an address that is `ours`.
+pub fn neighbor_advert(p: &[u8], from: (Mac, Ipv6Addr), us: Mac, ours: impl Fn(Ipv6Addr) -> bool) -> Option<Vec<u8>> {
+    let target: Ipv6Addr = <[u8; 16]>::try_from(p.get(8..24)?).unwrap().into();
+    if !ours(target) {
+        return None;
+    }
+    // From a router, and not to be doubted; solicited unless the guest asks
+    // whether it may have the address itself.
+    let nameless = from.1.is_unspecified();
+    let mut a = vec![136, 0, 0, 0, if nameless { 0xa0 } else { 0xe0 }, 0, 0, 0];
+    a.extend(target.octets());
+    a.extend([2, 1]);
+    a.extend(us);
+    let to = if nameless { (ALL_NODES_MAC, ALL_NODES) } else { from };
+    Some(icmp_frame((to.0, us), target.into(), to.1.into(), &a))
 }
 
 /// Whether an Ethernet frame is for a DHCP server.
@@ -275,9 +411,9 @@ pub fn is_dhcp(f: &[u8]) -> bool {
 }
 
 /// Answers a DNS query for a name that `find` knows, given in lower case.
-/// There are only IPv4 addresses.
-pub fn dns_reply(q: &[u8], find: impl Fn(&str) -> Option<Ipv4Addr>) -> Option<Vec<u8>> {
+pub fn dns_reply(q: &[u8], find: impl Fn(&str) -> Option<IpAddr>) -> Option<Vec<u8>> {
     const A: u16 = 1;
+    const AAAA: u16 = 28;
     const INTERNET: u16 = 1;
     // One question of a standard query.
     if q.len() < 12 || q[2] & 0xf8 != 0 || be16(q, 4) != 1 {
@@ -303,14 +439,18 @@ pub fn dns_reply(q: &[u8], find: impl Fn(&str) -> Option<Ipv4Addr>) -> Option<Ve
         return None;
     }
     let ip = find(&name.to_ascii_lowercase())?;
-    let known = be16(q, at) == A;
+    let kind = if ip.is_ipv4() { A } else { AAAA };
+    let known = be16(q, at) == kind;
     // Authoritative, and with the client's wish for recursion.
     let mut r = vec![q[0], q[1], 0x84 | q[2] & 1, 0x80, 0, 1, 0, known.into(), 0, 0, 0, 0];
     r.extend_from_slice(&q[12..at + 4]);
     if known {
         // The question's name, for 5 seconds.
-        r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4]);
-        r.extend_from_slice(&ip.octets());
+        r.extend_from_slice(&[0xc0, 12, 0, kind as u8, 0, 1, 0, 0, 0, 5, 0]);
+        match ip {
+            IpAddr::V4(ip) => r.extend([&[4][..], &ip.octets()].concat()),
+            IpAddr::V6(ip) => r.extend([&[16][..], &ip.octets()].concat()),
+        }
     }
     Some(r)
 }
@@ -415,7 +555,7 @@ mod tests {
             q.extend([0, 0, kind, 0, 1]);
             q
         };
-        let find = |n: &str| (n == "host.lima.internal").then_some(Ipv4Addr::new(1, 2, 3, 4));
+        let find = |n: &str| (n == "host.lima.internal").then_some(Ipv4Addr::new(1, 2, 3, 4).into());
         let q = query("Host.lima.internal", 1);
         let r = dns_reply(&q, find).unwrap();
         assert_eq!((&r[..8], &r[12..q.len()]), (&[7, 8, 0x85, 0x80, 0, 1, 0, 1][..], &q[12..]));
@@ -424,8 +564,11 @@ mod tests {
         let r = dns_reply(&query("host.lima.internal", 28), find).unwrap();
         assert_eq!((r[3] & 15, r[7], r.len()), (0, 0, q.len()));
         assert!(dns_reply(&query("other.internal", 1), find).is_none());
+        let q = query("six", 28);
+        let r = dns_reply(&q, |_| Some(Ipv6Addr::LOCALHOST.into())).unwrap();
+        assert_eq!((r[7], &r[q.len()..q.len() + 12], &r[q.len() + 12..]), (1, &[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 5, 0, 16][..], &Ipv6Addr::LOCALHOST.octets()[..]));
         for n in 0..q.len() {
-            assert!(dns_reply(&q[..n], |_| Some(Ipv4Addr::LOCALHOST)).is_none(), "{n}");
+            assert!(dns_reply(&q[..n], |_| Some(Ipv4Addr::LOCALHOST.into())).is_none(), "{n}");
         }
     }
 

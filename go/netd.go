@@ -38,6 +38,9 @@ type Options struct {
 	// Subnet is the network of the VMs, by default 192.168.5.0/24. Its address
 	// 2 is the host, 3 the DNS server, and VMs begin at 15.
 	Subnet string
+	// Subnet6 is their IPv6 network, by default fd6e:6574:6400::/64, or "none".
+	// VMs pick their own addresses; 2 is the host, and 3 the DNS server.
+	Subnet6 string
 	// Resolver is where DNS queries of VMs go, by default to the first
 	// nameserver of the host.
 	Resolver netip.AddrPort
@@ -64,6 +67,9 @@ func (o Options) Args() []string {
 	var a []string
 	if o.Subnet != "" {
 		a = append(a, "--subnet", o.Subnet)
+	}
+	if o.Subnet6 != "" {
+		a = append(a, "--subnet6", o.Subnet6)
 	}
 	if o.Resolver.IsValid() {
 		a = append(a, "--dns", o.Resolver.String())
@@ -119,9 +125,11 @@ type VM struct {
 
 // Forward is an address of the host that leads to a port of a VM.
 type Forward struct {
-	Host netip.AddrPort `json:"host"`
-	VM   string         `json:"vm"`
-	Port uint16         `json:"port"`
+	// Proto is "udp", or "" for TCP.
+	Proto string         `json:"proto,omitempty"`
+	Host  netip.AddrPort `json:"host"`
+	VM    string         `json:"vm"`
+	Port  uint16         `json:"port"`
 }
 
 // Info is how a network was set up.
@@ -132,6 +140,10 @@ type Info struct {
 	Subnet   netip.Prefix `json:"subnet"`
 	Gateway  netip.Addr   `json:"gateway"`
 	DNS      netip.Addr   `json:"dns"`
+	// These are not valid without IPv6.
+	Subnet6  netip.Prefix `json:"subnet6"`
+	Gateway6 netip.Addr   `json:"gateway6"`
+	DNS6     netip.Addr   `json:"dns6"`
 	MTU      int          `json:"mtu"`
 }
 
@@ -353,14 +365,29 @@ func (n *Network) VMs() (list []VM, err error) {
 // go to a port of a VM. The result is that address; the host picks the port if
 // it is 0.
 func (n *Network) Forward(host, vm string, port uint16) (netip.AddrPort, error) {
+	return n.forward("", host, vm, port)
+}
+
+// ForwardUDP does the same for datagrams, and leads the answers back.
+func (n *Network) ForwardUDP(host, vm string, port uint16) (netip.AddrPort, error) {
+	return n.forward("udp", host, vm, port)
+}
+
+func (n *Network) forward(proto, host, vm string, port uint16) (netip.AddrPort, error) {
 	var f Forward
-	_, err := n.ask(context.Background(), request{Cmd: "forward_add", Host: host, VM: &vm, Port: port}, nil, &f)
+	_, err := n.ask(context.Background(), request{Cmd: "forward_add", Proto: proto, Host: host, VM: &vm, Port: port}, nil, &f)
 	return f.Host, err
 }
 
-// Unforward ends that. Connections that were made stay.
+// Unforward ends what Forward has begun. Connections that were made stay.
 func (n *Network) Unforward(host string) error {
 	_, err := n.ask(context.Background(), request{Cmd: "forward_remove", Host: host}, nil, nil)
+	return err
+}
+
+// UnforwardUDP ends what ForwardUDP has begun.
+func (n *Network) UnforwardUDP(host string) error {
+	_, err := n.ask(context.Background(), request{Cmd: "forward_remove", Proto: "udp", Host: host}, nil, nil)
 	return err
 }
 
@@ -425,6 +452,7 @@ type request struct {
 	Path    string  `json:"path,omitempty"`
 	Once    bool    `json:"once,omitempty"`
 	VM      *string `json:"vm,omitempty"`
+	Proto   string  `json:"proto,omitempty"`
 	Host    string  `json:"host,omitempty"`
 	Port    uint16  `json:"port,omitempty"`
 	Timeout int64   `json:"timeout_ms,omitempty"`

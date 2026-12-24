@@ -2,7 +2,7 @@
 //! sockets, waking a thread that does, and a few socket calls.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -352,6 +352,30 @@ pub(crate) fn so_error(fd: RawFd) -> i32 {
         return errno();
     }
     e
+}
+
+/// A socket for pings to one address, which needs no privileges where the
+/// system allows it: macOS, and Linux within net.ipv4.ping_group_range.
+pub(crate) fn ping_socket(dst: SocketAddr) -> io::Result<UdpSocket> {
+    let (dom, proto) = if dst.is_ipv4() { (libc::AF_INET, libc::IPPROTO_ICMP) } else { (libc::AF_INET6, libc::IPPROTO_ICMPV6) };
+    let fd = owned(unsafe { libc::socket(dom, libc::SOCK_DGRAM, proto) })?;
+    cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    set_nonblocking(fd.as_raw_fd())?;
+    let s = UdpSocket::from(fd);
+    s.connect(dst)?;
+    Ok(s)
+}
+
+/// The ICMP message that such a socket got, if it is for the pings with the
+/// number `id`. Linux chooses that itself, and only delivers what fits.
+pub(crate) fn ping_reply(mut p: &mut [u8], ip4: bool, id: u16) -> Option<&mut [u8]> {
+    if ip4 && cfg!(target_vendor = "apple") {
+        // The IP header comes along.
+        let hlen = usize::from(p.first()? & 15) * 4;
+        p = p.get_mut(hlen..)?;
+    }
+    let ours = cfg!(target_os = "linux") || p.get(4..6)? == id.to_be_bytes();
+    (p.len() >= 8 && ours).then_some(p)
 }
 
 /// Starts a non-blocking TCP connect. Returns the socket and whether the

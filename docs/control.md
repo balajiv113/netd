@@ -16,6 +16,7 @@ export NETD_CONTROL=/tmp/netd.sock
 
 netd vm add web --path /tmp/web.sock --mac 52:54:00:00:00:01
 netd forward add 127.0.0.1:8080 web:80
+netd forward add 127.0.0.1:5353/udp web:53
 netd wait web:80
 netd vm list
 ```
@@ -40,13 +41,13 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 
 | `cmd` | Fields | Result |
 |---|---|---|
-| `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu` |
+| `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu`, and with IPv6 `subnet6`, `gateway6`, `dns6` |
 | `control` | | null, and a descriptor: another connection for requests |
 | `vm_add` | `name`, `mac`, `ip`, `link`, `path`, `once`, all optional | the VM |
 | `vm_remove` | `vm` | null |
 | `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected` |
-| `forward_add` | `host`, `vm`, `port` | `host`, `vm`, `port` |
-| `forward_remove` | `host` | null |
+| `forward_add` | `proto`, `host`, `vm`, `port` | the same |
+| `forward_remove` | `proto`, `host` | null |
 | `forward_list` | | a list of forwards |
 | `dns_add` | `name`, `ip` | null |
 | `dns_remove` | `name` | null |
@@ -58,6 +59,8 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
   take the first VM.
 * `host` is an address of the host like `127.0.0.1:8080`. With port 0 the host
   picks one, and the result has it.
+* `proto` is `tcp`, also if it is missing, or `udp`. Results have it for UDP only.
+* `ip` of `dns_add` can be an IPv6 address.
 * `timeout_ms` is 10000 by default. `wait_port` also waits for a VM that has not
   been added yet.
 * `protocol` is 1. It changes only if existing requests change. Unknown commands

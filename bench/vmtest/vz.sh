@@ -54,6 +54,9 @@ trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
   pkill -P $$ ) & PIDS+=($!)
 python3 -B "$ROOT/bench/vmtest/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
+"$N/nbench" server [::1]:7000 >"$W/nb6.log" 2>&1 & PIDS+=($!)
+# Another address of the host than the loopback.
+PING=$(ipconfig getifaddr "$(route -n get 192.0.2.1 2>/dev/null | sed -n 's/.*interface: //p')" 2>/dev/null || true)
 sleep 0.5
 host() { echo "VZ: host $*"; }
 if [ -z "${NO_HOST:-}" ]; then
@@ -69,7 +72,7 @@ if [ -z "$TOGETHER" ]; then
   NETD_STATS=1 "${NETD:-$N/netd}" "${OPTIONS[@]}" >"$W/netd.log" 2>&1 & PIDS+=($!)
   for _ in $(seq 50); do [ -S "$W/a.sock" ] && [ -S "$W/b.sock" ] && break; sleep 0.1; done
 fi
-cmdline() { echo "rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}"; }
+cmdline() { echo "rdinit=/init quiet tool=nbench role=$1 secs=$SECS blob=$SUM${PING:+ ping=$PING}${ROUNDS:+ rounds=$ROUNDS}${APPEND:+ $APPEND}"; }
 guest() { # role mac
   local args dev=
   args=$(cmdline "$1")
@@ -103,7 +106,7 @@ done
 # if that is the one for both.
 if grep -q DONE "$W/a.log"; then
   export NETD_CONTROL=$W/control.sock
-  python3 -I -B - "$N/netd" >> "$W/fwd.txt" 2>&1 <<'EOS' || echo "VZ: FAIL control" >> "$W/fwd.txt"
+  python3 -I -B - "$N/netd" "$ROOT/bench/vmtest/udp.py" >> "$W/fwd.txt" 2>&1 <<'EOS' || echo "VZ: FAIL control" >> "$W/fwd.txt"
 import socket, subprocess, sys
 def netd(*args, ok=True):
     r = subprocess.run([sys.argv[1], *args], capture_output=True, text=True, timeout=30)
@@ -126,6 +129,9 @@ for _ in range(2):
     old.sendall(b"y")  # still there
     assert old.recv(9) == b"y"
 netd("forward", "remove", "127.0.0.1:15303", ok=False)
+netd("forward", "add", "127.0.0.1:15303/udp", "vm2:7000")
+subprocess.run([sys.executable, sys.argv[2], "15303"], check=True, timeout=60)
+netd("forward", "remove", "127.0.0.1:15303/udp")
 c = subprocess.run([sys.argv[1], "connect", "vm2:7000"], input=b"R\0\0\0\1z", capture_output=True, timeout=30)
 assert c.stdout == b"z", c
 netd("vm", "remove", "vm2")

@@ -9,7 +9,7 @@ guest, no changes to the hypervisor.
 </picture>
 
 * **One netd, many VMs.** Every VM reaches the host, the internet and the other
-  VMs, whatever hypervisor each one uses.
+  VMs, whatever hypervisor each one uses, over TCP, UDP and ping, IPv4 and IPv6.
 * **Shared memory where possible**: netd moves data straight between the VM's
   memory and the host's sockets. More in [how it works](docs/design.md).
 
@@ -59,20 +59,34 @@ connections.
 
 | | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
 |---|---|---|---|---|---|---|
-| **QEMU, netd** `--vhost-user-net` | **27.6** (98 %) | **45.8** (40 %) | **23.7** (83 %) | **49.6** (45 %) | **51** | **5221** |
+| **QEMU, netd** `--vhost-user-net` | **48.9** (110 %) | **67.3** (49 %) | **48.8** (111 %) | **65.4** (44 %) | **27** | **8720** |
 | QEMU, tap + vhost-net (needs root) | 16.6 (75 %) | 19.5 (45 %) | 18.0 (81 %) | 15.1 (35 %) | 119 | 1913 |
 | QEMU, passt, vhost-user | 5.3 (24 %) | 10.2 (23 %) | 13.8 (63 %) | 7.8 (18 %) | 209 | 1348 |
 | QEMU, passt | 6.4 (29 %) | 7.2 (17 %) | 6.1 (28 %) | 5.7 (13 %) | 351 | 970 |
 | QEMU, gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 | 43 |
 | QEMU, slirp | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 | 929 |
 
+With 4 connections, netd reaches 40 to 50 % of a loopback that has all 4 CPUs of
+the host, and more is not to be expected: the VM has only 2 of them, and data is
+copied three times on its way instead of twice. On equal terms, with the loopback
+limited to 2 CPUs too, netd has 86 to 133 % of it:
+
+| AMD EPYC 7763 | up, 1 | up, 4 | down, 1 | down, 4 |
+|---|---|---|---|---|
+| **QEMU, netd** | **18.4** | **36.6** | **28.5** | **36.7** |
+| _loopback, 2 CPUs like the VM_ | _21.4_ (86 %) | _40.2_ (91 %) | _21.4_ (133 %) | _41.6_ (88 %) |
+| _loopback, all 4 CPUs_ | _34.9_ (53 %) | _82.9_ (44 %) | _34.7_ (82 %) | _81.5_ (45 %) |
+
+In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
+
 <details><summary>How this was measured</summary>
 
 * VMs with 2 CPUs. macOS: medians of three rounds with `bench/compare_mac.py`;
   VM to VM: single runs of `bench/vmtest/vz.sh`. Readings:
   [`macos-m1.json`](bench/baseline/macos-m1.json).
-* Linux: `bench/run.py` on GitHub's 4-CPU runners. netd ran on another machine
-  than the others, so compare the percentages. Readings of the others:
+* Linux: GitHub's 4-CPU runners, whose processors differ. netd ran on another one
+  (AMD EPYC 9V45) than the others, so compare the percentages. Speeds of netd are
+  from `bench.yml`, latency and connections from `ci.yml`. Readings of the others:
   [`linux-kvm.json`](bench/baseline/linux-kvm.json).
 * gvproxy is [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock)
   0.9.1. Its connection test stalls for about a minute.
@@ -125,6 +139,7 @@ config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCust
 
 ```go
 host, err := n.Forward("127.0.0.1:8080", "web", 80)
+host, err = n.ForwardUDP("127.0.0.1:5353", "web", 53)
 err = n.WaitPort(ctx, "web", 22)
 conn, err := n.Dial(ctx, "web", 22)    // without a port on the host
 ```
@@ -200,6 +215,7 @@ export NETD_CONTROL=/tmp/netd.sock
 netd vm add web --path /tmp/web.sock     # a socket for one more VM, by default for QEMU
 netd vm list
 netd forward add 127.0.0.1:8080 web:80
+netd forward add 127.0.0.1:5353/udp web:53
 netd dns add db.internal 192.168.5.16    # a name that VMs can look up
 netd wait web:80                         # until the VM accepts connections
 netd vm remove web
@@ -214,7 +230,8 @@ netd vm remove web
 
 All commands and the JSON: [controlling netd](docs/control.md).
 
-To have forwards from the start, use `--forward 127.0.0.1:8080=192.168.5.16:80`.
+To have forwards from the start, use `--forward 127.0.0.1:8080=192.168.5.16:80`, or
+`127.0.0.1:5353/udp=...` for UDP.
 
 ### Addresses
 
@@ -223,8 +240,9 @@ To have forwards from the start, use `--forward 127.0.0.1:8080=192.168.5.16:80`.
 | 192.168.5.15, .16, .17, ... | VM 1, 2, 3, ... in the order of the options, over DHCP |
 | 192.168.5.2 | the host |
 | 192.168.5.3 | DNS |
+| fd6e:6574:6400::/64 | IPv6: VMs pick their own addresses, `::2` is the host, `::3` DNS |
 
-`--subnet` picks another network, and `--leases FILE` keeps the address of every
+`--subnet` and `--subnet6` pick other networks, `--subnet6 none` does without IPv6, and `--leases FILE` keeps the address of every
 VM that is added with its MAC address.
 
 `netd --help` lists all options. Limits: [how it works](docs/design.md#limits).

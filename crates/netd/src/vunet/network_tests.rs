@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::wire::{self, ACK, ETH, IP4, PSH, RST, SYN, TCP, UDP};
 use super::{OUR_MAC, *};
 use crate::control::{Client, Request};
-use crate::{Link, Mac, Network, NewVm, Options};
+use crate::{Link, Mac, Network, NewVm, Options, Proto};
 
 const SOON: Duration = Duration::from_secs(10);
 
@@ -34,6 +34,16 @@ impl Tiny {
 
     /// None at the end.
     fn recv(&self) -> Option<Vec<u8>> {
+        loop {
+            let f = self.recv_any()?;
+            if wire::be16(&f, 12) != wire::ETHERTYPE_IP6 {
+                return Some(f);
+            }
+        }
+    }
+
+    /// With what netd says about IPv6 by itself.
+    fn recv_any(&self) -> Option<Vec<u8>> {
         let mut len = [0; 4];
         match (&self.s).read_exact(&mut len) {
             Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => return None,
@@ -236,8 +246,8 @@ fn connects_to_ports_of_guests() {
     served.join().unwrap();
 
     // The host picks the port; it is free once the VM is removed.
-    let host = net.forward("127.0.0.1:0".parse().unwrap(), "a", 22).unwrap();
-    assert_eq!(net.forwards(), [crate::Forward { host, vm: "a".into(), port: 22 }]);
+    let host = net.forward(Proto::Tcp, "127.0.0.1:0".parse().unwrap(), "a", 22).unwrap();
+    assert_eq!(net.forwards(), [crate::Forward { proto: Proto::Tcp, host, vm: "a".into(), port: 22 }]);
     echo(TcpStream::connect(host).unwrap());
     net.remove_vm("a").unwrap();
     assert!(TcpStream::connect(host).is_err() && net.forwards().is_empty());
@@ -250,13 +260,31 @@ fn connects_to_ports_of_guests() {
 }
 
 #[test]
+fn ipv6_can_be_chosen() {
+    let first = |subnet6| {
+        let net = Network::start(Options { subnet6, ..Options::default() }).unwrap();
+        let (_vm, t) = plugged(&net, "a", 1);
+        t.send(&wire::arp_request((t.mac, Ipv4Addr::new(192, 168, 5, 15)), Ipv4Addr::new(192, 168, 5, 2)));
+        (net.info(), t.recv_any().unwrap())
+    };
+    let (info, f) = first(Some("fd00:1::/64".parse().unwrap()));
+    assert_eq!((info.subnet6.as_deref(), info.gateway6), (Some("fd00:1::/64"), "fd00:1::2".parse().ok()));
+    assert_eq!((wire::be16(&f, 12), f[ETH + 40]), (wire::ETHERTYPE_IP6, 134));
+    let (info, f) = first(None);
+    assert_eq!((info.subnet6, wire::be16(&f, 12)), (None, wire::ETHERTYPE_ARP));
+    for bad in ["fd00::1/64", "fd00::/48", "fe80::/64", "::/64", "192.168.5.0/24"] {
+        assert!(bad.parse::<crate::Subnet6>().is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn answers_names_and_guards_the_host() {
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = web.local_addr().unwrap().port();
     for access in [true, false] {
         let net = Network::start(Options { host_access: access, ..Options::default() }).unwrap();
-        net.add_name("Host.Lima.Internal.", Ipv4Addr::new(192, 168, 5, 2)).unwrap();
-        assert!(net.add_name("a..b", Ipv4Addr::LOCALHOST).is_err() && net.remove_name("other").is_err());
+        net.add_name("Host.Lima.Internal.", Ipv4Addr::new(192, 168, 5, 2).into()).unwrap();
+        assert!(net.add_name("a..b", Ipv4Addr::LOCALHOST.into()).is_err() && net.remove_name("other").is_err());
         let (vm, t) = plugged(&net, "a", 1);
         let q = b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0\x04host\x04lima\x08internal\0\0\x01\0\x01";
         t.send(&wire::udp_frame((OUR_MAC, t.mac), (vm.ip, 999), (Ipv4Addr::new(192, 168, 5, 3), 53), q));

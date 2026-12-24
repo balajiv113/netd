@@ -13,7 +13,21 @@ use std::process::exit;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Sends datagrams back.
+fn echo_datagrams(addr: &str) {
+    let Ok(s) = std::net::UdpSocket::bind(addr) else { return };
+    std::thread::spawn(move || {
+        let mut b = vec![0u8; 65536];
+        loop {
+            if let Ok((n, from)) = s.recv_from(&mut b) {
+                let _ = s.send_to(&b[..n], from);
+            }
+        }
+    });
+}
+
 fn serve(addr: &str) {
+    echo_datagrams(addr);
     let l = TcpListener::bind(addr).unwrap_or_else(|e| {
         eprintln!("nbench: bind {addr}: {e}");
         exit(1)
