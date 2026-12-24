@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-// What both processes have to agree on; see crates/netd/src/vunet/vz.rs.
+// What both processes have to agree on; see crates/netd/src/engine/vz.rs.
 #define NETD_VZ_MAGIC "netdvz02"
 #define NETD_VZ_QUEUE 256   // descriptors per queue
 #define NETD_VZ_PARTS 64    // per packet

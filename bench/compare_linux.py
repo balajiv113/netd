@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares networks for QEMU on Linux with KVM, in a few minutes.
 
-  bench/vmtest/vmtest.sh   # once, for the guest's kernel
+  bench/vmtest/fetch.sh    # once, for the guest's kernel
   python3 bench/compare_linux.py [--rounds 2] [--secs 2] [--out FILE.json] [CONTENDER...]
 
 The guest is that of bench/vmtest/netvm.sh, with 2 CPUs. Tests are those of

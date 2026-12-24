@@ -12,8 +12,7 @@ extern "C" {
 #endif
 
 // Starts netd on threads of its own; once per program. `options` are those of
-// the netd program for guests without an agent, one per line, the value after
-// the first space:
+// the netd program, one per line, the value after the first space:
 //   --net-vz /tmp/a.sock
 //   --net-dgram /tmp/b.sock
 //   --forward 127.0.0.1:8080=192.168.5.16:80

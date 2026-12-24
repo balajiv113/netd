@@ -6,7 +6,7 @@
 #   go/build.sh --check  whether they were built from the sources as they are
 set -euo pipefail
 cd "$(dirname "$0")/.."
-sources() { git ls-files Cargo.lock Cargo.toml crates/netd crates/netd-common hooks/vz go/build.sh | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-64; }
+sources() { git ls-files Cargo.lock Cargo.toml crates/netd hooks/vz go/build.sh | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-64; }
 if [ "${1:-}" = --check ]; then
   [ "$(sources)" = "$(cat go/bin/SOURCES)" ] || { echo "go/bin is older than netd: run go/build.sh"; exit 1; }
   exit

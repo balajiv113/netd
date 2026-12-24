@@ -1,11 +1,11 @@
 #!/bin/bash
-# Boots two guests on `netd --vhost-user-net` (no agent, no root) and tests
+# Boots two guests on `netd --vhost-user-net` (no root) and tests
 # DHCP, DNS, UDP, TCP in both directions with integrity checks, IPv6, pings,
 # port forwards, and guest-to-guest traffic. Works without KVM (slowly).
 #   bench/vmtest/netvm.sh
 # Needs: qemu-system-$(uname -m), iperf3, cpio, gzip, python3, and a readable
 # KERNEL with built-in virtio-net plus a static BUSYBOX. By default those that
-# vmtest.sh downloads (x86) are used.
+# fetch.sh downloads (x86) are used.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 C=${VMTEST_CACHE:-$HOME/.cache/netd-vmtest}/x
@@ -14,7 +14,7 @@ BUSYBOX=${BUSYBOX:-$C/usr/bin/busybox}
 SECS=${SECS:-3}
 QUEUES=${QUEUES:-2} # queue pairs per guest
 LINK=${LINK:-vhost} # or stream: frames over a socket, as on hosts without vhost-user
-[ -r "$KERNEL" ] && [ -x "$BUSYBOX" ] || { echo "no KERNEL or BUSYBOX; run bench/vmtest/vmtest.sh first" >&2; exit 1; }
+[ -r "$KERNEL" ] && [ -x "$BUSYBOX" ] || { echo "no KERNEL or BUSYBOX; run bench/vmtest/fetch.sh first" >&2; exit 1; }
 [ -n "${NO_BUILD:-}" ] || cargo build --release -q --manifest-path "$ROOT/Cargo.toml"
 N=${CARGO_TARGET_DIR:-$ROOT/target}/release
 ulimit -n "$(ulimit -Hn)"

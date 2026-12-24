@@ -137,7 +137,7 @@ pub fn answer(net: &Network, request: &str, fds: &mut VecDeque<OwnedFd>) -> (Str
 
 /// Takes commands on a socket of that name, which only this user can use.
 pub fn listen(net: &Network, path: &str) -> io::Result<()> {
-    crate::vunet::remove_socket(path);
+    crate::engine::remove_socket(path);
     let l = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let net = net.clone();

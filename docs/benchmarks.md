@@ -122,7 +122,7 @@ varies a lot between them:
 
 With 4 connections, a large part of the gap is copying: these computers have two cores with
 two threads each, and data for a VM is copied three times instead of twice. The
-copies alone, without a VM or a network card (`bench/ceiling.c`), reach 51 to 75 %
+copies alone, measured without a VM or a network card, reach 51 to 75 %
 of the loopback with 4 connections, and 86 to 157 % with one.
 
 Guests whose kernel clears all memory that it allocates, as Ubuntu's does, spend more

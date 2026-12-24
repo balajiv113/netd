@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::vunet::Proto;
-use crate::vunet::{self, Attached, Listener, Names, Net6, Source, Switch, To};
+pub use crate::engine::Proto;
+use crate::engine::{self, Attached, Listener, Names, Net6, Source, Switch, To};
 
 /// A range of addresses. Its second address is the host, its third the DNS
 /// server, and guests begin at the fifteenth.
@@ -449,11 +449,11 @@ impl Network {
             guests.reserved = serde_json::from_slice(&read).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let names = Arc::new(Names::default());
-        let switch = Switch::new(vunet::Config {
+        let switch = Switch::new(engine::Config {
             gateway,
             prefix: o.subnet.prefix,
             dns: o.subnet.dns(),
-            resolver: o.resolver.unwrap_or_else(vunet::host_resolver),
+            resolver: o.resolver.unwrap_or_else(engine::host_resolver),
             net6: o.subnet6.map(|s| s.net()),
             names: names.clone(),
             aliases: aliases.clone(),
@@ -474,7 +474,7 @@ impl Network {
             subnet6: self.0.subnet6.map(|s| s.to_string()),
             gateway6: self.0.subnet6.map(|s| s.gateway()),
             dns6: self.0.subnet6.map(|s| s.dns()),
-            mtu: vunet::MTU,
+            mtu: engine::MTU,
             cpu_flags: crate::cpu::qemu_flags().map(Into::into),
         }
     }
@@ -482,10 +482,10 @@ impl Network {
     /// Adds a guest; its hypervisor can connect as soon as this returns.
     pub fn add_vm(&self, mut new: NewVm) -> Result<Vm, String> {
         let link = match new.link {
-            Link::VhostUser => vunet::Attach::Vhost,
-            Link::Stream => vunet::Attach::Stream,
-            Link::Dgram => vunet::Attach::Dgram,
-            Link::Vz => vunet::Attach::Vz,
+            Link::VhostUser => engine::Attach::Vhost,
+            Link::Stream => engine::Attach::Stream,
+            Link::Dgram => engine::Attach::Dgram,
+            Link::Vz => engine::Attach::Vz,
         };
         if matches!(new.link, Link::Dgram | Link::Vz) && !cfg!(target_os = "macos") {
             return Err(format!("{} is only supported on macOS", link.name()));

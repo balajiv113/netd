@@ -33,7 +33,7 @@ jobs:
             ~/.cargo/registry
             ~/.cache/netd-vmtest
             target
-          key: build-linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/vmtest.sh') }}
+          key: build-linux-${{ hashFiles('Cargo.lock', 'bench/vmtest/fetch.sh') }}
       - name: Build and test
         timeout-minutes: 8
         run: |
@@ -46,7 +46,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends iperf3 cpio zstd >/dev/null
-          FETCH_ONLY=1 bench/vmtest/vmtest.sh
+          bench/vmtest/fetch.sh
           mkdir guest
           cp ~/.cache/netd-vmtest/x/boot/vmlinuz-*-generic guest/kernel
           NO_BUILD=1 INITRD_OUT=guest/initrd.gz bench/vmtest/netvm.sh
@@ -62,7 +62,6 @@ jobs:
           path: |
             target/release/netd
             target/release/nbench
-            target/release/netd-agent
           retention-days: 30
 
       - name: Two VMs
@@ -71,7 +70,6 @@ jobs:
           # Afterwards: installing QEMU resets the permissions.
           sudo udevadm settle; sudo chmod 666 /dev/kvm
           export NO_BUILD=1
-          env -u KERNEL bench/vmtest/vmtest.sh >/dev/null
           # Stands in for the internet, which has no IPv6 here.
           sudo ip link add beyond type dummy
           sudo ip addr add 198.51.100.1/24 dev beyond
