@@ -74,7 +74,7 @@ varies a lot between them:
 | AMD EPYC 9V45, 9V74 | 100 to 110 % | 94 to 126 % | 40 to 49 % | 37 to 44 % |
 | Intel Xeon 6975P-C | 68 to 83 % | 87 to 90 % | 35 % | 31 % |
 | Intel Xeon 8573C, 8370C | 73 to 77 % | 90 to 93 % | 34 % | 27 % |
-| Intel Xeon 6973P-C | 60 to 75 % | 90 to 94 % | 31 % | 27 % |
+| Intel Xeon 6973P-C | 60 to 75 % | 78 to 94 % | 31 % | 27 % |
 | AMD EPYC 7763, with [`-cpu` as below](#4-qemu-on-linux) | 65 to 81 % | 73 to 88 % | 44 % | 43 % |
 | AMD EPYC 7763, plain `-cpu host` | 37 to 53 % | 72 to 84 % | 43 % | 43 % |
 
@@ -87,7 +87,12 @@ varies a lot between them:
 With 4 connections, these computers cannot do much better: they have two cores with
 two threads each, and data for a VM is copied three times instead of twice. The
 copies alone, without a VM or a network card (`bench/ceiling.c`), reach 51 to 75 %
-of the loopback with 4 connections, and 91 to 157 % with one.
+of the loopback with 4 connections, and 86 to 157 % with one.
+
+Guests whose kernel clears all memory that it allocates, as Ubuntu's does, spend more
+time on that than on copying. With `init_on_alloc=0` on the guest's command line,
+which gives up that protection, one connection on a Xeon 6973P-C went from 60 to 72 %
+up and from 78 to 95 % down.
 
 In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
 
