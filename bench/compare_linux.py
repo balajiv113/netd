@@ -162,6 +162,8 @@ def measure(name, initrd, secs, crr=True, perf=None):
         res = results(log)
         if any(res[t] is None for t in TESTS if crr or t != "crr"):
             print(f"{name}: incomplete\n" + "\n".join(f.read_text(errors="replace")[-600:] for f in w.glob("*.log")), file=sys.stderr)
+        if "detail" in append:
+            print("\n".join(f"{name} {x}" for x in log.read_text(errors="replace").splitlines() if " detail " in x), file=sys.stderr)
         if "NETD_STATS" in opts:
             print("\n".join(x for x in (w / "net.log").read_text().splitlines() if "stats" in x), file=sys.stderr)
         return res

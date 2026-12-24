@@ -58,6 +58,13 @@ if grep -q compare= /proc/cmdline; then
   for t in up1 down1 up4 down4; do
     case $T in *" $t "*) ;; *) continue ;; esac
     R=; [ ${t%?} = up ] || R=-R
+    if grep -q ' detail' /proc/cmdline; then
+      # How the speed changes, and what the guest's CPUs do meanwhile.
+      now() { grep '^cpu[0-9]' /proc/stat | cut -d' ' -f1-9; grep -E 'CPU0|virtio' /proc/interrupts | tr -s ' '; grep -E 'NET|SCHED' /proc/softirqs | tr -s ' '; grep '^ctxt' /proc/stat; }
+      iperf3 -c $G -t 6 -i 0.5 --connect-timeout 5000 -P ${t#${t%?}} $R -f m >/tmp/i & sleep 3; now >/tmp/0; sleep 2; now >/tmp/1; wait $!
+      while read -r l; do say "detail $l"; done </tmp/i
+      for f in 0 1; do while read -r l; do say "detail at $f $l"; done </tmp/$f; done
+    fi
     for i in 1 2 3; do
       r=$(iperf3 -c $G -t $S -O 1 --connect-timeout 5000 -P ${t#${t%?}} $R -f m 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
       case $r in *receiver*) break ;; esac; sleep 1
