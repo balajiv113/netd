@@ -142,7 +142,8 @@ impl Ring {
             self.used(2 + 4 * usize::from(self.size)).store(at.to_le(), Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
-        self.avail_idx() != at
+        // One that cannot be is nothing to come back for: `pop` takes nothing then.
+        (1..=self.size).contains(&self.avail_idx().wrapping_sub(at))
     }
 
     /// Takes the chain at `next`, appending its buffers to `segs`. They must
@@ -313,6 +314,7 @@ mod tests {
         let mut q = queue();
         q.0.write_obj(SIZE + 1, AVAIL + 2);
         assert!(matches!(q.1.pop(&q.0, 0, false, &mut Vec::new()), Popped::Empty));
+        assert!(!q.1.ask_for_kick(true, 0) && q.1.ask_for_kick(true, 1) && !q.1.ask_for_kick(true, SIZE + 1));
         assert_eq!(q.1.publish(u16::MAX, &[Used { head: Head(2), len: 7 }, Used { head: Head(3), len: 8 }]), 1);
         assert_eq!(q.0.read_obj::<u16>(USED + 2), 1);
         assert_eq!(q.0.read_obj::<[u32; 2]>(USED + 4 + 24), [2, 7]);

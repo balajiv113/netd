@@ -40,6 +40,11 @@ pub fn parse(kind: EtherType, b: &[u8]) -> Option<Piece> {
             (ip(12), ip(16), Protocol(b[9]), u32::from(be16(b, 4)), field, usize::from(b[0] & 15) * 4, usize::from(be16(b, 2)))
         }
         EtherType::IP6 if b.len() >= IP6 + 8 && b[0] >> 4 == 6 && b[6] == Protocol::FRAGMENT.0 => {
+            // A whole packet is looked at like any other, so one that is a piece
+            // again could go on like that until the stack is full.
+            if b[IP6] == Protocol::FRAGMENT.0 {
+                return None;
+            }
             let ip = |o: usize| <[u8; 16]>::try_from(&b[o..o + 16]).unwrap().into();
             let id = u32::from_be_bytes(b[IP6 + 4..IP6 + 8].try_into().unwrap());
             (ip(8), ip(24), Protocol(b[IP6]), id, be16(b, IP6 + 2), IP6 + 8, IP6 + usize::from(be16(b, 4)))

@@ -1,5 +1,7 @@
 //! Drives the device through real virtqueues with a scripted guest.
 
+mod hostile;
+
 use super::*;
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
@@ -140,9 +142,14 @@ impl Guest {
         }
     }
 
+    /// TX descriptors that netd still has.
+    fn tx_busy(&self) -> usize {
+        usize::from(self.avail[Queue::Tx as usize].wrapping_sub(self.tx_done as u16))
+    }
+
     /// Sends a raw frame, in a TX buffer that must be free again.
     fn send_raw(&mut self, frame: &[u8]) {
-        assert!(usize::from(self.avail[Queue::Tx as usize]) - self.tx_done < usize::from(QSIZE), "TX ring full");
+        assert!(self.tx_busy() < usize::from(QSIZE), "TX ring full");
         let id = self.avail[Queue::Tx as usize] % QSIZE;
         let at = TX_BUFS + u64::from(id) * TX_SLOT;
         let m = self.mem.clone();
@@ -220,7 +227,7 @@ impl Peer {
     fn connect(&mut self, g: &mut Guest, mss: u16) {
         let opts = tcp::syn_options(mss, self.scale.then_some(7));
         self.send(g, SYN, &opts, &[]);
-        let s = g.until(|g| g.recv().first().map(|p| p.tcp().0));
+        let s = g.until(|g| g.recv().iter().filter(|p| p.ip().proto == Protocol::TCP).map(|p| p.tcp().0).find(|s| s.dport == self.sport));
         if s.flags.has(RST) {
             self.reset = true;
             assert_eq!(s.ack, self.seq);
@@ -254,7 +261,7 @@ impl Peer {
                 }
             }
             self.send(g, ACK, &[], &[]);
-            if usize::from(g.avail[Queue::Tx as usize]) - g.tx_done > usize::from(QSIZE) / 2 {
+            if g.tx_busy() > usize::from(QSIZE) / 2 {
                 g.run();
             }
         }
