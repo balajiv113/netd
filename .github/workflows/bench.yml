@@ -109,6 +109,7 @@ jobs:
           fi
           lscpu -e
           gcc -O2 -o movsb bench/movsb.c && ./movsb
+          gcc -O2 -pthread -o ceiling bench/ceiling.c && ./ceiling
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
             python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json "${ways[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
           for f in profile-*.txt; do [ ! -e "$f" ] || { echo "== $f"; cat "$f"; }; done
