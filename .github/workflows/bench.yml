@@ -10,6 +10,16 @@ on:
       rounds:
         description: "Rounds, in which all take turns"
         default: "2"
+      linux:
+        description: "Contenders on Linux, as for compare_linux.py; empty for all, - to leave Linux out"
+        default: ""
+      mac:
+        description: "The same for the Mac and compare_mac.py"
+        default: ""
+      profile:
+        description: "Also show what the Linux host's CPUs do"
+        type: boolean
+        default: false
 
 # One at a time.
 concurrency: bench
@@ -30,6 +40,7 @@ env:
 
 jobs:
   linux:
+    if: inputs.linux != '-'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -60,15 +71,25 @@ jobs:
           make -s -C "$RUNNER_TEMP/passt" -j4 passt >/dev/null
           echo "PASST=$RUNNER_TEMP/passt/passt" >> "$GITHUB_ENV"
       - name: Compare
+        env:
+          WAYS: ${{ inputs.linux }}
+          PROFILE: ${{ inputs.profile }}
         run: |
+          read -ra ways <<< "$WAYS"
+          if [ "$PROFILE" = true ]; then
+            sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" >/dev/null
+            ways+=(--profile "$PWD/profile-")
+          fi
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
-            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json; } | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json "${ways[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          for f in profile-*.txt; do [ ! -e "$f" ] || { echo "== $f"; cat "$f"; }; done
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: linux.json
 
   mac:
+    if: inputs.mac != '-'
     runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
@@ -90,9 +111,11 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/gvproxy" https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-darwin
           chmod +x "$RUNNER_TEMP/gvproxy"; echo "GVPROXY=$RUNNER_TEMP/gvproxy" >> "$GITHUB_ENV"
       - name: Compare
+        env:
+          WAYS: ${{ inputs.mac }}
         run: |
           { echo "### Mac, $(sysctl -n machdep.cpu.brand_string)"; echo
-            python3 bench/compare_mac.py --rounds "$ROUNDS" --out mac.json; } | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 bench/compare_mac.py --rounds "$ROUNDS" --out mac.json $WAYS; } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: mac
