@@ -1,6 +1,6 @@
 # How netd works
 
-## The guest's network card (`--vhost-user-net`, `--net-*`)
+## The guest's network device (`--vhost-user-net`, `--net-*`)
 
 ```
 guest app ──TCP──▶ guest kernel ──virtio-net──▶ netd ──TCP──▶ host / internet
@@ -35,13 +35,13 @@ connection does not hold up others.
 
 ### Apple's Virtualization framework (`--net-vz`)
 
-The card in `hooks/vz` is a custom virtio device in the program that runs the
+The device in `hooks/vz` is a custom virtio device in the program that runs the
 VM. It shares the guest's memory with netd, which can be a process of its own or
 a part of the program. Uploads go to host sockets straight from the guest's
-memory. For downloads the card finds the guest's queues in its memory, and netd
+memory. For downloads the device finds the guest's queues in its memory, and netd
 fills the receive buffers itself.
 
-With netd as a process of its own, the card needs a thread, which runs at low
+With netd as a process of its own, the device needs a thread, which runs at low
 priority: Macs have few fast cores, and netd, the host's program and the guest's
 processors need them. So
 netd's own threads ask for the fast ones when a guest shares its memory; that and

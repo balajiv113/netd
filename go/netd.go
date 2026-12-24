@@ -7,10 +7,10 @@
 //	n, err := netd.Spawn(netd.Options{})
 //	defer n.Close()
 //
-//	card, err := n.NewCard(netd.VM{Name: "web"}, 2048) // card.Args are for QEMU
+//	vm, err := n.AddQEMU(netd.VM{Name: "web"}, 2048) // vm.Args are for QEMU
 //	host, err := n.Forward("127.0.0.1:8080", "web", 80)
 //
-// Virtual machines of github.com/Code-Hex/vz get their cards from the package
+// Virtual machines of github.com/Code-Hex/vz are added with AddVM of the package
 // github.com/balajiv113/netd/go/vz.
 package netd
 
@@ -100,7 +100,7 @@ const (
 	Dgram Link = "dgram"
 	// Stream is QEMU's -netdev stream, on any system.
 	Stream Link = "stream"
-	// Vz is shared memory with a card of the package vz, on macOS 27.
+	// Vz is shared memory with a device of the package vz, on macOS 27.
 	Vz Link = "vz"
 )
 
@@ -109,7 +109,7 @@ const (
 type VM struct {
 	// Name is unique. By default one is made up.
 	Name string `json:"name,omitempty"`
-	// MAC is the address of its card. A VM that comes back with the same one
+	// MAC is its Ethernet address. A VM that comes back with the same one
 	// gets the same IP address.
 	MAC string `json:"mac,omitempty"`
 	// IP is by default the next one that is free.
@@ -161,16 +161,17 @@ var ErrClosed = errors.New("netd: the network is closed")
 // Network is a running netd. All methods can be used at the same time. A VM is
 // given by its name or IP address, and "" is the first one.
 type Network struct {
-	call    Caller
-	info    Info
-	close   func() error
-	once    sync.Once
-	err     error
-	mu      sync.Mutex
-	sockets string // directory for them, once there are any
-	last    int    // the number of the last one
-	done    chan struct{}
-	end     sync.Once
+	call      Caller
+	info      Info
+	close     func() error
+	once      sync.Once
+	err       error
+	mu        sync.Mutex
+	sockets   string // directory for them, once there are any
+	inherited []qemuSocket
+	last      int // the number of the last one
+	done      chan struct{}
+	end       sync.Once
 }
 
 // Caller sends a request to netd and returns the answer, both JSON as in
@@ -297,6 +298,7 @@ func (n *Network) Close() error {
 	n.once.Do(func() {
 		n.err = n.close()
 		n.finish()
+		n.closeSockets(func(qemuSocket) bool { return true })
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if n.sockets != "" {
@@ -318,7 +320,7 @@ func (n *Network) AddVM(vm VM) (VM, error) {
 	} else if p, err := filepath.Abs(vm.Path); err == nil {
 		vm.Path = p // netd may be elsewhere
 	}
-	return n.add(vm, nil, false)
+	return n.add(vm, nil)
 }
 
 // newPath returns a name for a socket that only this user can reach.
@@ -341,9 +343,9 @@ func (n *Network) newPath() (string, error) {
 	return filepath.Join(n.sockets, strconv.Itoa(n.last)+".sock"), nil
 }
 
-// add adds a VM; with `once` it is removed when its hypervisor leaves.
-func (n *Network) add(vm VM, socket *os.File, once bool) (VM, error) {
-	r := request{Cmd: "vm_add", Name: vm.Name, MAC: vm.MAC, Link: vm.Link, Path: vm.Path, Once: once}
+// add adds a VM, whose socket is given or has a path.
+func (n *Network) add(vm VM, socket *os.File) (VM, error) {
+	r := request{Cmd: "vm_add", Name: vm.Name, MAC: vm.MAC, Link: vm.Link, Path: vm.Path}
 	if vm.IP.IsValid() {
 		r.IP = vm.IP.String()
 	}
@@ -355,6 +357,7 @@ func (n *Network) add(vm VM, socket *os.File, once bool) (VM, error) {
 // RemoveVM removes a VM, and its forwards. Its connections end.
 func (n *Network) RemoveVM(vm string) error {
 	_, err := n.ask(context.Background(), request{Cmd: "vm_remove", VM: &vm}, nil, nil)
+	n.closeRemoved()
 	return err
 }
 
@@ -453,7 +456,6 @@ type request struct {
 	IP      string  `json:"ip,omitempty"`
 	Link    Link    `json:"link,omitempty"`
 	Path    string  `json:"path,omitempty"`
-	Once    bool    `json:"once,omitempty"`
 	VM      *string `json:"vm,omitempty"`
 	Proto   string  `json:"proto,omitempty"`
 	Host    string  `json:"host,omitempty"`

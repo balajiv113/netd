@@ -13,22 +13,22 @@ import (
 // fallback serves devices through the functions of vz alone. These are what
 // the library then needs of the framework; see hooks/vz/netd_vz_core.h.
 type fallback struct {
-	newCard  func(path string, ops *[9]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
-	started  func(card unsafe.Pointer, features uint64, rx, tx uint16)
-	stopped  func(card unsafe.Pointer)
-	notified func(card unsafe.Pointer)
-	resumed  func(card unsafe.Pointer)
+	create   func(path string, ops *[9]uintptr, ctx uintptr, queue uintptr) unsafe.Pointer
+	started  func(device unsafe.Pointer, features uint64, rx, tx uint16)
+	stopped  func(device unsafe.Pointer)
+	notified func(device unsafe.Pointer)
+	resumed  func(device unsafe.Pointer)
 }
 
 func (f *fallback) register(h uintptr) {
-	purego.RegisterLibFunc(&f.newCard, h, "netd_vz_card_new")
+	purego.RegisterLibFunc(&f.create, h, "netd_vz_card_new")
 	purego.RegisterLibFunc(&f.started, h, "netd_vz_card_start")
 	purego.RegisterLibFunc(&f.stopped, h, "netd_vz_card_stop")
 	purego.RegisterLibFunc(&f.notified, h, "netd_vz_card_notified")
 	purego.RegisterLibFunc(&f.resumed, h, "netd_vz_card_resumed")
 }
 
-// served is what a card needs if it is served that way. It is used on the
+// served is what a device needs if it is served that way. It is used on the
 // device's queue only.
 type served struct {
 	native   unsafe.Pointer
@@ -40,9 +40,9 @@ type served struct {
 }
 
 var (
-	cards sync.Map // of *card, by the number that the library has for it
-	last  uintptr
-	ops   = sync.OnceValue(func() *[9]uintptr {
+	delegates sync.Map // of *delegate, by the number that the library has for it
+	last      uintptr
+	ops       = sync.OnceValue(func() *[9]uintptr {
 		// The order is that of netd_vz_ops.
 		return &[9]uintptr{
 			purego.NewCallback(next), purego.NewCallback(giveBack), purego.NewCallback(forget),
@@ -50,22 +50,22 @@ var (
 			0, purego.NewCallback(mapMemory),
 		}
 	})
-	newCards sync.Mutex
+	creating sync.Mutex
 )
 
 // serve is called on the device's queue, which the library remembers.
-func (c *card) serve() {
-	newCards.Lock()
+func (c *delegate) serve() {
+	creating.Lock()
 	last++
 	id := last
-	newCards.Unlock()
-	cards.Store(id, c)
-	c.native = c.lib.newCard(c.socket, ops(), id, 0)
+	creating.Unlock()
+	delegates.Store(id, c)
+	c.native = c.lib.create(c.socket, ops(), id, 0)
 }
 
 // The rest of vz.CustomVirtioDeviceDelegate.
 
-func (c *card) DidAcceptDriverOK(_ vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
+func (c *delegate) DidAcceptDriverOK(_ vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
 	f := d.NegotiatedFeatures()
 	c.device, c.queues = d, [2]*vz.VirtioQueue{d.QueueAtIndex(0), d.QueueAtIndex(1)}
 	if c.native == nil || f == nil || c.queues[0] == nil || c.queues[1] == nil {
@@ -74,32 +74,32 @@ func (c *card) DidAcceptDriverOK(_ vz.CustomVirtioContext, d *vz.CustomVirtioDev
 	c.lib.started(c.native, uint64(f.Subset1)<<32|uint64(f.Subset0), c.queues[0].QueueSize(), c.queues[1].QueueSize())
 }
 
-func (c *card) stop() {
+func (c *delegate) stop() {
 	if c.native != nil {
 		c.lib.stopped(c.native)
 	}
 	c.queues, c.ram, c.elements, c.free = [2]*vz.VirtioQueue{}, nil, nil, nil
 }
 
-func (c *card) WillReset(vz.CustomVirtioContext, *vz.CustomVirtioDevice) { c.stop() }
-func (c *card) WillStop(vz.CustomVirtioContext, *vz.CustomVirtioDevice)  { c.stop() }
-func (c *card) WillPause(vz.CustomVirtioContext, *vz.CustomVirtioDevice) {}
+func (c *delegate) WillReset(vz.CustomVirtioContext, *vz.CustomVirtioDevice) { c.stop() }
+func (c *delegate) WillStop(vz.CustomVirtioContext, *vz.CustomVirtioDevice)  { c.stop() }
+func (c *delegate) WillPause(vz.CustomVirtioContext, *vz.CustomVirtioDevice) {}
 
-func (c *card) WillResume(vz.CustomVirtioContext, *vz.CustomVirtioDevice) {
+func (c *delegate) WillResume(vz.CustomVirtioContext, *vz.CustomVirtioDevice) {
 	if c.native != nil {
 		c.lib.resumed(c.native)
 	}
 }
 
-func (c *card) DidReceiveNotificationForQueue(vz.CustomVirtioContext, *vz.CustomVirtioDevice, *vz.VirtioQueue) {
+func (c *delegate) DidReceiveNotificationForQueue(vz.CustomVirtioContext, *vz.CustomVirtioDevice, *vz.VirtioQueue) {
 	if c.native != nil {
 		c.lib.notified(c.native)
 	}
 }
 
-func of(id uintptr) *card {
-	c, _ := cards.Load(id)
-	return c.(*card)
+func of(id uintptr) *delegate {
+	c, _ := delegates.Load(id)
+	return c.(*delegate)
 }
 
 func truth(ok bool) uintptr {
@@ -125,7 +125,7 @@ func next(id uintptr, queue int32) uintptr {
 	return uintptr(len(c.elements))
 }
 
-func (c *card) take(element uintptr) *vz.VirtioQueueElement {
+func (c *delegate) take(element uintptr) *vz.VirtioQueueElement {
 	i := int(element) - 1
 	e := c.elements[i]
 	c.elements[i] = nil

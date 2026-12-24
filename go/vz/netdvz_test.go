@@ -59,18 +59,15 @@ func TestInThisProgram(t *testing.T) {
 		t.Error("answers without a VM")
 	}
 	// The connection to a hypervisor as a descriptor.
-	card, err := n.NewCard(netd.VM{Name: "b"}, 512)
+	b, err := n.AddQEMU(netd.VM{Name: "b"}, 512)
 	if err != nil {
 		t.Fatal(err)
 	}
-	card.Close()
-	for i := 0; ; i++ {
-		if list, err := n.VMs(); err != nil || i == 100 {
-			t.Fatal(list, err)
-		} else if len(list) == 1 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	if err := n.RemoveVM(b.Name); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := n.VMs(); err != nil || len(list) != 1 {
+		t.Fatal(list, err)
 	}
 	if err := n.Close(); err != nil {
 		t.Fatal(err)

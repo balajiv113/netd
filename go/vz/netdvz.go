@@ -1,11 +1,11 @@
 //go:build darwin
 
-// Package netdvz has network cards for virtual machines of
-// github.com/Code-Hex/vz/v4 that netd serves. They need macOS 27.
+// Package netdvz connects virtual machines of github.com/Code-Hex/vz/v4 with
+// netd. It needs macOS 27.
 //
 //	n, err := netd.Spawn(netd.Options{})
-//	card, vm, err := netdvz.NewCard(n, netd.VM{Name: "web"})
-//	config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(card))
+//	vm, err := netdvz.AddVM(n, netd.VM{Name: "web"})
+//	config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(vm.Device))
 //
 // The package needs no cgo of its own. The work is done by libnetdvz.dylib,
 // which comes along and is made by hooks/vz/build.sh. Packets do not pass
@@ -57,7 +57,7 @@ var load = sync.OnceValues(func() (*library, error) {
 	path := Library
 	if path == "" {
 		if len(dylib) == 0 {
-			return nil, errors.New("netdvz: there are no cards for vz on Intel Macs")
+			return nil, errors.New("netdvz: no support for vz on Intel Macs")
 		}
 		var err error
 		if path, err = embedded.File("libnetdvz.dylib", dylib); err != nil {
@@ -188,13 +188,18 @@ func (l *library) request(ctx context.Context, request []byte, file *os.File) ([
 	}
 }
 
-// NewCard adds a VM to a network, whichever way that runs, and returns its
-// network card; pass it to vz.WithCustomVirtioDevices. The card is for one
-// virtual machine, which can stop and start. The VM stays in the network until
-// it is removed with RemoveVM.
-func NewCard(n *netd.Network, vm netd.VM) (*vz.CustomVirtioDeviceConfiguration, netd.VM, error) {
+// VM is a VM that runs with vz.
+type VM struct {
+	netd.VM
+	// Device is for vz.WithCustomVirtioDevices, of one virtual machine.
+	Device *vz.CustomVirtioDeviceConfiguration
+}
+
+// AddVM adds a VM to a network, whichever way that runs. The VM stays in the
+// network until it is removed with RemoveVM; it can stop and be started again.
+func AddVM(n *netd.Network, vm netd.VM) (*VM, error) {
 	if vm.Link != "" && vm.Link != netd.Vz {
-		return nil, netd.VM{}, fmt.Errorf("netdvz: a card has no link %s", vm.Link)
+		return nil, fmt.Errorf("netdvz: vz has no link %s here", vm.Link)
 	}
 	vm.Link = netd.Vz
 	if vm.MAC == "" {
@@ -202,28 +207,28 @@ func NewCard(n *netd.Network, vm netd.VM) (*vz.CustomVirtioDeviceConfiguration, 
 	}
 	mac, err := net.ParseMAC(vm.MAC)
 	if err != nil {
-		return nil, netd.VM{}, fmt.Errorf("netdvz: %w", err)
+		return nil, fmt.Errorf("netdvz: %w", err)
 	}
 	if _, err := load(); err != nil {
-		return nil, netd.VM{}, err
+		return nil, err
 	}
 	added, err := n.AddVM(vm)
 	if err != nil {
-		return nil, netd.VM{}, err
+		return nil, err
 	}
-	card, err := NewDevice(added.Path, mac)
+	device, err := NewDevice(added.Path, mac)
 	if err != nil {
 		_ = n.RemoveVM(added.Name)
-		return nil, netd.VM{}, err
+		return nil, err
 	}
-	return card, added, nil
+	return &VM{VM: added, Device: device}, nil
 }
 
-// NewDevice returns a card for a socket of netd's option --net-vz, or of a VM
+// NewDevice returns a device for a socket of netd's option --net-vz, or of a VM
 // that was added with the link netd.Vz. That netd may start later, and come
 // back after a restart. Every VM needs a MAC address of its own.
 //
-// The card lives until the program ends.
+// The device lives until the program ends.
 func NewDevice(socket string, mac net.HardwareAddr) (*vz.CustomVirtioDeviceConfiguration, error) {
 	l, err := load()
 	if err != nil {
@@ -235,7 +240,7 @@ func NewDevice(socket string, mac net.HardwareAddr) (*vz.CustomVirtioDeviceConfi
 	if len(socket) == 0 || len(socket) > 103 {
 		return nil, errors.New("netdvz: the socket's path has to have 1 to 103 bytes")
 	}
-	c := &card{lib: l, socket: socket}
+	c := &delegate{lib: l, socket: socket}
 	provider, err := vz.NewCustomVirtioDeviceDelegateProvider(c)
 	if err != nil {
 		return nil, err
@@ -252,7 +257,7 @@ func NewDevice(socket string, mac net.HardwareAddr) (*vz.CustomVirtioDeviceConfi
 		f.Subset0 |= l.features()
 		return vz.WithCustomVirtioOptionalFeatures(f)(d)
 	}
-	// Two queues, of a network card (1), as PCI class 2, network, Ethernet.
+	// Two queues, of a network device (1), as PCI class 2, network, Ethernet.
 	return vz.NewCustomVirtioDeviceConfiguration(1, 2, 0, 2, features,
 		vz.WithCustomVirtioDeviceSpecificConfiguration(config), vz.WithCustomVirtioProvider(provider))
 }
@@ -277,9 +282,9 @@ func native(o any) unsafe.Pointer {
 	return v.UnsafePointer()
 }
 
-// card is the delegate of a device until the library takes it over, or for good
+// delegate is that of a device until the library takes it over, or for good
 // if that is not possible.
-type card struct {
+type delegate struct {
 	lib    *library
 	socket string
 	direct bool // expect to serve the device natively
@@ -287,7 +292,7 @@ type card struct {
 }
 
 // DidCreateDevice implements vz.CustomVirtioDeviceDelegate.
-func (c *card) DidCreateDevice(_ vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
+func (c *delegate) DidCreateDevice(_ vz.CustomVirtioContext, d *vz.CustomVirtioDevice) {
 	if p := native(d); c.direct && p != nil {
 		ok := c.lib.attach(p, c.socket)
 		runtime.KeepAlive(d)

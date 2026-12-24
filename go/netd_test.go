@@ -205,49 +205,54 @@ func TestQEMU(t *testing.T) {
 	}
 	n := spawn(t, Options{})
 	kinds := []Link{"", Stream}
+	var vms []*QEMU
 	for i, link := range kinds {
-		name := string(rune('a' + i))
+		vm, err := n.AddQEMU(VM{Name: string(rune('a' + i)), Link: link}, 512)
+		check(t, err)
+		vms = append(vms, vm)
+	}
+	// Again with the same arguments, as after a crash.
+	for range 2 {
+		runQEMU(t, n, vms, kernel, initrd)
+	}
+	for _, vm := range vms {
+		check(t, n.RemoveVM(vm.IP.String()))
+	}
+	if list, err := n.VMs(); err != nil || len(list) != 0 || len(n.inherited) != 0 {
+		t.Error("still there:", list, n.inherited, err)
+	}
+}
+
+func runQEMU(t *testing.T, n *Network, vms []*QEMU, kernel, initrd string) {
+	t.Helper()
+	for _, vm := range vms {
 		cmd := qemu(t, kernel, initrd)
-		card, err := n.NewCard(VM{Name: name, Link: link}, 512)
-		check(t, err)
-		cmd.Args = append(cmd.Args, card.Args(3)...)
-		cmd.ExtraFiles = card.Files
-		err = cmd.Start()
-		card.Close()
-		check(t, err)
-		vm := card.VM
-		ended := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(ended) }()
+		cmd.Args = append(cmd.Args, vm.Args...)
+		check(t, cmd.Start())
 		defer func() {
 			_ = cmd.Process.Kill()
-			<-ended
-			for range 100 {
-				if list, err := n.VMs(); err == nil && !slices.ContainsFunc(list, func(v VM) bool { return v.Name == vm.Name }) {
-					return
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			t.Errorf("%s is still there", vm.Name)
+			_ = cmd.Wait()
 		}()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	for i := range kinds {
-		name := string(rune('a' + i))
-		check(t, n.WaitPort(ctx, name, 7000))
-		c, err := n.Dial(ctx, name, 7000)
+	for _, vm := range vms {
+		check(t, n.WaitPort(ctx, vm.Name, 7000))
+		c, err := n.Dial(ctx, vm.Name, 7000)
 		check(t, err)
 		echo(t, c)
-		host, err := n.Forward("127.0.0.1:0", name, 7000)
+		host, err := n.Forward("127.0.0.1:0", vm.Name, 7000)
 		check(t, err)
 		c, err = net.Dial("tcp", host.String())
 		check(t, err)
 		echo(t, c)
-		host, err = n.ForwardUDP("127.0.0.1:0", name, 7000)
+		udp, err := n.ForwardUDP("127.0.0.1:0", vm.Name, 7000)
 		check(t, err)
-		c, err = net.Dial("udp", host.String())
+		c, err = net.Dial("udp", udp.String())
 		check(t, err)
 		echoUDP(t, c)
+		check(t, n.Unforward(host.String()))
+		check(t, n.UnforwardUDP(udp.String()))
 	}
 }
 

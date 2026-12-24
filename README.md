@@ -138,12 +138,8 @@ defer n.Close()
 system, and your program starts QEMU:
 
 ```go
-card, err := n.NewCard(netd.VM{Name: "web"}, 2048)   // 2048: the same as -m
-
-cmd := exec.Command("qemu-system-x86_64", append(args, card.Args(3)...)...)
-cmd.ExtraFiles = card.Files                          // needed on macOS, none on Linux
-err = cmd.Start()
-card.Close()                                         // the VM is removed when QEMU ends
+vm, err := n.AddQEMU(netd.VM{Name: "web"}, 2048)     // 2048: the same as -m
+cmd := exec.Command("qemu-system-x86_64", append(args, vm.Args...)...)
 ```
 
 With KVM, use `"-cpu", "host"+n.Info().CPUFlags`: it is faster on some AMD processors.
@@ -153,9 +149,11 @@ With KVM, use `"-cpu", "host"+n.Info().CPUFlags`: it is faster on some AMD proce
 ```go
 import netdvz "github.com/balajiv113/netd/go/vz"
 
-card, vm, err := netdvz.NewCard(n, netd.VM{Name: "web"})
-config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(card))
+vm, err := netdvz.AddVM(n, netd.VM{Name: "web"})
+config, err := vz.NewVirtualMachineConfiguration(boot, cpus, memory, vz.WithCustomVirtioDevices(vm.Device))
 ```
+
+Either VM stays until `n.RemoveVM("web")`, and can be stopped and started again.
 
 **Then**, for either:
 
@@ -181,8 +179,8 @@ the bridging header.
 ```swift
 if let e = netd_start("--net-vz /tmp/vm1.sock\n--net-vz /tmp/vm2.sock") { fatalError(String(cString: e)) }
 
-let card = netd_vz_device_create("/tmp/vm1.sock", mac1)!   // mac1: [UInt8]
-config1.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(card).takeRetainedValue()]
+let device = netd_vz_device_create("/tmp/vm1.sock", mac1)!   // mac1: [UInt8]
+config1.customVirtioDevices = [Unmanaged<VZCustomVirtioDeviceConfiguration>.fromOpaque(device).takeRetainedValue()]
 ```
 
 * netd as its own process: leave out `netd_start` and `libnetd.a`.

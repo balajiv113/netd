@@ -41,9 +41,9 @@ func check(err error) {
 	}
 }
 
-func boot(card *vz.CustomVirtioDeviceConfiguration, cmdline, console string) *vz.VirtualMachine {
+func boot(device *vz.CustomVirtioDeviceConfiguration, cmdline, console string) *vz.VirtualMachine {
 	loader := must(vz.NewLinuxBootLoader(os.Args[1], vz.WithCommandLine(cmdline), vz.WithInitrd(os.Args[2])))
-	config := must(vz.NewVirtualMachineConfiguration(loader, 2, 1<<30, vz.WithCustomVirtioDevices(card)))
+	config := must(vz.NewVirtualMachineConfiguration(loader, 2, 1<<30, vz.WithCustomVirtioDevices(device)))
 	out := os.Stdout
 	if console != "-" {
 		out = must(os.Create(console))
@@ -82,10 +82,10 @@ func main() {
 	for a := args[2:]; len(a) > 0; a = a[5:] {
 		cmdline, mac, socket, console := a[0], a[1], a[2], a[4]
 		if n != nil {
-			card, vm, err := netdvz.NewCard(n, netd.VM{MAC: mac, Path: socket})
+			vm, err := netdvz.AddVM(n, netd.VM{MAC: mac, Path: socket})
 			check(err)
 			log.Printf("%s has the address %s", vm.Name, vm.IP)
-			vms = append(vms, boot(card, cmdline, console))
+			vms = append(vms, boot(vm.Device, cmdline, console))
 		} else {
 			vms = append(vms, boot(must(netdvz.NewDevice(socket, must(net.ParseMAC(mac)))), cmdline, console))
 		}
