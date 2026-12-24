@@ -53,10 +53,35 @@ itself.
 * With vz the MTU makes no difference to netd: guests hand over up to 64 KB at once either way.
   A QEMU socket on macOS carries single packets, so there the MTU decides.
 * VMs with `vzNAT` cannot reach each other.
-* Pings between VMs vary with netd: 661 µs in another run.
+* Pings vary between runs: with netd 661 to 915 µs between VMs. More under Latency below.
 * vmnet is `socket_vmnet` 1.2.2 without root, connected with Lima's `socket:` setting.
 
-The Mac's loopback without any VM traffic, Gbit/s, while such a network exists:
+### Latency
+
+Round trips in µs with vz: medians of 4 (netd) and 2 (`user-v2`) runs of ping, and of 3 runs
+of the rest. TCP sends 100 bytes and waits for them to come back.
+
+| | netd, VM to VM | `user-v2`, VM to VM | netd, VM to Mac | `user-v2`, VM to Mac |
+|---|---|---|---|---|
+| **ping while iperf3 runs between the VMs** | **325** | 6777 | | |
+| TCP, one after another | 138 | **119** | 248 | 249 |
+| TCP, every 10 ms | 1385 | **857** | 2067 | 1936 |
+| ping, every 2 ms | 171 | **91** | 89 | **47** |
+| ping, every 10 ms | 902 | **617** | 595 | **362** |
+| ping, every 200 ms | 1357 | **764** | 791 | **536** |
+
+* Idle, `user-v2` is faster; with traffic, netd is 20 times as fast, as nothing queues up.
+* Why netd is slower when idle: vz hands the packets of a custom device to the program that
+  started the VM, which hands them to netd, and the same on the way back. `user-v2` gets them
+  from the VM's process directly. An idle Mac needs longer for each of these wakeups.
+* Of the 900 µs at a ping every 10 ms, about 550 pass in the two guests and in vz on the way to
+  and from them, 150 in waking and running netd, and 80 in vz's interrupts to the guests. netd's
+  part in the VM's program takes 1 to 14 µs a step. Timestamps on each step, one run.
+* Tried without effect: faster cores for that part, and 500 instead of 50 µs of waiting awake.
+
+### The Mac's loopback
+
+Without any VM traffic, Gbit/s, while such a network exists:
 
 | | up, 1 | up, 4 | down, 1 | down, 4 |
 |---|---|---|---|---|

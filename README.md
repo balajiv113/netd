@@ -219,6 +219,8 @@ an M1 with vz and QEMU, and not part of Lima.
 
 The others have MTU 1500, Lima's default. With QEMU the large MTU matters: netd has 32 up and
 23 down with it, but 6 and 2 with MTU 1500, where `user-v2` has 3 and 2.
+Pings are slower with netd only while the network is idle: during a transfer between the VMs they
+take 0.3 ms, and 6.8 ms with `user-v2`.
 [All readings](docs/benchmarks.md#lima-apple-m1)
 
 **Step 1.** Build Lima with it. vz needs macOS 27.
