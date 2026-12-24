@@ -68,7 +68,7 @@ def cpu_flags():
     p = subprocess.Popen([BIN / "netd", "--control", w / "c.sock"], stderr=subprocess.DEVNULL)
     try:
         wait_for((w / "c.sock").exists)
-        r = subprocess.run([BIN / "netd", "--control", w / "c.sock", "call", '{"cmd":"info"}'], capture_output=True, text=True).stdout
+        r = subprocess.run([BIN / "netd", "call", "--control", w / "c.sock", '{"cmd":"info"}'], capture_output=True, text=True).stdout
         return json.loads(r)["ok"].get("cpu_flags", "")
     finally:
         p.terminate()

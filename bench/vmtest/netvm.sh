@@ -126,7 +126,12 @@ perf() { # name target iperf-args
     local dir=up c=1; [ "$1" = -P ] && { c=$2; shift 2; }; [ "$1" = -R ] && dir=down; [ "$1" = -u ] && return
     say "perf $n $(nbench $dir $t:7000 $S $c 2>&1)"; return
   fi
-  say "perf $n $(iperf3 -c $t -t $S -O 1 --connect-timeout 5000 "$@" 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')"
+  # On a slow computer the server may still be at the last test.
+  local r i; for i in 1 2 3 4 5; do
+    r=$(iperf3 -c $t -t $S -O 1 --connect-timeout 5000 "$@" 2>&1 | grep -E 'receiver|error' | tail -1 | tr -s ' ')
+    case $r in *busy*) sleep 1 ;; *) break ;; esac
+  done
+  say "perf $n $r"
 }
 perf up1 $G; perf down1 $G -R; perf up4 $G -P 4; perf down4 $G -P 4 -R
 perf udp $G -u -b 200M -l 1400
