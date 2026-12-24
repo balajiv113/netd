@@ -20,7 +20,8 @@ guest, no changes to the hypervisor.
 | [1. vz, macOS 27](#1-vz-on-macos-27) | **72 up, 55 down** | Apple's NAT: 71 up, 29 down | Go |
 | [2. QEMU, macOS](#2-qemu-on-macos) | **25 up, 20 down** | slirp: 3 up, 14 down | Go, command |
 | [3. QEMU, Linux](#3-qemu-on-linux) | **49 % up, 44 % down** ¹ | tap + vhost-net, as root: 45 % up, 35 % down ¹ | Go, command |
-| [4. vfkit, Lima, others](#4-others-with-a-unix-socket) | **31 up, 20 down** | gvproxy: 23 up, 11 down | command, Go |
+| [4. vfkit, others](#4-others-with-a-unix-socket) | **31 up, 20 down** | gvproxy: 23 up, 11 down | command, Go |
+| [5. Lima, macOS 27](#5-lima) | **73 up, 56 down** | `user-v2`: 3 up, 3 down | a patch for Lima |
 
 Gbit/s with 4 connections on an Apple M1; *up* is VM to host. ¹ Of the speed that the
 computer has without a VM, as the two were measured on different ones. All readings, and
@@ -196,12 +197,54 @@ netd vm add web --path /tmp/web.sock --link dgram
 |---|---|---|
 | vfkit, macOS | `dgram` | `--device virtio-net,unixSocketPath=/tmp/web.sock` |
 | `VZFileHandleNetworkDeviceAttachment` | `dgram` | connect to it, with `maximumTransmissionUnit` 65535 |
-| Lima | `stream` | `networks: [{socket: /tmp/web.sock}]` |
 | QEMU without shared memory | `stream` | `-netdev stream,id=n0,addr.type=unix,addr.path=/tmp/web.sock` |
 
-Tested with vz and QEMU; not yet with vfkit and Lima.
+Tested with vz and QEMU; not yet with vfkit.
 
 In Go: `n.AddVM(netd.VM{Name: "web", Link: netd.Dgram})`, whose result has the socket as `vm.Path`.
+
+## 5. Lima
+
+With a [patch](docs/lima-user-v2.patch), Lima's `user-v2` network is run by netd: one for
+all of its VMs, with Lima's DNS names and port forwards as before. It is a trial, tested on
+an M1 with vz and QEMU, and not part of Lima.
+
+| Lima on an M1, vz, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM | ping between VMs, µs |
+|---|---|---|---|---|---|---|
+| **netd** | **88** | **73** | **63** | **56** | **70** | **903** |
+| **netd, MTU 1500** | **89** | **75** | **65** | **57** | **70** | **915** |
+| `vzNAT` | 90 | 73 | 32 | 36 | not possible | not possible |
+| `user-v2` | 3.5 | 3.3 | 3.1 | 2.9 | 3.7 | 591 |
+| vmnet (`socket_vmnet`) | 1.0 | 1.0 | 1.3 | 1.3 | 1.2 | 735 |
+
+The others have MTU 1500, Lima's default. With QEMU the large MTU matters: netd has 32 up and
+23 down with it, but 6 and 2 with MTU 1500, where `user-v2` has 3 and 2.
+[All readings](docs/benchmarks.md#lima-apple-m1)
+
+**Step 1.** Build Lima with it. vz needs macOS 27.
+
+```sh
+git clone https://github.com/lima-vm/lima && cd lima
+git checkout ce60afa      # what the patch was made for
+curl -L https://raw.githubusercontent.com/balajiv113/netd/vhost-user-net/docs/lima-user-v2.patch | git apply
+go get github.com/balajiv113/netd/go@vhost-user-net
+make
+```
+
+**Step 2.** Start VMs in the `user-v2` network, with netd switched on.
+
+```sh
+export LIMA_NETD=1
+_output/bin/limactl start --name=web --vm-type=vz --network=lima:user-v2
+```
+
+`LIMA_NETD` counts when the network starts, which is with its first VM. Without it, Lima's own
+`user-v2` runs.
+
+* VMs without `user-v2` keep Lima's default network.
+* Names in Lima's `hostResolver.hosts` work, but not wildcards.
+* While a VM with `vzNAT` or vmnet runs, macOS' own loopback has only a third to a half of its
+  speed. That slows netd too: 53 instead of 88 Gbit/s up.
 
 ## The Go library
 

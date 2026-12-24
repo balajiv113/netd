@@ -29,6 +29,41 @@ downloads. Single uploads vary between 83 and 94 Gbit/s from run to run.
 
 In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
 
+## Lima, Apple M1
+
+Two Ubuntu VMs with 2 CPUs and 2 GB each, Lima `ce60afa` with
+[the patch](lima-user-v2.patch), iperf3 for 4 seconds, median of 3 runs. Each network ran by
+itself.
+
+| vz | MTU | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM, 1 | VM to VM, 4 | ping host µs | ping VM µs |
+|---|---|---|---|---|---|---|---|---|---|
+| **netd** | 65520 | **88.3** | **73.4** | **62.9** | **55.8** | **69.7** | **64.0** | **448** | **903** |
+| **netd** | 1500 | **89.2** | **74.9** | **64.6** | **57.1** | **69.9** | **66.1** | **403** | **915** |
+| `vzNAT` | 1500 | 90.1 | 72.9 | 31.7 | 35.7 | | | 423 | |
+| `user-v2` | 1500 | 3.5 | 3.3 | 3.1 | 2.9 | 3.7 | 3.6 | 407 | 591 |
+| vmnet | 1500 | 1.0 | 1.0 | 1.3 | 1.3 | 1.2 | 1.1 | 599 | 735 |
+
+| QEMU | MTU | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM, 1 | VM to VM, 4 | ping VM µs |
+|---|---|---|---|---|---|---|---|---|
+| **netd** | 65520 | **31.6** | **27.7** | **23.4** | **20.1** | **18.4** | **17.1** | **804** |
+| **netd** | 1500 | **5.7** | **5.5** | **2.1** | **2.1** | **2.0** | **2.0** | **762** |
+| `user-v2` | 1500 | 3.0 | 3.0 | 2.5 | 2.0 | 2.1 | 2.1 | 739 |
+| vmnet | 1500 | 1.4 | 1.4 | 1.8 | 1.6 | 1.4 | 1.4 | 707 |
+
+* With vz the MTU makes no difference to netd: guests hand over up to 64 KB at once either way.
+  A QEMU socket on macOS carries single packets, so there the MTU decides.
+* VMs with `vzNAT` cannot reach each other.
+* Pings between VMs vary with netd: 661 µs in another run.
+* vmnet is `socket_vmnet` 1.2.2 without root, connected with Lima's `socket:` setting.
+
+The Mac's loopback without any VM traffic, Gbit/s, while such a network exists:
+
+| | up, 1 | up, 4 | down, 1 | down, 4 |
+|---|---|---|---|---|
+| neither | 109 | 85 | 117 | 82 |
+| a VM with `vzNAT` | 62 | 30 | 63 | 30 |
+| `socket_vmnet` | 61 | 29 | 63 | 30 |
+
 ## Linux, KVM
 
 (Share of the host's own loopback in brackets.)

@@ -1,0 +1,427 @@
+diff --git a/cmd/limactl/usernet.go b/cmd/limactl/usernet.go
+index 8a507c5..f9b15e3 100644
+--- a/cmd/limactl/usernet.go
++++ b/cmd/limactl/usernet.go
+@@ -8,7 +8,9 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"os/signal"
++	"path/filepath"
+ 	"strconv"
++	"strings"
+ 	"syscall"
+ 
+ 	"github.com/spf13/cobra"
+@@ -85,12 +87,18 @@ func usernetAction(cmd *cobra.Command, _ []string) error {
+ 	// Environment Variables
+ 	// LIMA_USERNET_RESOLVE_IP_ADDRESS_TIMEOUT: Specifies the timeout duration for resolving IP addresses in minutes. Default is 2 minutes.
+ 
+-	return usernet.StartGVisorNetstack(ctx, &usernet.GVisorNetstackOpts{
++	opts := &usernet.GVisorNetstackOpts{
+ 		MTU:           mtu,
+ 		Endpoint:      endpoint,
+ 		QemuSocket:    qemuSocket,
+ 		FdSocket:      fdSocket,
+ 		Subnet:        subnet,
+ 		DefaultLeases: leases,
+-	})
++	}
++	netdSock := filepath.Join(filepath.Dir(endpoint), strings.Replace(filepath.Base(endpoint), "_ep.", "_netd.", 1))
++	os.RemoveAll(netdSock)
++	if os.Getenv("LIMA_NETD") != "" {
++		return usernet.StartNetd(ctx, opts, netdSock)
++	}
++	return usernet.StartGVisorNetstack(ctx, opts)
+ }
+diff --git a/pkg/cidata/cidata.go b/pkg/cidata/cidata.go
+index b8844d4..a243432 100644
+--- a/pkg/cidata/cidata.go
++++ b/pkg/cidata/cidata.go
+@@ -192,6 +192,9 @@ func templateArgs(ctx context.Context, bootScripts bool, instDir, name string, i
+ 		}
+ 		args.SlirpGateway = usernet.GatewayIP(subnet)
+ 		args.SlirpDNS = usernet.GatewayIP(subnet)
++		if sock, err := usernet.Sock(usernetName, usernet.NetdSock); err == nil && osutil.FileExists(sock) {
++			args.SlirpDNS = usernet.DNSIP(subnet)
++		}
+ 	} else {
+ 		subnet, _, err = net.ParseCIDR(networks.SlirpNetwork)
+ 		if err != nil {
+diff --git a/pkg/driver/qemu/netd.go b/pkg/driver/qemu/netd.go
+new file mode 100644
+index 0000000..14eae3a
+--- /dev/null
++++ b/pkg/driver/qemu/netd.go
+@@ -0,0 +1,31 @@
++//go:build unix
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import (
++	netd "github.com/balajiv113/netd/go"
++	"github.com/docker/go-units"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++	"github.com/lima-vm/lima/v2/pkg/limayaml"
++	"github.com/lima-vm/lima/v2/pkg/networks/usernet"
++)
++
++// netdArgs returns QEMU's options for eth0 if the user-v2 network is one of
++// netd, or nil. QEMU has to be started by this process.
++func netdArgs(name, dir string, y *limatype.LimaYAML) ([]string, error) {
++	n, err := usernet.ConnectNetd(y.Networks[limayaml.FirstUsernetIndex(y)].Lima)
++	if n == nil || err != nil {
++		return nil, err
++	}
++	memory, err := units.RAMInBytes(*y.Memory)
++	if err != nil {
++		return nil, err
++	}
++	_ = n.RemoveVM(name) // from the last start
++	vm, err := n.AddVM(netd.VM{Name: name, Hypervisor: netd.QEMU, MAC: limayaml.MACAddress(dir), MemoryMB: int(memory >> 20)})
++	return vm.Args, err
++}
+diff --git a/pkg/driver/qemu/netd_others.go b/pkg/driver/qemu/netd_others.go
+new file mode 100644
+index 0000000..78b925b
+--- /dev/null
++++ b/pkg/driver/qemu/netd_others.go
+@@ -0,0 +1,10 @@
++//go:build !unix
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import "github.com/lima-vm/lima/v2/pkg/limatype"
++
++func netdArgs(string, string, *limatype.LimaYAML) ([]string, error) { return nil, nil }
+diff --git a/pkg/driver/qemu/qemu.go b/pkg/driver/qemu/qemu.go
+index 4a6130e..fd13a48 100644
+--- a/pkg/driver/qemu/qemu.go
++++ b/pkg/driver/qemu/qemu.go
+@@ -864,7 +864,15 @@ func Cmdline(ctx context.Context, cfg Config) (exe string, args []string, err er
+ 	// Network
+ 	// Configure default usernetwork with limayaml.MACAddress(driver.Instance.Dir) for eth0 interface
+ 	firstUsernetIndex := limayaml.FirstUsernetIndex(y)
+-	if firstUsernetIndex == -1 {
++	var netdOptions []string
++	if firstUsernetIndex != -1 {
++		if netdOptions, err = netdArgs(cfg.Name, cfg.InstanceDir, y); err != nil {
++			return "", nil, err
++		}
++	}
++	if netdOptions != nil {
++		args = append(args, netdOptions...)
++	} else if firstUsernetIndex == -1 {
+ 		args = append(args, "-netdev", fmt.Sprintf("user,id=net0,net=%s,dhcpstart=%s,hostfwd=tcp:%s:%d-:22",
+ 			networks.SlirpNetwork, networks.SlirpIPAddress, cfg.SSHAddress, cfg.SSHLocalPort))
+ 	} else {
+@@ -880,7 +888,9 @@ func Cmdline(ctx context.Context, cfg Config) (exe string, args []string, err er
+ 		// https://github.com/lima-vm/lima/pull/3319/files#r1986388345
+ 		virtioNet = "virtio-net-ccw"
+ 	}
+-	args = append(args, "-device", virtioNet+",netdev=net0,mac="+limayaml.MACAddress(cfg.InstanceDir))
++	if netdOptions == nil {
++		args = append(args, "-device", virtioNet+",netdev=net0,mac="+limayaml.MACAddress(cfg.InstanceDir))
++	}
+ 
+ 	for i, nw := range y.Networks {
+ 		if nw.Lima != "" {
+diff --git a/pkg/driver/vz/netd_darwin.go b/pkg/driver/vz/netd_darwin.go
+new file mode 100644
+index 0000000..0ecea63
+--- /dev/null
++++ b/pkg/driver/vz/netd_darwin.go
+@@ -0,0 +1,36 @@
++//go:build darwin && !no_vz
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package vz
++
++import (
++	netd "github.com/balajiv113/netd/go"
++	"github.com/sirupsen/logrus"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++	"github.com/lima-vm/lima/v2/pkg/limayaml"
++	"github.com/lima-vm/lima/v2/pkg/networks/usernet"
++)
++
++// netdDevice returns the device of eth0 if the instance is in a user-v2 network
++// of netd, or nil.
++func netdDevice(inst *limatype.Instance) (*netd.Device, error) {
++	i := limayaml.FirstUsernetIndex(inst.Config)
++	if i == -1 {
++		return nil, nil
++	}
++	// It stays connected as long as this process, the VM's.
++	n, err := usernet.ConnectNetd(inst.Config.Networks[i].Lima)
++	if n == nil || err != nil {
++		return nil, err
++	}
++	_ = n.RemoveVM(inst.Name) // from the last start
++	vm, err := n.AddVM(netd.VM{Name: inst.Name, Hypervisor: netd.VZ, MAC: limayaml.MACAddress(inst.Dir)})
++	if err != nil {
++		return nil, err
++	}
++	logrus.Infof("netd has the instance as %s", vm.IP)
++	return vm.Device, nil
++}
+diff --git a/pkg/driver/vz/vm_darwin.go b/pkg/driver/vz/vm_darwin.go
+index c811f93..759db56 100644
+--- a/pkg/driver/vz/vm_darwin.go
++++ b/pkg/driver/vz/vm_darwin.go
+@@ -296,7 +296,15 @@ func startUsernet(ctx context.Context, inst *limatype.Instance) (*usernet.Client
+ }
+ 
+ func createVM(ctx context.Context, inst *limatype.Instance, retainedFDs *retainedFileDescriptors) (*vz.VirtualMachine, error) {
+-	vmConfig, err := createInitialConfig(inst)
++	device, err := netdDevice(inst)
++	if err != nil {
++		return nil, err
++	}
++	var options []vz.VirtualMachineConfigurationOption
++	if device != nil {
++		options = append(options, vz.WithCustomVirtioDevices(device))
++	}
++	vmConfig, err := createInitialConfig(inst, options...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -309,7 +317,7 @@ func createVM(ctx context.Context, inst *limatype.Instance, retainedFDs *retaine
+ 		return nil, err
+ 	}
+ 
+-	if err = attachNetwork(ctx, inst, vmConfig, retainedFDs); err != nil {
++	if err = attachNetwork(ctx, inst, vmConfig, retainedFDs, device != nil); err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -382,7 +390,7 @@ func createVMForMacInstaller(_ context.Context, inst *limatype.Instance) (*vz.Vi
+ 	return vz.NewVirtualMachine(vmConfig)
+ }
+ 
+-func createInitialConfig(inst *limatype.Instance) (*vz.VirtualMachineConfiguration, error) {
++func createInitialConfig(inst *limatype.Instance, options ...vz.VirtualMachineConfigurationOption) (*vz.VirtualMachineConfiguration, error) {
+ 	bootLoader, err := bootLoader(inst)
+ 	if err != nil {
+ 		return nil, err
+@@ -397,6 +405,7 @@ func createInitialConfig(inst *limatype.Instance) (*vz.VirtualMachineConfigurati
+ 		bootLoader,
+ 		uint(*inst.Config.CPUs),
+ 		uint64(bytes),
++		options...,
+ 	)
+ 	if err != nil {
+ 		return nil, err
+@@ -496,7 +505,7 @@ func newVirtioNetworkDeviceConfiguration(attachment vz.NetworkDeviceAttachment,
+ 	return networkConfig, nil
+ }
+ 
+-func attachNetwork(ctx context.Context, inst *limatype.Instance, vmConfig *vz.VirtualMachineConfiguration, retainedFDs *retainedFileDescriptors) error {
++func attachNetwork(ctx context.Context, inst *limatype.Instance, vmConfig *vz.VirtualMachineConfiguration, retainedFDs *retainedFileDescriptors, hasFirst bool) error {
+ 	var configurations []*vz.VirtioNetworkDeviceConfiguration
+ 
+ 	// Configure default usernetwork with limayaml.MACAddress(inst.Dir) for eth0 interface
+@@ -516,7 +525,7 @@ func attachNetwork(ctx context.Context, inst *limatype.Instance, vmConfig *vz.Vi
+ 			return err
+ 		}
+ 		configurations = append(configurations, networkConfig)
+-	} else {
++	} else if !hasFirst {
+ 		vzSock, err := usernet.Sock(inst.Config.Networks[firstUsernetIndex].Lima, usernet.FDSock)
+ 		if err != nil {
+ 			return err
+diff --git a/pkg/networks/usernet/netd.go b/pkg/networks/usernet/netd.go
+new file mode 100644
+index 0000000..7b9928b
+--- /dev/null
++++ b/pkg/networks/usernet/netd.go
+@@ -0,0 +1,157 @@
++//go:build unix
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package usernet
++
++import (
++	"context"
++	"encoding/json"
++	"net"
++	"net/http"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++
++	netd "github.com/balajiv113/netd/go"
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"github.com/sirupsen/logrus"
++)
++
++// NetdSock is where drivers reach netd, if the network is one of netd.
++const NetdSock SockType = "netd"
++
++// ConnectNetd returns the network called name if it is one of netd, or nil.
++func ConnectNetd(name string) (*netd.Network, error) {
++	sock, err := Sock(name, NetdSock)
++	if err != nil {
++		return nil, err
++	}
++	if _, err := os.Stat(sock); err != nil {
++		return nil, nil
++	}
++	return netd.Connect(sock)
++}
++
++// StartNetd is StartGVisorNetstack with netd. It answers those requests that
++// Client makes. Drivers add their VMs at the socket control.
++func StartNetd(ctx context.Context, opts *GVisorNetstackOpts, control string) error {
++	n, err := netd.Spawn(netd.Options{
++		Subnet: opts.Subnet, Control: control, Log: os.Stderr,
++		Leases: filepath.Join(filepath.Dir(control), "netd-leases.json"),
++	})
++	if err != nil {
++		return err
++	}
++	defer n.Close()
++	defer os.RemoveAll(control)
++
++	answer := func(f func(r *http.Request) (any, error)) http.HandlerFunc {
++		return func(w http.ResponseWriter, r *http.Request) {
++			res, err := f(r)
++			if err != nil {
++				logrus.WithError(err).Warnf("%s failed", r.URL.Path)
++				http.Error(w, err.Error(), http.StatusBadRequest)
++			} else if res != nil {
++				_ = json.NewEncoder(w).Encode(res)
++			}
++		}
++	}
++	mux := http.NewServeMux()
++	mux.HandleFunc("/services/dhcp/leases", answer(func(*http.Request) (any, error) {
++		vms, err := n.VMs()
++		leases := map[string]string{}
++		for _, vm := range vms {
++			leases[vm.IP.String()] = vm.MAC
++		}
++		return leases, err
++	}))
++	mux.HandleFunc("/extension/wait_port", answer(func(r *http.Request) (any, error) {
++		q := r.URL.Query()
++		port, err := strconv.ParseUint(q.Get("port"), 10, 16)
++		if err != nil {
++			return nil, err
++		}
++		seconds, err := strconv.Atoi(q.Get("timeout"))
++		if err != nil {
++			seconds = 10
++		}
++		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(seconds)*time.Second)
++		defer cancel()
++		return nil, n.WaitPort(ctx, q.Get("ip"), uint16(port))
++	}))
++	mux.HandleFunc("/services/forwarder/expose", answer(func(r *http.Request) (any, error) {
++		var e types.ExposeRequest
++		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
++			return nil, err
++		}
++		to, err := netip.ParseAddrPort(e.Remote)
++		if err != nil {
++			return nil, err
++		}
++		if e.Protocol == types.UDP {
++			_, err = n.ForwardUDP(e.Local, to.Addr().String(), to.Port())
++		} else {
++			_, err = n.Forward(e.Local, to.Addr().String(), to.Port())
++		}
++		return nil, err
++	}))
++	mux.HandleFunc("/services/forwarder/unexpose", answer(func(r *http.Request) (any, error) {
++		var e types.UnexposeRequest
++		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
++			return nil, err
++		}
++		if e.Protocol == types.UDP {
++			return nil, n.UnforwardUDP(e.Local)
++		}
++		return nil, n.Unforward(e.Local)
++	}))
++	mux.HandleFunc("/services/dns/add", answer(func(r *http.Request) (any, error) {
++		var z types.Zone
++		if err := json.NewDecoder(r.Body).Decode(&z); err != nil {
++			return nil, err
++		}
++		add := func(name string, ip net.IP) error {
++			a, ok := netip.AddrFromSlice(ip)
++			if !ok {
++				return nil
++			}
++			return n.AddName(strings.Trim(name, "."), a.Unmap())
++		}
++		for _, rec := range z.Records {
++			if err := add(rec.Name+"."+z.Name, rec.IP); err != nil {
++				return nil, err
++			}
++		}
++		// Of a zone's default only its own name; netd has no wildcards.
++		return nil, add(z.Name, z.DefaultIP)
++	}))
++
++	ln, err := net.Listen("unix", opts.Endpoint)
++	if err != nil {
++		return err
++	}
++	s := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
++	served := make(chan error, 1)
++	go func() { served <- s.Serve(ln) }()
++	defer s.Close()
++	// Start waits for this one.
++	fds, err := net.Listen("unix", opts.FdSocket)
++	if err != nil {
++		return err
++	}
++	defer fds.Close()
++	logrus.Infof("netd %s serves %s", n.Info().Version, opts.Subnet)
++	select {
++	case <-ctx.Done():
++		return nil
++	case <-n.Done():
++		return netd.ErrClosed
++	case err := <-served:
++		return err
++	}
++}
+diff --git a/pkg/networks/usernet/netd_others.go b/pkg/networks/usernet/netd_others.go
+new file mode 100644
+index 0000000..d7aea0d
+--- /dev/null
++++ b/pkg/networks/usernet/netd_others.go
+@@ -0,0 +1,17 @@
++//go:build !unix
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package usernet
++
++import (
++	"context"
++	"errors"
++)
++
++const NetdSock SockType = "netd"
++
++func StartNetd(context.Context, *GVisorNetstackOpts, string) error {
++	return errors.New("netd is not supported on this system")
++}
