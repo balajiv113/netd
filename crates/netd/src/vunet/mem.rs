@@ -102,12 +102,18 @@ impl Mem {
             if super::knob("NETD_HUGE", 0) == 1 {
                 let at = base as usize;
                 std::thread::spawn(move || {
-                    let t = std::time::Instant::now();
-                    let (mut ok, mut err) = (0, None);
-                    for i in 0..mapped / HUGE {
-                        if unsafe { libc::madvise((at + i * HUGE) as *mut _, HUGE, 25) } == 0 { ok += 1 } else { err = Some(io::Error::last_os_error()) }
+                    let mut left: Vec<usize> = (0..mapped / HUGE).collect();
+                    for _ in 0..12 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let t = std::time::Instant::now();
+                        let mut err = std::collections::BTreeMap::new();
+                        left.retain(|i| {
+                            let bad = unsafe { libc::madvise((at + i * HUGE) as *mut _, HUGE, 25) } != 0;
+                            if bad { *err.entry(io::Error::last_os_error().raw_os_error()).or_insert(0) += 1 }
+                            bad
+                        });
+                        eprintln!("netd: stats huge left {} {err:?} {:?}", left.len(), t.elapsed());
                     }
-                    eprintln!("netd: stats huge {ok}/{} {err:?} {:?}", mapped / HUGE, t.elapsed());
                 });
             }
             // SAFETY: offset < mapped.
