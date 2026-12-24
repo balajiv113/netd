@@ -38,16 +38,16 @@ connections.
 
 | | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
 |---|---|---|---|---|---|---|
-| **vz, netd by itself** | **91.8** | **57.7** | **60.6** | **54.6** | **76** | **4838** |
-| **vz, netd in the program** | **97.2** | **57.7** | **72.4** | **56.4** | **93** | **4268** |
-| vz, Apple's NAT | 92.4 | 71.5 | 28.2 | 29.2 | 73 | 3442 |
+| **vz, netd by itself** | **83.3** | **71.9** | **63.9** | **54.7** | **77** | **4836** |
+| **vz, netd in the program** | **93.3** | **67.9** | **73.6** | **56.2** | **91** | **4547** |
+| vz, Apple's NAT | 92.7 | 70.9 | 32.6 | 29.2 | 58 | 3448 |
 | vz, gvproxy, MTU 65520 | 23.3 | 23.4 | 9.5 | 11.2 | 110 | 46 |
 | vz, gvproxy (default MTU) | 3.9 | 4.0 | 1.6 | 1.4 | 108 | 45 |
-| **QEMU, netd** | **33.0** | **26.0** | **23.7** | **20.1** | **73** | **4796** |
+| **QEMU, netd** | **34.4** | **24.8** | **23.6** | **19.7** | **72** | **4736** |
 | QEMU, gvproxy, MTU 65520 | 16.8 | 16.6 | 3.5 | 3.7 | 99 | 45 |
 | QEMU, gvproxy (default MTU) | 3.4 | 3.4 | 3.0 | 2.5 | 99 | 45 |
 | QEMU, slirp (default) | 2.9 | 2.9 | 8.0 | 13.9 | 72 | 2501 |
-| _host's loopback, no VM_ | _108.6_ | _84.8_ | _116.0_ | _81.5_ | _18_ | _12683_ |
+| _host's loopback, no VM_ | _109.3_ | _84.1_ | _116.3_ | _81.7_ | _18_ | _12711_ |
 
 | VM to VM, 1 connection | |
 |---|---|
@@ -84,7 +84,7 @@ varies a lot between them:
 | Intel Xeon 6973P-C | 74 % | 66 % | 22 % | 20 % |
 | AMD EPYC 7763, with `-cpu` as below | 79 to 94 % | 28 to 36 % | 31 % | 34 % |
 
-With 4 connections, these computers cannot do much better: they have two cores with
+With 4 connections, a large part of the gap is copying: these computers have two cores with
 two threads each, and data for a VM is copied three times instead of twice. The
 copies alone, without a VM or a network card (`bench/ceiling.c`), reach 51 to 75 %
 of the loopback with 4 connections, and 86 to 157 % with one.
@@ -93,6 +93,9 @@ Guests whose kernel clears all memory that it allocates, as Ubuntu's does, spend
 time on that than on copying. With `init_on_alloc=0` on the guest's command line,
 which gives up that protection, one connection on a Xeon 6973P-C went from 60 to 72 %
 up and from 78 to 95 % down.
+
+On the M1, netd by itself has 86 % of the loopback for 4 uploads, and 67 % for 4
+downloads. Single uploads vary between 83 and 94 Gbit/s from run to run.
 
 In single runs on the Mac, one IPv6 connection had 82 to 108 % of the speed of IPv4.
 

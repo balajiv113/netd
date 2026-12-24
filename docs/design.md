@@ -43,7 +43,9 @@ fills the receive buffers itself.
 
 With netd as a process of its own, the card needs a thread, which runs at low
 priority: Macs have few fast cores, and netd, the host's program and the guest's
-processors need them. If other programs keep the fast cores busy, netd inside the
+processors need them. So
+netd's own threads ask for the fast ones when a guest shares its memory; that and
+writes of up to 1 MiB by two helper threads made four uploads a quarter faster. If other programs keep the fast cores busy, netd inside the
 program is up to twice as fast.
 
 The queues are only found if they are packed ones, as in Linux 5.0 and later.
