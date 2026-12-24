@@ -412,10 +412,6 @@ pub(crate) fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
         set_nonblocking(fd.as_raw_fd())?;
         fd
     };
-    // Experiment: segments of whole pages, before the connection is made.
-    if let (true, Some(n)) = (dst.ip().is_loopback(), std::env::var("NETD_MAXSEG").ok().and_then(|v| v.parse::<libc::c_int>().ok())) {
-        unsafe { libc::setsockopt(fd.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&n as *const libc::c_int).cast(), 4) };
-    }
     set_nodelay(fd.as_raw_fd());
     no_sigpipe(&fd);
     let r = unsafe { libc::connect(fd.as_raw_fd(), (&ss as *const libc::sockaddr_storage).cast(), len as u32) };
