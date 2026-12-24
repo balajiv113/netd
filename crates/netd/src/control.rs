@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::network::{Link, Mac, Network, NewVm, Proto};
-use crate::os;
+use crate::system as os;
 
 /// The version of what is below. Additions do not change it.
 pub const PROTOCOL: u32 = 1;

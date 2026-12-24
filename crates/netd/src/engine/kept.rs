@@ -10,10 +10,10 @@ const MAX_SPARE: usize = 64;
 
 /// Free blocks of a worker.
 #[derive(Default)]
-pub(super) struct Spare(Vec<Box<[u8]>>);
+pub struct Spare(Vec<Box<[u8]>>);
 
 #[derive(Default)]
-pub(super) struct Kept {
+pub struct Kept {
     blocks: VecDeque<Box<[u8]>>,
     /// Bytes of the first block that are gone.
     start: usize,

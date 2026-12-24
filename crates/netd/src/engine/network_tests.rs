@@ -2,6 +2,7 @@
 //! other end of a socket.
 
 use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -9,8 +10,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::wire::{self, ACK, ETH, IP4, PSH, RST, SYN, TCP, UDP};
-use super::{OUR_MAC, *};
+use super::OUR_MAC;
+use crate::protocol::ethernet::{self, EtherType, Macs};
+use crate::protocol::ip::{self, Endpoint, Protocol};
+use crate::protocol::tcp::{self, ACK, PSH, RST, SYN, Seq};
+use crate::protocol::{ETH, IP4, TCP, UDP, udp};
 use crate::control::{Client, Request};
 use crate::{Link, Mac, Network, NewVm, Options, Proto};
 
@@ -19,13 +23,13 @@ const SOON: Duration = Duration::from_secs(10);
 /// A guest behind a stream socket.
 struct Tiny {
     s: UnixStream,
-    mac: [u8; 6],
+    mac: Mac,
 }
 
 impl Tiny {
     fn new(s: UnixStream, last: u8) -> Self {
         s.set_read_timeout(Some(SOON)).unwrap();
-        Tiny { s, mac: [2, 0, 0, 0, 0, last] }
+        Tiny { s, mac: Mac([2, 0, 0, 0, 0, last]) }
     }
 
     fn send(&self, f: &[u8]) {
@@ -36,7 +40,7 @@ impl Tiny {
     fn recv(&self) -> Option<Vec<u8>> {
         loop {
             let f = self.recv_any()?;
-            if wire::be16(&f, 12) != wire::ETHERTYPE_IP6 {
+            if ethernet::read(&f).1 != EtherType::IP6 {
                 return Some(f);
             }
         }
@@ -58,13 +62,13 @@ impl Tiny {
     fn dhcp(&self) -> Ipv4Addr {
         let mut q = vec![0u8; 240];
         q[0] = 1;
-        q[28..34].copy_from_slice(&self.mac);
+        q[28..34].copy_from_slice(&self.mac.0);
         q[236..240].copy_from_slice(&[99, 130, 83, 99]);
         q.extend([53, 1, 1, 255]);
-        self.send(&wire::udp_frame(([0xff; 6], self.mac), (Ipv4Addr::UNSPECIFIED, 68), (Ipv4Addr::BROADCAST, 67), &q));
+        self.send(&udp::frame(Macs { to: Mac::BROADCAST, from: self.mac }, Endpoint::new(Ipv4Addr::UNSPECIFIED, 68), Endpoint::new(Ipv4Addr::BROADCAST, 67), &q));
         loop {
             let f = self.recv().unwrap();
-            if f[ETH + 9] == wire::PROTO_UDP {
+            if Protocol(f[ETH + 9]) == Protocol::UDP {
                 return <[u8; 4]>::try_from(&f[ETH + IP4 + UDP + 16..][..4]).unwrap().into();
             }
         }
@@ -74,30 +78,29 @@ impl Tiny {
     fn serve(self, ip: Ipv4Addr) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             while let Some(f) = self.recv() {
-                if wire::be16(&f, 12) == wire::ETHERTYPE_ARP {
-                    if let Some(r) = wire::arp_reply(&f[ETH..], self.mac, |a| a == ip) {
+                if ethernet::read(&f).1 == EtherType::ARP {
+                    if let Some(r) = ethernet::arp_reply(&f[ETH..], self.mac, |a| a == ip) {
                         self.send(&r);
                     }
                     continue;
                 }
-                let Some(h) = wire::parse_ip4(&f[ETH..]).filter(|h| h.proto == wire::PROTO_TCP && h.dst == ip) else { continue };
+                let Some(h) = ip::parse4(&f[ETH..]).filter(|h| h.proto == Protocol::TCP && h.dst == ip) else { continue };
                 let t = &f[ETH + h.hlen..ETH + h.total];
-                let s = wire::parse_tcp(t).unwrap();
+                let s = tcp::Header::parse(t).unwrap();
                 let data = &t[s.hlen..];
                 let answer = |seq, ack, flags, data: &[u8]| {
                     let l4 = TCP + data.len();
                     let mut b = vec![0u8; ETH + IP4 + l4];
-                    wire::eth(&mut b, OUR_MAC, self.mac, wire::ETHERTYPE_IP4);
-                    wire::ip4(&mut b[ETH..], ip, h.src, wire::PROTO_TCP, IP4 + l4);
-                    wire::tcp(&mut b[ETH + IP4..], s.dport, s.sport, seq, ack, flags, 60_000);
+                    let at = ip::write(&mut b, Macs { to: OUR_MAC, from: self.mac }, ip.into(), h.src.into(), Protocol::TCP, l4);
+                    tcp::Header { sport: s.dport, dport: s.sport, seq, ack, flags, wnd: 60_000, ..Default::default() }.write(&mut b[at..]);
                     b[ETH + IP4 + TCP..].copy_from_slice(data);
                     self.send(&b);
                 };
-                if s.flags & SYN != 0 {
+                if s.flags.has(SYN) {
                     let flags = if s.dport == 22 { SYN | ACK } else { RST | ACK };
-                    answer(1000, s.seq.wrapping_add(1), flags, &[]);
+                    answer(Seq(1000), s.seq + 1, flags, &[]);
                 } else if !data.is_empty() {
-                    answer(s.ack, s.seq.wrapping_add(data.len() as u32), ACK | PSH, data);
+                    answer(s.ack, s.seq + data.len() as u32, ACK | PSH, data);
                 }
             }
         })
@@ -178,7 +181,7 @@ fn sockets_with_a_name_take_one_hypervisor_after_another() {
     for last in 1..=50 {
         let t = Tiny::new(UnixStream::connect(&path).unwrap(), last);
         assert_eq!(t.dhcp(), v.ip);
-        assert_eq!(net.vm("vm1").unwrap().mac, Some(Mac(t.mac)));
+        assert_eq!(net.vm("vm1").unwrap().mac, Some(t.mac));
     }
     // While it waits.
     until("it has left", || !net.vm("vm1").unwrap().connected);
@@ -195,7 +198,7 @@ fn datagram_sockets_end_with_either_side() {
         let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
         b.set_read_timeout(Some(SOON)).unwrap();
         net.add_vm(NewVm { link: Link::Dgram, socket: Some(a.into()), ..NewVm::named("d") }).unwrap();
-        b.send(&wire::arp_request(([2, 0, 0, 0, 0, 5], Ipv4Addr::new(192, 168, 5, 15)), Ipv4Addr::new(192, 168, 5, 2))).unwrap();
+        b.send(&ethernet::arp_request(Mac([2, 0, 0, 0, 0, 5]), Ipv4Addr::new(192, 168, 5, 15), Ipv4Addr::new(192, 168, 5, 2))).unwrap();
         b.recv(&mut [0; 100]).unwrap();
         if ours_first {
             let t = Instant::now();
@@ -262,14 +265,14 @@ fn ipv6_can_be_chosen() {
     let first = |subnet6| {
         let net = Network::start(Options { subnet6, ..Options::default() }).unwrap();
         let (_vm, t) = plugged(&net, "a", 1);
-        t.send(&wire::arp_request((t.mac, Ipv4Addr::new(192, 168, 5, 15)), Ipv4Addr::new(192, 168, 5, 2)));
+        t.send(&ethernet::arp_request(t.mac, Ipv4Addr::new(192, 168, 5, 15), Ipv4Addr::new(192, 168, 5, 2)));
         (net.info(), t.recv_any().unwrap())
     };
     let (info, f) = first(Some("fd00:1::/64".parse().unwrap()));
     assert_eq!((info.subnet6.as_deref(), info.gateway6), (Some("fd00:1::/64"), "fd00:1::2".parse().ok()));
-    assert_eq!((wire::be16(&f, 12), f[ETH + 40]), (wire::ETHERTYPE_IP6, 134));
+    assert_eq!((ethernet::read(&f).1, f[ETH + 40]), (EtherType::IP6, 134));
     let (info, f) = first(None);
-    assert_eq!((info.subnet6, wire::be16(&f, 12)), (None, wire::ETHERTYPE_ARP));
+    assert_eq!((info.subnet6, ethernet::read(&f).1), (None, EtherType::ARP));
     for bad in ["fd00::1/64", "fd00::/48", "fe80::/64", "::/64", "192.168.5.0/24"] {
         assert!(bad.parse::<crate::Subnet6>().is_err(), "{bad}");
     }
@@ -285,16 +288,15 @@ fn answers_names_and_guards_the_host() {
         assert!(net.add_name("a..b", Ipv4Addr::LOCALHOST.into()).is_err() && net.remove_name("other").is_err());
         let (vm, t) = plugged(&net, "a", 1);
         let q = b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0\x04host\x04lima\x08internal\0\0\x01\0\x01";
-        t.send(&wire::udp_frame((OUR_MAC, t.mac), (vm.ip, 999), (Ipv4Addr::new(192, 168, 5, 3), 53), q));
+        t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), q));
         assert!(t.recv().unwrap().ends_with(&[192, 168, 5, 2]));
 
         let mut b = vec![0u8; ETH + IP4 + TCP];
-        wire::eth(&mut b, OUR_MAC, t.mac, wire::ETHERTYPE_IP4);
-        wire::ip4(&mut b[ETH..], vm.ip, Ipv4Addr::new(192, 168, 5, 2), wire::PROTO_TCP, IP4 + TCP);
-        wire::tcp(&mut b[ETH + IP4..], 1234, port, 1, 0, SYN, 1000);
+        let at = ip::write(&mut b, Macs { to: OUR_MAC, from: t.mac }, vm.ip.into(), Ipv4Addr::new(192, 168, 5, 2).into(), Protocol::TCP, TCP);
+        tcp::Header { sport: 1234, dport: port, seq: Seq(1), flags: SYN, wnd: 1000, ..Default::default() }.write(&mut b[at..]);
         t.send(&b);
         let f = t.recv().unwrap();
-        let s = wire::parse_tcp(&f[ETH + IP4..]).unwrap();
+        let s = tcp::Header::parse(&f[ETH + IP4..]).unwrap();
         assert_eq!(s.flags, if access { SYN | ACK } else { RST | ACK });
     }
 }

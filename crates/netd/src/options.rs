@@ -4,7 +4,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::network::{self, Link, Network, NewVm, Options, Proto, Subnet, Subnet6};
-use crate::{control, cpu};
+use crate::control;
+use crate::system::cpu;
 
 pub const USAGE: &str = "usage: netd [run] [options]
        netd COMMAND ...      control a running netd, see below

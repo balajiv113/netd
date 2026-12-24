@@ -3,7 +3,7 @@
 use super::*;
 
 /// What a port of the host is forwarded for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Proto {
     #[default]
@@ -50,7 +50,7 @@ impl Listener {
         })
     }
 
-    pub(in crate::engine) fn fd(&self) -> RawFd {
+    pub fn fd(&self) -> RawFd {
         match self {
             Listener::Tcp(l) => l.as_raw_fd(),
             Listener::Udp(s) => s.as_raw_fd(),
@@ -61,13 +61,13 @@ impl Listener {
 /// Host listeners and the guest port each leads to.
 #[derive(Default)]
 pub struct Forwards {
-    pub(super) list: Mutex<Vec<Arc<Forward>>>,
+    pub list: Mutex<Vec<Arc<Forward>>>,
     /// Connections that begin here.
-    pub(super) dials: Mutex<Vec<Dial>>,
+    pub dials: Mutex<Vec<Dial>>,
     /// The number of the last of either that was added.
-    pub(super) last: AtomicU64,
+    pub last: AtomicU64,
     /// The worker that accepts for all, while there is one.
-    pub(super) waker: Mutex<Option<Arc<Waker>>>,
+    pub waker: Mutex<Option<Arc<Waker>>>,
 }
 
 /// A port of the guest, at its IPv4 address or the IPv6 one.
@@ -83,14 +83,14 @@ impl From<u16> for To {
     }
 }
 
-pub(super) struct Forward {
-    pub id: u64,
+pub struct Forward {
+    pub id: ForwardId,
     pub listener: Listener,
     pub to: To,
 }
 
-pub(super) struct Dial {
-    id: u64,
+pub struct Dial {
+    id: ForwardId,
     pub stream: TcpStream,
     pub to: To,
     /// Told when the guest accepts; dropped if it does not.
@@ -111,7 +111,7 @@ impl Forwards {
         }
         let mut list = self.list.lock().unwrap();
         let id = self.last.load(Ordering::SeqCst) + 1;
-        list.push(Arc::new(Forward { id, listener, to }));
+        list.push(Arc::new(Forward { id: ForwardId(id), listener, to }));
         self.last.store(id, Ordering::SeqCst);
         drop(list);
         self.wake();
@@ -133,7 +133,7 @@ impl Forwards {
             // Its lock is what keeps the numbers in order.
             let _list = self.list.lock().unwrap();
             let id = self.last.load(Ordering::SeqCst) + 1;
-            self.dials.lock().unwrap().push(Dial { id, stream, to: to.into(), opened });
+            self.dials.lock().unwrap().push(Dial { id: ForwardId(id), stream, to: to.into(), opened });
             self.last.store(id, Ordering::SeqCst);
             id
         };
@@ -142,7 +142,7 @@ impl Forwards {
             Ok(()) => Ok(ours),
             Err(RecvTimeoutError::Disconnected) => Err(io::ErrorKind::ConnectionRefused.into()),
             Err(RecvTimeoutError::Timeout) => {
-                self.dials.lock().unwrap().retain(|d| d.id != id);
+                self.dials.lock().unwrap().retain(|d| d.id != ForwardId(id));
                 Err(io::ErrorKind::TimedOut.into())
             }
         }

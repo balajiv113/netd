@@ -3,32 +3,8 @@
 
 use super::*;
 
-/// How the hypervisor hands over packets.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Attach {
-    /// vhost-user: shared memory.
-    Vhost,
-    /// Frames over a stream socket, as QEMU's `-netdev stream` has them.
-    Stream,
-    /// Frames over a datagram socket, for Apple's Virtualization framework.
-    Dgram,
-    /// Shared memory with a hook in a program that uses that framework.
-    Vz,
-}
-
-impl Attach {
-    pub fn name(self) -> &'static str {
-        match self {
-            Attach::Vhost => "vhost-user-net",
-            Attach::Stream => "net-stream",
-            Attach::Dgram => "net-dgram",
-            Attach::Vz => "net-vz",
-        }
-    }
-}
-
 /// A queue pair's thread and what others need to reach it.
-pub(super) struct Worker {
+pub struct Worker {
     pub dev: Mutex<Dev>,
     poller: Arc<Poller>,
     waker: Arc<Waker>,
@@ -38,29 +14,29 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(in crate::engine) fn new(dev: Dev) -> Self {
+    pub fn new(dev: Dev) -> Self {
         let (poller, waker) = (dev.poller.clone(), dev.waker.clone());
         Worker { dev: Mutex::new(dev), poller, waker, wanted: AtomicUsize::new(0), quit: AtomicBool::new(false) }
     }
 
     /// Locks the device from outside its thread.
-    pub(in crate::engine) fn lock(&self) -> MutexGuard<'_, Dev> {
+    pub fn lock(&self) -> MutexGuard<'_, Dev> {
         self.wanted.fetch_add(1, Ordering::SeqCst);
         let dev = self.dev.lock().unwrap();
         self.wanted.fetch_sub(1, Ordering::SeqCst);
         dev
     }
 
-    pub(in crate::engine) fn wake(&self) {
+    pub fn wake(&self) {
         self.waker.wake();
     }
 
-    pub(in crate::engine) fn stop(&self) {
+    pub fn stop(&self) {
         self.quit.store(true, Ordering::SeqCst);
         self.wake();
     }
 
-    pub(in crate::engine) fn run(&self) {
+    pub fn run(&self) {
         let mut fast = false;
         let mut events = Vec::with_capacity(os::MAX_EVENTS);
         let mut timeout = None;
@@ -104,7 +80,7 @@ pub enum Source {
 }
 
 /// Ends the service of a guest from another thread.
-pub(super) struct Stop {
+pub struct Stop {
     set: AtomicBool,
     wait: OwnedFd,
     wake: OwnedFd,
@@ -151,7 +127,7 @@ impl Attached {
     }
 
     /// The MAC address it uses, once it has said something.
-    pub fn mac(&self) -> Option<[u8; 6]> {
+    pub fn mac(&self) -> Option<Mac> {
         Some(self.port.guest.lock().unwrap().0).filter(|m| *m != UNKNOWN)
     }
 
@@ -163,7 +139,7 @@ impl Attached {
     /// Ends its connections and frees its address and socket.
     pub fn detach(&self) {
         self.stop.stop();
-        // Not forever: this may be called from something that a card in this
+        // Not forever: this may be called from something that a device in this
         // program waits for.
         let _ = self.ended.lock().unwrap().recv_timeout(Duration::from_secs(5));
     }
@@ -181,10 +157,10 @@ impl Switch {
 
     /// Serves a guest until it is detached, or until the socket that it came
     /// with ends; `gone` is called then.
-    pub fn attach(self: &Arc<Self>, attach: Attach, source: Source, ip: Ipv4Addr, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
+    pub fn attach(self: &Arc<Self>, link: Link, source: Source, ip: Ipv4Addr, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
         let once = !matches!(source, Source::Path { once: false, .. });
         let mut first = Some(match source {
-            Source::Path { path, .. } => (Place::bind(&path, attach)?, Some(path)),
+            Source::Path { path, .. } => (Place::bind(&path, link)?, Some(path)),
             Source::Socket(fd) => (Place::Connected(fd), None),
         });
         let (wait, wake) = os::signal()?;
@@ -194,7 +170,7 @@ impl Switch {
         let (end, ended) = std::sync::mpsc::channel();
         let g = Attached { port: port.clone(), forwards: forwards.clone(), stop: stop.clone(), ended: Mutex::new(ended) };
         let sw = self.clone();
-        let index = port.index;
+        let id = port.id;
         let serve = move || {
             os::block_sigpipe();
             let path = first.as_ref().and_then(|f| f.1.clone());
@@ -203,15 +179,15 @@ impl Switch {
             while !stop.set.load(Ordering::SeqCst) {
                 let place = match (next.take(), &path) {
                     (Some(p), _) => Ok(p),
-                    (None, Some(path)) if !once => Place::bind(path, attach),
+                    (None, Some(path)) if !once => Place::bind(path, link),
                     _ => break,
                 };
                 if let (Ok(p), Some(path), false) = (&place, &path, once) {
                     next = p.again(path);
                 }
-                let served = place.and_then(|p| serve_once(&sw, attach, p, &port, forwards.clone(), &stop));
+                let served = place.and_then(|p| serve_once(&sw, link, p, &port, forwards.clone(), &stop));
                 *stop.live.lock().unwrap() = None;
-                sw.net.detach(index);
+                sw.net.detach(id);
                 if let Err(e) = served
                     && !stop.set.load(Ordering::SeqCst)
                 {
@@ -219,7 +195,7 @@ impl Switch {
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
-            sw.net.remove(index);
+            sw.net.remove(id);
             if let Some(path) = path {
                 remove_socket(&path);
             }
@@ -228,22 +204,22 @@ impl Switch {
             drop(end);
             gone();
         };
-        std::thread::Builder::new().name("netd-guest".into()).spawn(serve).inspect_err(|_| self.net.remove(index))?;
+        std::thread::Builder::new().name("netd-guest".into()).spawn(serve).inspect_err(|_| self.net.remove(id))?;
         Ok(g)
     }
 }
 
 /// Where the hypervisor is, or will be.
-pub(super) enum Place {
-    Listening(link::Listening),
+pub enum Place {
+    Listening(vm::socket::Listening),
     Connected(OwnedFd),
 }
 
 impl Place {
-    fn bind(path: &str, attach: Attach) -> io::Result<Self> {
+    fn bind(path: &str, link: Link) -> io::Result<Self> {
         remove_socket(path);
-        let l = link::Listening::bind(path, attach == Attach::Dgram)?;
-        eprintln!("netd: {} listening on {path}", attach.name());
+        let l = vm::socket::Listening::bind(path, link == Link::Dgram)?;
+        eprintln!("netd: {} listening on {path}", socket_name(link));
         Ok(Place::Listening(l))
     }
 
@@ -251,11 +227,21 @@ impl Place {
     /// done with the last one: it waits then, instead of being refused.
     fn again(&self, path: &str) -> Option<Self> {
         match self {
-            Place::Listening(link::Listening::Stream(l)) if std::fs::symlink_metadata(path).is_ok() => {
-                Some(Place::Listening(link::Listening::Stream(l.try_clone().ok()?)))
+            Place::Listening(vm::socket::Listening::Stream(l)) if std::fs::symlink_metadata(path).is_ok() => {
+                Some(Place::Listening(vm::socket::Listening::Stream(l.try_clone().ok()?)))
             }
             _ => None,
         }
+    }
+}
+
+/// The option of netd that asks for it.
+fn socket_name(link: Link) -> &'static str {
+    match link {
+        Link::VhostUser => "vhost-user-net",
+        Link::Stream => "net-stream",
+        Link::Dgram => "net-dgram",
+        Link::Vz => "net-vz",
     }
 }
 
@@ -266,13 +252,13 @@ pub fn remove_socket(path: &str) {
     }
 }
 
-pub(super) fn serve_once(sw: &Switch, attach: Attach, place: Place, port: &Arc<Port>, forwards: Arc<Forwards>, stop: &Stop) -> io::Result<()> {
+pub fn serve_once(sw: &Switch, link: Link, place: Place, port: &Arc<Port>, forwards: Arc<Forwards>, stop: &Stop) -> io::Result<()> {
     // Sockets carry a single queue.
-    let pairs = if attach == Attach::Vhost { MAX_PAIRS } else { 1 };
+    let pairs = if link == Link::VhostUser { MAX_PAIRS } else { 1 };
     let workers = (0..pairs)
         .map(|p| {
             let mut dev = Dev::new(&sw.cfg, sw.net.clone(), port.clone(), p, forwards.clone())?;
-            dev.bounce = attach != Attach::Vhost;
+            dev.bounce = link != Link::VhostUser;
             Ok(Worker::new(dev))
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -282,17 +268,17 @@ pub(super) fn serve_once(sw: &Switch, attach: Attach, place: Place, port: &Arc<P
         return Ok(());
     }
     // Only one frontend at a time; others wait until it leaves.
-    let run: Box<dyn FnOnce() -> io::Result<()>> = if matches!(attach, Attach::Stream | Attach::Dgram) {
-        let link = match place {
-            Place::Listening(l) => link::Link::accept(l)?,
-            Place::Connected(fd) => link::Link::new(fd)?,
+    let run: Box<dyn FnOnce() -> io::Result<()>> = if matches!(link, Link::Stream | Link::Dgram) {
+        let carrier = match place {
+            Place::Listening(l) => vm::socket::Carrier::accept(l)?,
+            Place::Connected(fd) => vm::socket::Carrier::new(fd)?,
         };
-        stop.connected(link.fd())?;
+        stop.connected(carrier.fd())?;
         let worker = &workers[0];
-        Box::new(move || link.run(worker, &stop.set))
+        Box::new(move || carrier.run(worker, &stop.set))
     } else {
         let s = match place {
-            Place::Listening(link::Listening::Stream(l)) => l.accept()?.0,
+            Place::Listening(vm::socket::Listening::Stream(l)) => l.accept()?.0,
             Place::Connected(fd) => {
                 os::set_blocking(fd.as_raw_fd())?;
                 fd.into()
@@ -302,10 +288,10 @@ pub(super) fn serve_once(sw: &Switch, attach: Attach, place: Place, port: &Arc<P
         os::no_sigpipe(&s);
         stop.connected(s.as_raw_fd())?;
         let workers = &workers;
-        match attach {
+        match link {
             #[cfg(target_os = "macos")]
-            Attach::Vz => Box::new(move || vz::run(&s, &workers[0])),
-            Attach::Vhost => Box::new(move || vhost::Session::new(workers).run(&s)),
+            Link::Vz => Box::new(move || vm::vz::server::run(&s, &workers[0])),
+            Link::VhostUser => Box::new(move || vm::vhost::Session::new(workers).run(&s)),
             _ => return Err(io::ErrorKind::Unsupported.into()),
         }
     };

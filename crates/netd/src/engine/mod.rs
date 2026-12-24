@@ -22,33 +22,25 @@
 //! acknowledgments are only passed on: they come from any CPU, and following
 //! them would put the interrupts of a download on the CPU that consumes it.
 //!
-//! Several guests form one network (see `net`).
+//! Several guests form one network (see `ports`).
 //! Packets between them are copied once, from the sender's buffers into the
 //! receiver's, and keep their offload metadata, so 64 KiB segments cross as
 //! they are. While a receiver has no buffers its packets wait in the sender's
 //! TX ring for a moment instead of being lost.
 //!
 //! Everything in guest memory is untrusted: descriptors are bounds-checked by
-//! `ring`, and headers are copied out before they are looked at.
+//! `vm::ring`, and headers are copied out before they are looked at.
 
-mod dev;
+mod connection;
+mod device;
 mod forwards;
-mod frag;
 mod kept;
-mod link;
-mod mem;
-mod net;
 #[cfg(test)]
 mod network_tests;
+mod ports;
 mod queue;
-mod ring;
 mod switch;
-mod tcp;
-mod vhost;
-pub(crate) mod virtio;
-#[cfg(target_os = "macos")]
-pub(crate) mod vz;
-mod wire;
+mod token;
 mod writer;
 
 use std::collections::{HashMap, VecDeque};
@@ -60,30 +52,38 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
-use crate::os::{self, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
-use crate::seg::{Seg, segs_iov, segs_len, segs_range, segs_read, segs_write};
-use kept::{Kept, Spare};
+
 use serde::{Deserialize, Serialize};
-use mem::Mem;
-use net::{Data, Loan, Msg, Net, Pair, Port};
-use ring::{Popped, Ring, Vring};
-use virtio as vn;
-pub use wire::Net6;
-use wire::{ACK, ETH, FIN, IP4, IP6, Lease, Mac, PSH, RST, SYN, TCP, UDP};
-use writer::Writer;
-pub use forwards::*;
-pub(crate) use link::{run, set_buffers as set_link_buffers};
-pub use switch::*;
-use dev::*;
+
+use crate::protocol::checksum::Sum;
+use crate::protocol::dhcp::{self, Lease};
+use crate::protocol::ethernet::{self, EtherType, Mac, Macs};
+use crate::protocol::ip::{self, Endpoint, Net6, Protocol};
+use crate::protocol::tcp::{self, ACK, FIN, Flags, PSH, RST, SYN, Seq};
+use crate::protocol::{ETH, IP4, IP6, TCP, UDP, be16, dns, fragments, icmp, udp};
+use crate::system::{self as os, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
+use crate::vm::memory::Mem;
+use crate::vm::ring::{Chain, Head, Popped, Ring, Used, Vring};
+use crate::vm::seg::{Seg, segs_copy, segs_iov, segs_len, segs_range, segs_read, segs_sum, segs_write};
+use crate::vm::virtio::{Features, Header as VirtioHeader, Queue, VNET};
+use crate::vm::{self, Link};
+use connection::*;
+pub use device::Dev;
+use device::*;
+use kept::{Kept, Spare};
+use ports::{Data, Loan, Msg, Pair, Port};
+pub use ports::{Net, PortId};
 use queue::*;
-use tcp::*;
+use token::{ForwardId, TcpId, Token, UdpId};
+use writer::Writer;
+
+#[cfg(target_os = "macos")]
+pub use device::Pump;
+pub use forwards::*;
+pub use switch::*;
 
 /// Queue pairs offered per guest; QEMU's `queues=` picks how many are used.
-const MAX_PAIRS: usize = 8;
-/// Queues of a worker.
-pub(crate) const RXQ: usize = 0;
-pub(crate) const TXQ: usize = 1;
-const VNET: usize = 12;
+pub const MAX_PAIRS: usize = 8;
 /// virtio-net, Ethernet, IPv4 and TCP headers in front of the payload; `hdrs`
 /// has them for either IP.
 const HDRS: usize = VNET + ETH + IP4 + TCP;
@@ -91,7 +91,7 @@ const HDRS: usize = VNET + ETH + IP4 + TCP;
 /// throughput much, but a large one lets the guest's congestion window, which
 /// counts segments, open at once.
 pub const MTU: u16 = 65520;
-const OUR_MAC: Mac = [0x52, 0x55, 0x0a, 0x00, 0x05, 0x02];
+pub const OUR_MAC: Mac = Mac([0x52, 0x55, 0x0a, 0x00, 0x05, 0x02]);
 /// Receive window per connection, and its scale.
 const DEFAULT_WINDOW: u32 = 2 << 20;
 /// If guests of `vz` lend us their own buffers; they have more under way.
@@ -145,12 +145,12 @@ fn set_buffers(fd: RawFd, peer: IpAddr) {
 }
 
 /// A size that experiments can vary through the environment.
-fn knob(name: &str, default: usize) -> usize {
+pub fn knob(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// Receive window offered to the guest.
-fn window(lent: bool) -> u32 {
+pub fn window(lent: bool) -> u32 {
     knob("NETD_WINDOW", if lent { LENT_WINDOW } else { DEFAULT_WINDOW } as usize) as u32
 }
 
@@ -165,7 +165,11 @@ pub fn host_resolver() -> SocketAddr {
 }
 
 /// What the guest's address is until its first packet.
-const UNKNOWN: Mac = [0xff; 6];
-/// Guest address and port, remote address and port. Pings have their number and
-/// 0 for ports.
-type Key = (IpAddr, u16, IpAddr, u16);
+const UNKNOWN: Mac = Mac::BROADCAST;
+/// The two ends of a connection or an exchange of datagrams, as the guest sees
+/// it. Pings have their number as the guest's port, and 0 as the other.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Flow {
+    guest: Endpoint,
+    remote: Endpoint,
+}

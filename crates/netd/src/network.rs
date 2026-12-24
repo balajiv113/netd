@@ -24,7 +24,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use crate::engine::Proto;
-use crate::engine::{self, Attached, Listener, Names, Net6, Source, Switch, To};
+use crate::engine::{self, Attached, Listener, Names, Source, Switch, To};
+pub use crate::protocol::ethernet::Mac;
+use crate::protocol::ip::Net6;
+use crate::system::cpu;
+pub use crate::vm::Link;
 
 /// A range of addresses. Its second address is the host, its third the DNS
 /// server, and guests begin at the fifteenth.
@@ -154,85 +158,6 @@ pub(crate) fn host_port(s: &str) -> Result<(Proto, SocketAddr), String> {
         _ => (Proto::Tcp, s),
     };
     Ok((proto, addr.parse().map_err(|_| format!("bad address of the host: {s}"))?))
-}
-
-/// How a hypervisor hands over packets.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Link {
-    /// Shared memory: QEMU on Linux.
-    VhostUser,
-    /// Frames over a stream socket, with their length in front: QEMU's
-    /// `-netdev stream`.
-    Stream,
-    /// A frame per datagram: QEMU's `-netdev dgram`, vfkit, krunkit, and Apple's
-    /// Virtualization framework. macOS only.
-    Dgram,
-    /// Shared memory, for guests of Apple's framework with netd's device. macOS 27.
-    Vz,
-}
-
-/// The fastest that QEMU has on this system.
-impl Default for Link {
-    fn default() -> Self {
-        if cfg!(target_os = "linux") {
-            Link::VhostUser
-        } else if cfg!(target_os = "macos") {
-            Link::Dgram
-        } else {
-            Link::Stream
-        }
-    }
-}
-
-impl FromStr for Link {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, String> {
-        serde_json::from_value(s.into()).map_err(|_| format!("unknown link {s}: there are vhost-user, stream, dgram and vz"))
-    }
-}
-
-/// A MAC address.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Mac(pub [u8; 6]);
-
-impl FromStr for Mac {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, String> {
-        let bad = || format!("bad MAC address {s}");
-        let mut m = [0; 6];
-        let mut parts = s.split([':', '-']);
-        for b in &mut m {
-            let p = parts.next().filter(|p| (1..=2).contains(&p.len()) && !p.starts_with('+')).ok_or_else(bad)?;
-            *b = u8::from_str_radix(p, 16).map_err(|_| bad())?;
-        }
-        // Not a group's.
-        if parts.next().is_some() || m[0] & 1 != 0 { Err(bad()) } else { Ok(Mac(m)) }
-    }
-}
-
-impl TryFrom<String> for Mac {
-    type Error = String;
-
-    fn try_from(s: String) -> Result<Self, String> {
-        s.parse()
-    }
-}
-
-impl std::fmt::Display for Mac {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let m = self.0;
-        write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
-    }
-}
-
-impl From<Mac> for String {
-    fn from(m: Mac) -> String {
-        m.to_string()
-    }
 }
 
 /// What a network is to be like.
@@ -383,7 +308,7 @@ impl Entry {
             name: self.name.clone(),
             ip: self.ip,
             ip6: self.served.ip6(),
-            mac: self.served.mac().map(Mac).or(self.mac),
+            mac: self.served.mac().or(self.mac),
             link: self.link,
             path: self.path.clone(),
             connected: self.served.connected(),
@@ -475,20 +400,14 @@ impl Network {
             gateway6: self.0.subnet6.map(|s| s.gateway()),
             dns6: self.0.subnet6.map(|s| s.dns()),
             mtu: engine::MTU,
-            cpu_flags: crate::cpu::qemu_flags().map(Into::into),
+            cpu_flags: cpu::qemu_flags().map(Into::into),
         }
     }
 
     /// Adds a guest; its hypervisor can connect as soon as this returns.
     pub fn add_vm(&self, mut new: NewVm) -> Result<Vm, String> {
-        let link = match new.link {
-            Link::VhostUser => engine::Attach::Vhost,
-            Link::Stream => engine::Attach::Stream,
-            Link::Dgram => engine::Attach::Dgram,
-            Link::Vz => engine::Attach::Vz,
-        };
         if matches!(new.link, Link::Dgram | Link::Vz) && !cfg!(target_os = "macos") {
-            return Err(format!("{} is only supported on macOS", link.name()));
+            return Err(format!("{} is only supported on macOS", new.link));
         }
         let source = match (new.path.clone(), new.socket.take()) {
             (Some(p), None) if (1..=103).contains(&p.len()) && !p.contains('\0') => Source::Path { path: p, once: new.once },
@@ -525,7 +444,7 @@ impl Network {
             }
         };
         // Its end waits for the lock on the guests.
-        let served = self.0.switch.attach(link, source, ip, gone).map_err(|e| match &new.path {
+        let served = self.0.switch.attach(new.link, source, ip, gone).map_err(|e| match &new.path {
             Some(p) => format!("{p}: {e}"),
             None => format!("{}: {e}", new.name),
         })?;

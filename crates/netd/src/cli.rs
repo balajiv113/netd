@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use crate::control::{Client, Request};
 use crate::network::{Link, host_port};
-use crate::{fail, os, engine};
+use crate::vm::socket;
+use crate::{fail, system as os};
 
 pub const USAGE: &str = "usage: netd COMMAND [--control PATH] ...
 with the control socket of a running netd, by default $NETD_CONTROL:
@@ -225,7 +226,7 @@ fn exec(mut c: Client, mut r: Request, link: Link, cmd: &[String]) -> Result<(),
     }
     let kind = if link == Link::Dgram { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
     let (theirs, ours) = os::socket_pair(kind).map_err(|e| e.to_string())?;
-    engine::set_link_buffers(ours.as_raw_fd());
+    socket::set_buffers(ours.as_raw_fd());
     c.call(&r, Some(theirs.as_fd()))?;
     drop((theirs, c));
     if unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, 0) } < 0 {

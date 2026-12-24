@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::os::{errno, prefer_fast_cores};
+use super::TcpId;
+use crate::system::{errno, prefer_fast_cores};
 
 /// How long the thread waits for the next write before it goes to sleep.
 const SPIN: Duration = Duration::from_micros(50);
@@ -33,11 +34,11 @@ struct Shared {
     job: Mutex<Job>,
 }
 
-pub(super) struct Writer {
+pub struct Writer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     /// Connection being written, and the size of the write.
-    current: Option<(u64, usize)>,
+    current: Option<(TcpId, usize)>,
 }
 
 impl Writer {
@@ -64,7 +65,7 @@ impl Writer {
     /// # Safety
     /// No other write may be in progress, and `fd` and the data must stay
     /// valid until `finished` has returned the result.
-    pub unsafe fn start(&mut self, tok: u64, fd: RawFd, fill: impl FnOnce(&mut Vec<libc::iovec>) -> usize) {
+    pub unsafe fn start(&mut self, tok: TcpId, fd: RawFd, fill: impl FnOnce(&mut Vec<libc::iovec>) -> usize) {
         debug_assert!(!self.busy());
         let mut job = self.shared.job.lock().unwrap();
         job.fd = fd;
@@ -84,7 +85,7 @@ impl Writer {
     }
 
     /// The connection, the size asked for and the result of a completed write.
-    pub fn finished(&mut self, wait: bool) -> Option<(u64, usize, Result<usize, i32>)> {
+    pub fn finished(&mut self, wait: bool) -> Option<(TcpId, usize, Result<usize, i32>)> {
         let (tok, want) = self.current?;
         while self.shared.state.load(Ordering::Acquire) != DONE {
             if !wait {
