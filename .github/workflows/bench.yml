@@ -19,6 +19,9 @@ on:
       base:
         description: "A full commit ID whose build for Go takes part on Linux, too"
         default: ""
+      cpu:
+        description: "Do nothing on a Linux host with another processor than this, such as 7763"
+        default: ""
       profile:
         description: "Also show what the Linux host's CPUs do"
         type: boolean
@@ -48,7 +51,13 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: The processor
+        id: host
+        run: |
+          lscpu | grep '^Model name'
+          lscpu | grep '^Model name' | grep -q -- "${{ inputs.cpu }}" && echo wanted=1 >> "$GITHUB_OUTPUT" || true
       - name: Build and guest of the last ci run here
+        if: steps.host.outputs.wanted
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -65,6 +74,7 @@ jobs:
           chmod +x init/init
           (cd init && echo init | cpio -o -H newc 2>/dev/null | gzip) >> guest/initrd.gz
       - name: QEMU and other networks
+        if: steps.host.outputs.wanted
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 iperf3 cpio zstd >/dev/null
@@ -79,6 +89,7 @@ jobs:
           make -s -C "$RUNNER_TEMP/passt" -j4 passt >/dev/null
           echo "PASST=$RUNNER_TEMP/passt/passt" >> "$GITHUB_ENV"
       - name: Compare
+        if: steps.host.outputs.wanted
         env:
           WAYS: ${{ inputs.linux }}
           BASE: ${{ inputs.base }}
@@ -101,6 +112,7 @@ jobs:
             python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json "${ways[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
           for f in profile-*.txt; do [ ! -e "$f" ] || { echo "== $f"; cat "$f"; }; done
       - uses: actions/upload-artifact@v4
+        if: steps.host.outputs.wanted
         with:
           name: bench-linux
           path: linux.json
