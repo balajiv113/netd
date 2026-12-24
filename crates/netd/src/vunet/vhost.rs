@@ -152,7 +152,8 @@ impl<'a> Session<'a> {
     fn handle(&mut self, m: &mut Message) -> io::Result<Option<Vec<u8>>> {
         let number = |v: u64| Ok(Some(v.to_ne_bytes().to_vec()));
         match m.request {
-            GET_FEATURES => return number(FEATURES),
+            // For experiments: without some.
+            GET_FEATURES => return number(FEATURES & !(super::knob("NETD_WITHOUT", 0) as u64)),
             GET_PROTOCOL_FEATURES => return number(P_MQ),
             GET_QUEUE_NUM => return number(MAX_PAIRS as u64),
             SET_OWNER | RESET_OWNER | SET_PROTOCOL_FEATURES | SET_VRING_ERR => {}
