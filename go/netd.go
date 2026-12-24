@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -152,6 +153,7 @@ type Network struct {
 	err     error
 	mu      sync.Mutex
 	sockets string // directory for them, once there are any
+	last    int    // the number of the last one
 	done    chan struct{}
 	end     sync.Once
 }
@@ -294,36 +296,39 @@ func (n *Network) Close() error {
 // and its hypervisor can stop and come back.
 func (n *Network) AddVM(vm VM) (VM, error) {
 	if vm.Path == "" {
-		n.mu.Lock()
-		if n.sockets == "" {
-			dir, err := os.MkdirTemp("", "netd")
-			// The longest name of a socket has 103 bytes.
-			if err == nil && len(dir) > 80 {
-				_ = os.Remove(dir)
-				dir, err = os.MkdirTemp("/tmp", "netd")
-			}
-			if err != nil {
-				n.mu.Unlock()
-				return VM{}, fmt.Errorf("netd: %w", err)
-			}
-			n.sockets = dir
+		var err error
+		if vm.Path, err = n.newPath(); err != nil {
+			return VM{}, err
 		}
-		f, err := os.CreateTemp(n.sockets, "")
-		n.mu.Unlock()
-		if err != nil {
-			return VM{}, fmt.Errorf("netd: %w", err)
-		}
-		f.Close()
-		_ = os.Remove(f.Name())
-		vm.Path = f.Name() + ".sock"
 	} else if p, err := filepath.Abs(vm.Path); err == nil {
 		vm.Path = p // netd may be elsewhere
 	}
-	return n.add(vm, nil)
+	return n.add(vm, nil, false)
 }
 
-func (n *Network) add(vm VM, socket *os.File) (VM, error) {
-	r := request{Cmd: "vm_add", Name: vm.Name, MAC: vm.MAC, Link: vm.Link, Path: vm.Path}
+// newPath returns a name for a socket that only this user can reach.
+func (n *Network) newPath() (string, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.sockets == "" {
+		dir, err := os.MkdirTemp("", "netd")
+		// The longest name of a socket has 103 bytes.
+		if err == nil && len(dir) > 80 {
+			_ = os.Remove(dir)
+			dir, err = os.MkdirTemp("/tmp", "netd")
+		}
+		if err != nil {
+			return "", fmt.Errorf("netd: %w", err)
+		}
+		n.sockets = dir
+	}
+	n.last++
+	return filepath.Join(n.sockets, strconv.Itoa(n.last)+".sock"), nil
+}
+
+// add adds a VM; with `once` it is removed when its hypervisor leaves.
+func (n *Network) add(vm VM, socket *os.File, once bool) (VM, error) {
+	r := request{Cmd: "vm_add", Name: vm.Name, MAC: vm.MAC, Link: vm.Link, Path: vm.Path, Once: once}
 	if vm.IP.IsValid() {
 		r.IP = vm.IP.String()
 	}
@@ -418,6 +423,7 @@ type request struct {
 	IP      string  `json:"ip,omitempty"`
 	Link    Link    `json:"link,omitempty"`
 	Path    string  `json:"path,omitempty"`
+	Once    bool    `json:"once,omitempty"`
 	VM      *string `json:"vm,omitempty"`
 	Host    string  `json:"host,omitempty"`
 	Port    uint16  `json:"port,omitempty"`

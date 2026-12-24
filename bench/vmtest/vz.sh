@@ -47,6 +47,10 @@ mkdir "$W/www"; echo small-file > "$W/www/small"
 head -c 20000000 /dev/urandom > "$W/www/blob"; SUM=$(md5 -q "$W/www/blob")
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
+# Should anything hang, what is known by then is worth more than waiting.
+( sleep "${LIMIT:-240}" >/dev/null 2>&1
+  { echo "VZ: FAIL hangs; running:"; ps -axo pid,ppid,etime,command | grep -E "$W|nbench|qemu" | grep -v grep | cut -c1-200; tail -n 15 "$W"/*.log "$W/fwd.txt" | cut -c1-300; } >&2
+  touch "$W/hangs"; pkill -P $$ ) & PIDS+=($!)
 python3 -B "$ROOT/bench/vmtest/host.py" "$W/www" >"$W/host.log" 2>&1 & PIDS+=($!)
 "$N/nbench" server 127.0.0.1:7000 >"$W/nb.log" 2>&1 & PIDS+=($!)
 sleep 0.5
@@ -130,4 +134,4 @@ EOS
 fi
 { cat "$W/a.log" "$W/fwd.txt"; grep -v 'netd: stats' "$W/netd.log"; } | tr -d '\r' | tee "$W/out.txt"
 echo "logs: $W"
-if grep -q DONE "$W/out.txt" && ! grep -qE 'FAIL|error' <(grep -v refused "$W/out.txt" | sed 's/"errors":0//'); then echo "VZ: PASS"; else echo "VZ: FAIL"; exit 1; fi
+if [ ! -e "$W/hangs" ] && grep -q DONE "$W/out.txt" && ! grep -qE 'FAIL|error' <(grep -v refused "$W/out.txt" | sed 's/"errors":0//'); then echo "VZ: PASS"; else echo "VZ: FAIL"; exit 1; fi

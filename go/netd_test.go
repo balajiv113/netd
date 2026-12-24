@@ -3,6 +3,7 @@
 package netd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -182,7 +183,7 @@ func TestNetdEndsWithItsProgram(t *testing.T) {
 }
 
 // Two VMs with QEMU, which need $KERNEL and the initrd of bench/vmtest/netvm.sh
-// as $INITRD. $QEMU is another QEMU.
+// as $INITRD. $QEMU is another QEMU, and ACCEL=tcg does without KVM.
 func TestQEMU(t *testing.T) {
 	kernel, initrd := os.Getenv("KERNEL"), os.Getenv("INITRD")
 	if kernel == "" || initrd == "" {
@@ -196,9 +197,10 @@ func TestQEMU(t *testing.T) {
 		card, err := n.NewCard(VM{Name: name, Link: link}, 512)
 		check(t, err)
 		cmd.Args = append(cmd.Args, card.Args(3)...)
-		cmd.ExtraFiles = []*os.File{card.File}
-		check(t, cmd.Start())
-		check(t, card.File.Close())
+		cmd.ExtraFiles = card.Files
+		err = cmd.Start()
+		card.Close()
+		check(t, err)
 		vm := card.VM
 		ended := make(chan struct{})
 		go func() { _ = cmd.Wait(); close(ended) }()
@@ -241,11 +243,19 @@ func qemu(t *testing.T, kernel, initrd string) *exec.Cmd {
 	if q := os.Getenv("QEMU"); q != "" {
 		program = q
 	}
-	cmd := exec.Command(program, "-M", machine, "-accel", accel, "-cpu", "host", "-smp", "2", "-m", "512", "-nodefaults", "-nographic",
-		"-serial", "stdio", "-kernel", kernel, "-initrd", initrd, "-append", "console="+console+" rdinit=/init quiet tool=nbench role=b secs=1")
-	if testing.Verbose() {
-		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cpu := "host"
+	if a := os.Getenv("ACCEL"); a == "tcg" {
+		accel, cpu = a, "max"
 	}
+	cmd := exec.Command(program, "-M", machine, "-accel", accel, "-cpu", cpu, "-smp", "2", "-m", "512", "-nodefaults", "-nographic",
+		"-serial", "stdio", "-kernel", kernel, "-initrd", initrd, "-append", "console="+console+" rdinit=/init quiet tool=nbench role=b secs=1")
+	var log bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &log, &log
+	t.Cleanup(func() { // after it has ended
+		if t.Failed() {
+			t.Logf("%s\n%s", strings.Join(cmd.Args, " "), log.String())
+		}
+	})
 	return cmd
 }
 

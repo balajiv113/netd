@@ -320,3 +320,22 @@ fn takes_commands_on_a_socket() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn removes_a_vm_whose_hypervisor_comes_only_once() {
+    let net = Network::start(Options::default()).unwrap();
+    let paths = [temp("once.sock"), temp("again.sock")];
+    for (p, once) in paths.iter().zip([true, false]) {
+        net.add_vm(NewVm { link: Link::Stream, path: Some(p.to_str().unwrap().into()), once, ..NewVm::default() }).unwrap();
+    }
+    for p in &paths {
+        drop(UnixStream::connect(p).unwrap());
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while net.vms().len() == 2 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(net.vms().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["vm2"]);
+    assert!(!paths[0].exists() && paths[1].exists());
+}

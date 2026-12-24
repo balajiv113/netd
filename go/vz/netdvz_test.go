@@ -63,7 +63,7 @@ func TestInThisProgram(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	card.File.Close()
+	card.Close()
 	for i := 0; ; i++ {
 		if list, err := n.VMs(); err != nil || i == 100 {
 			t.Fatal(list, err)

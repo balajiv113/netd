@@ -209,6 +209,8 @@ pub struct NewVm {
     /// The name of the socket that netd makes for the hypervisor. The guest
     /// stays until it is removed, also while no hypervisor is there.
     pub path: Option<String>,
+    /// Remove the guest when the hypervisor that has connected to `path` leaves.
+    pub once: bool,
     /// Instead of it, a socket whose other end the hypervisor has. The guest is
     /// removed when that is closed.
     pub socket: Option<OwnedFd>,
@@ -390,7 +392,7 @@ impl Network {
             return Err(format!("{} is only supported on macOS", link.name()));
         }
         let source = match (new.path.clone(), new.socket.take()) {
-            (Some(p), None) if (1..=103).contains(&p.len()) && !p.contains('\0') => Source::Path(p),
+            (Some(p), None) if (1..=103).contains(&p.len()) && !p.contains('\0') => Source::Path { path: p, once: new.once },
             (Some(p), None) => return Err(format!("the name of a socket has to have 1 to 103 bytes: {p:?}")),
             (None, Some(s)) => Source::Socket(s),
             _ => return Err("a VM needs either a path or a socket".into()),

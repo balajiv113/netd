@@ -107,9 +107,9 @@ system, and your program starts QEMU:
 card, err := n.NewCard(netd.VM{Name: "web"}, 2048)   // 2048: the same as -m
 
 cmd := exec.Command("qemu-system-x86_64", append(args, card.Args(3)...)...)
-cmd.ExtraFiles = []*os.File{card.File}               // the connection, as descriptor 3
+cmd.ExtraFiles = card.Files                          // needed on macOS, none on Linux
 err = cmd.Start()
-card.File.Close()                                    // the VM is removed when QEMU ends
+card.Close()                                         // the VM is removed when QEMU ends
 ```
 
 **Code-Hex/vz**, on macOS 27:

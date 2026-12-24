@@ -49,6 +49,8 @@ pub enum Request {
         link: Link,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
     },
     VmRemove { vm: String },
     /// All `Vm`s.
@@ -97,7 +99,7 @@ pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Op
             spawn(move || serve(&net, &ours)).map_err(|e| e.to_string())?;
             Ok((Value::Null, Some(theirs.into())))
         }
-        Request::VmAdd { name, mac, ip, link, path } => value(net.add_vm(NewVm { name, mac, ip, link, path, socket: fd })?),
+        Request::VmAdd { name, mac, ip, link, path, once } => value(net.add_vm(NewVm { name, mac, ip, link, path, once, socket: fd })?),
         Request::VmRemove { vm } => value(net.remove_vm(&vm)?),
         Request::VmList {} => value(net.vms()),
         Request::ForwardAdd { host, vm, port } => {

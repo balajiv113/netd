@@ -2964,8 +2964,9 @@ pub struct Switch {
 
 /// Where a guest's hypervisor is to be found.
 pub enum Source {
-    /// It connects to a socket of this name, again after each time it left.
-    Path(String),
+    /// It connects to a socket of this name, `once` or again after each time it
+    /// left.
+    Path { path: String, once: bool },
     /// It is at the other end of this one.
     Socket(OwnedFd),
 }
@@ -3044,8 +3045,9 @@ impl Switch {
     /// Serves a guest until it is detached, or until the socket that it came
     /// with ends; `gone` is called then.
     pub fn attach(self: &Arc<Self>, attach: Attach, source: Source, ip: Ipv4Addr, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
+        let once = !matches!(source, Source::Path { once: false, .. });
         let mut first = Some(match source {
-            Source::Path(path) => (Place::bind(&path, attach)?, Some(path)),
+            Source::Path { path, .. } => (Place::bind(&path, attach)?, Some(path)),
             Source::Socket(fd) => (Place::Connected(fd), None),
         });
         let (wait, wake) = os::signal()?;
@@ -3063,8 +3065,8 @@ impl Switch {
             while !stop.set.load(Ordering::SeqCst) {
                 let place = match (first.take(), &path) {
                     (Some((p, _)), _) => Ok(p),
-                    (None, Some(path)) => Place::bind(path, attach),
-                    (None, None) => break,
+                    (None, Some(path)) if !once => Place::bind(path, attach),
+                    _ => break,
                 };
                 let served = place.and_then(|p| serve_once(&sw, attach, p, &port, forwards.clone(), &stop));
                 *stop.live.lock().unwrap() = None;

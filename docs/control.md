@@ -42,7 +42,7 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 |---|---|---|
 | `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu` |
 | `control` | | null, and a descriptor: another connection for requests |
-| `vm_add` | `name`, `mac`, `ip`, `link`, `path`, all optional | the VM |
+| `vm_add` | `name`, `mac`, `ip`, `link`, `path`, `once`, all optional | the VM |
 | `vm_remove` | `vm` | null |
 | `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected` |
 | `forward_add` | `host`, `vm`, `port` | `host`, `vm`, `port` |
@@ -77,10 +77,13 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 The connection is one of these:
 
 * **`path`**: netd makes a socket there. The VM stays until it is removed, and
-  its hypervisor can stop and connect again.
+  its hypervisor can stop and connect again. With `"once": true` the VM is removed
+  when its hypervisor leaves.
 * **A descriptor** (`SCM_RIGHTS` with the request, or `fd` of `netd_call`): one end
   of a socket pair whose other end the hypervisor gets. The VM is removed when the
-  hypervisor ends. `netd vm exec` does this for a command.
+  hypervisor ends. QEMU cannot use it for `vhost-user`.
+
+`netd vm exec` starts a command with whichever is right for the link.
 
 A VM with a `mac` gets the same IP address when it comes back. `netd --leases FILE`
 keeps the addresses when netd itself starts again.

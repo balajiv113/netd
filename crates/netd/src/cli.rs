@@ -20,9 +20,9 @@ with the control socket of a running netd, by default $NETD_CONTROL:
                                         make a socket for the hypervisor of a new VM; LINK is
                                         vhost-user, stream, dgram or vz
   vm exec NAME [--link LINK] [--mac MAC] [--ip IP] -- COMMAND...
-                                        start COMMAND, a hypervisor, with a VM's connection in place of {fd};
-                                        the VM is removed when it ends. By default for QEMU,
-                                        on Linux: -chardev socket,id=c0,fd={fd} -netdev vhost-user,id=n0,chardev=c0
+                                        start COMMAND, a hypervisor, with a VM's connection in place of {fd},
+                                        or {path} on Linux; the VM is removed when it ends. By default for QEMU,
+                                        on Linux: -chardev socket,id=c0,path={path} -netdev vhost-user,id=n0,chardev=c0
                                         on macOS: -netdev dgram,id=n0,local.type=fd,local.str={fd}
                                         with --link stream: -netdev stream,id=n0,addr.type=fd,addr.str={fd}
   vm remove VM                          a VM is given by name or address
@@ -115,6 +115,7 @@ fn action(mut a: Args) -> Result<Action, String> {
                     ip: a.option("ip").map(|v| parse(&v, "address")).transpose()?,
                     link,
                     path: a.option("path"),
+                    once: false,
                 };
                 let has_path = matches!(&r, Request::VmAdd { path: Some(_), .. });
                 if how == "exec" {
@@ -197,14 +198,26 @@ fn show(r: &Request, v: &Value) -> String {
 }
 
 /// Becomes the hypervisor, which gets one end of a pair of sockets; netd has
-/// the other.
-fn exec(mut c: Client, r: &Request, link: Link, cmd: &[String]) -> Result<(), String> {
+/// the other. QEMU cannot use that for vhost-user, and gets a path.
+fn exec(mut c: Client, mut r: Request, link: Link, cmd: &[String]) -> Result<(), String> {
+    if link == Link::VhostUser {
+        if !cmd.iter().any(|a| a.contains("{path}")) {
+            return Err("the command wants a {path}".into());
+        }
+        let p = std::env::temp_dir().join(format!("netd-{}-{:08x}.sock", std::process::id(), os::random()));
+        let p = p.to_str().ok_or("bad name of the directory for temporary files")?.to_string();
+        if let Request::VmAdd { path, once, .. } = &mut r {
+            (*path, *once) = (Some(p.clone()), true);
+        }
+        let vm = c.call(&r, None)?.0;
+        let e = format!("{}: {}", cmd[0], Command::new(&cmd[0]).args(cmd[1..].iter().map(|a| a.replace("{path}", &p))).exec());
+        let _ = c.call(&Request::VmRemove { vm: text(&vm["name"]) }, None);
+        return Err(e);
+    }
     let kind = if link == Link::Dgram { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
     let (theirs, ours) = os::socket_pair(kind).map_err(|e| e.to_string())?;
-    if link != Link::VhostUser {
-        vunet::set_link_buffers(ours.as_raw_fd());
-    }
-    c.call(r, Some(theirs.as_fd()))?;
+    vunet::set_link_buffers(ours.as_raw_fd());
+    c.call(&r, Some(theirs.as_fd()))?;
     drop((theirs, c));
     if unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
         return Err(io::Error::last_os_error().to_string());
@@ -244,7 +257,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let (v, _) = c.call(&r, None)?;
             print!("{}", show(&r, &v));
         }
-        Action::Exec(r, link, command) => exec(c, &r, link, &command)?,
+        Action::Exec(r, link, command) => exec(c, r, link, &command)?,
         Action::Connect(r) => connect(c.call(&r, None)?.1.ok_or("netd sent no connection")?)?,
         Action::Raw(r) => {
             let answer = c.call_text(&r, None)?;
