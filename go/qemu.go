@@ -33,6 +33,8 @@ type Card struct {
 //	err = cmd.Start()
 //	card.Close()
 //
+// With KVM, "-cpu host"+n.Info().CPUFlags is the fastest processor for the VM.
+//
 // The VM is removed when QEMU ends. If it is never started, use RemoveVM.
 func (n *Network) NewCard(vm VM, memoryMB int) (*Card, error) {
 	if vm.Link == "" {

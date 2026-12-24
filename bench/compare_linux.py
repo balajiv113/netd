@@ -15,7 +15,8 @@ that guests are not offered. pin=3, vmpin=0+1 and hostpin=2 keep netd, the VM an
 the host's programs on some CPUs; A and a are the two threads of the first core,
 B and b those of the second. thp=advise has the host use huge pages for
 shared memory, and append=idle=poll adds to the guest's command line;
-cpu=-fsrm+-erms takes features from its processor. --tests up1 does only that one.
+cpu=-fsrm+-erms takes features from its processor (by default those that netd
+recommends, for all contenders, and none with cpu=migratable=on). --tests up1 does only that one.
 """
 
 import argparse
@@ -36,6 +37,7 @@ KERNEL = E.get("KERNEL", CACHE / "boot" / f"vmlinuz-{E.get('KVER', '6.8.0-147')}
 MAC = "52:54:00:00:00:0a"
 TAP = "ncmptap0"
 THP = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
+CPU_FLAGS = ""
 NOTES = {
     "native": "host loopback, all CPUs",
     "native-2cpu": "host loopback on as many CPUs as the guest has",
@@ -58,6 +60,19 @@ def cpu():
     """Busy and all time of the host."""
     v = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
     return sum(v) - v[3] - v[4], sum(v)
+
+
+def cpu_flags():
+    """What netd recommends to add to -cpu host here; all networks profit."""
+    w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
+    p = subprocess.Popen([BIN / "netd", "--control", w / "c.sock"], stderr=subprocess.DEVNULL)
+    try:
+        wait_for((w / "c.sock").exists)
+        r = subprocess.run([BIN / "netd", "--control", w / "c.sock", "call", '{"cmd":"info"}'], capture_output=True, text=True).stdout
+        return json.loads(r)["ok"].get("cpu_flags", "")
+    finally:
+        p.terminate()
+        p.wait()
 
 
 def cores():
@@ -98,7 +113,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
-    cpu = ",".join(["host", *filter(None, opts.pop("cpu", "").split("+"))])
+    cpu = f"host,{opts.pop('cpu').replace('+', ',')}" if "cpu" in opts else "host" + CPU_FLAGS
     thp, append = opts.pop("thp", None), opts.pop("append", "").replace("+", " ")
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
     procs = Procs()
@@ -187,6 +202,10 @@ def main():
     ap.add_argument("--profile", help="prefix of files for profiles of the host, of one more round; needs perf")
     a = ap.parse_args()
     TESTS[:] = a.tests.split(",")
+    global CPU_FLAGS
+    CPU_FLAGS = cpu_flags()
+    if CPU_FLAGS:
+        print(f"guests run with -cpu host{CPU_FLAGS}", file=sys.stderr)
     a.ways = a.ways or [n for n in NOTES if possible(n)]
     initrd = Path(E.get("INITRD") or Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp")) / "initrd.gz")
     # Builds netd as well.

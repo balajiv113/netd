@@ -110,12 +110,6 @@ jobs:
           lscpu -e
           gcc -O2 -o movsb bench/movsb.c && ./movsb
           gcc -O2 -pthread -o ceiling bench/ceiling.c && ./ceiling
-          for v in batch=8 offset=64 offset=66 first=37 first=64 piece=61440 "piece=65472 offset=64" "piece=65472" "piece=65468" "piece=65468 offset=66"; do ./ceiling $v; done
-          sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" >/dev/null
-          for v in batch=8 "piece=65468 offset=66"; do
-            ./ceiling $v & sleep 2; sudo perf record -q -e cpu-clock -F 1999 -a -o p.data -- sleep 1 2>/dev/null; wait $!
-            echo "PROF $v"; sudo perf report -i p.data --stdio -q --percent-limit 0.8 --sort comm,sym 2>/dev/null | grep -v '^$' | sed 's/^/PROF /' | head -40
-          done
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
             python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json "${ways[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
           for f in profile-*.txt; do [ ! -e "$f" ] || { echo "== $f"; cat "$f"; }; done

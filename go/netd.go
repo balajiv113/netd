@@ -145,6 +145,9 @@ type Info struct {
 	Gateway6 netip.Addr   `json:"gateway6"`
 	DNS6     netip.Addr   `json:"dns6"`
 	MTU      int          `json:"mtu"`
+	// CPUFlags is what to append to QEMU's "-cpu host" for full speed on this
+	// computer, such as ",-fsrm,-erms", or "".
+	CPUFlags string `json:"cpu_flags"`
 }
 
 // Error is what netd has against a request.

@@ -15,6 +15,7 @@ mod cli;
 #[cfg(all(target_os = "linux", target_env = "musl", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod clock;
 pub mod control;
+mod cpu;
 mod network;
 mod os;
 mod seg;
@@ -342,6 +343,9 @@ fn network(cfg: &Config) -> Result<Network, String> {
         leases: cfg.leases.clone().map(Into::into),
         busy_poll: std::time::Duration::from_micros(cfg.busy_poll_us),
     })?;
+    if let (false, Some(flags)) = (cfg.vhost_user_net.is_empty(), cpu::qemu_flags()) {
+        eprintln!("netd: this processor needs QEMU with -cpu host{flags} for fast uploads");
+    }
     for (link, path) in &cfg.vhost_user_net {
         net.add_vm(NewVm { link: *link, path: Some(path.clone()), ..NewVm::default() })?;
     }

@@ -41,7 +41,7 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 
 | `cmd` | Fields | Result |
 |---|---|---|
-| `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu`, and with IPv6 `subnet6`, `gateway6`, `dns6` |
+| `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu`, and with IPv6 `subnet6`, `gateway6`, `dns6`; `cpu_flags` if QEMU's `-cpu host` needs an addition for full speed on this computer |
 | `control` | | null, and a descriptor: another connection for requests |
 | `vm_add` | `name`, `mac`, `ip`, `link`, `path`, `once`, all optional | the VM |
 | `vm_remove` | `vm` | null |

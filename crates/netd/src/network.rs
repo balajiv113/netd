@@ -324,6 +324,9 @@ pub struct Info {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns6: Option<Ipv6Addr>,
     pub mtu: u16,
+    /// What to append to QEMU's `-cpu host` for full speed on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_flags: Option<String>,
 }
 
 /// A running network. Clones are the same one; it ends with the last.
@@ -453,6 +456,7 @@ impl Network {
             gateway6: self.0.subnet6.map(|s| s.gateway()),
             dns6: self.0.subnet6.map(|s| s.dns()),
             mtu: vunet::MTU,
+            cpu_flags: crate::cpu::qemu_flags().map(Into::into),
         }
     }
 
