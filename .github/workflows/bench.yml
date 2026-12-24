@@ -110,6 +110,8 @@ jobs:
           lscpu -e
           gcc -O2 -o movsb bench/movsb.c && ./movsb
           gcc -O2 -pthread -o ceiling bench/ceiling.c && ./ceiling
+          A="piece=65468 nodelay=1 nonblock=1"
+          for v in batch=8 batch=2 batch=1 piece=65468 nodelay=1 nonblock=1 "batch=8 $A" "batch=2 $A" "work=5 $A" "work=10 $A" "work=15 $A" "window=128 $A"; do ./ceiling $v; done
           { echo "### Linux, $(lscpu | sed -n 's/^Model name: *//p')"; echo
             python3 bench/compare_linux.py --rounds "$ROUNDS" --out linux.json "${ways[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
           for f in profile-*.txt; do [ ! -e "$f" ] || { echo "== $f"; cat "$f"; }; done
