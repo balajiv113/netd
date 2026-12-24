@@ -32,6 +32,43 @@ pub struct Share {
     pub fd: OwnedFd,
 }
 
+/// Maps at a multiple of a huge page, which is needed to make use of them.
+#[cfg(target_os = "linux")]
+fn map_aligned(fd: RawFd, len: usize) -> io::Result<*mut u8> {
+    let none = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), len + HUGE, libc::PROT_NONE, none, -1, 0) };
+    if base == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let base = base.cast::<u8>();
+    let before = base.align_offset(HUGE);
+    // SAFETY: inside of what was just reserved; the rest of it is given back.
+    unsafe {
+        let at = base.add(before);
+        let p = libc::mmap(at.cast(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0);
+        if p == libc::MAP_FAILED {
+            let e = io::Error::last_os_error();
+            libc::munmap(base.cast(), len + HUGE);
+            return Err(e);
+        }
+        if before > 0 {
+            libc::munmap(base.cast(), before);
+        }
+        let end = len.next_multiple_of(4096);
+        if before + end < len + HUGE {
+            libc::munmap(at.add(end).cast(), HUGE - before - (end - len));
+        }
+        Ok(at)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn map_aligned(fd: RawFd, len: usize) -> io::Result<*mut u8> {
+    map(fd, len, libc::MAP_SHARED)
+}
+
+const HUGE: usize = 2 << 20;
+
 fn map(fd: RawFd, len: usize, flags: i32) -> io::Result<*mut u8> {
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, flags, fd, 0) };
     if p == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(p.cast()) }
@@ -55,12 +92,24 @@ impl Mem {
             // whole huge pages where the file consists of them.
             let page = (st.st_blksize as u64).clamp(4096, 1 << 30);
             let mapped = usize::try_from(end.checked_next_multiple_of(page).ok_or_else(bad)?).map_err(|_| bad())?;
-            let base = map(s.fd.as_raw_fd(), mapped, libc::MAP_SHARED)?;
+            let base = map_aligned(s.fd.as_raw_fd(), mapped)?;
             #[cfg(target_os = "linux")]
             // Only a hint; needs shmem_enabled=advise on the host.
             unsafe {
                 libc::madvise(base.cast(), mapped, libc::MADV_HUGEPAGE)
             };
+            #[cfg(target_os = "linux")]
+            if super::knob("NETD_HUGE", 0) == 1 {
+                let at = base as usize;
+                std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    let (mut ok, mut err) = (0, None);
+                    for i in 0..mapped / HUGE {
+                        if unsafe { libc::madvise((at + i * HUGE) as *mut _, HUGE, 25) } == 0 { ok += 1 } else { err = Some(io::Error::last_os_error()) }
+                    }
+                    eprintln!("netd: stats huge {ok}/{} {err:?} {:?}", mapped / HUGE, t.elapsed());
+                });
+            }
             // SAFETY: offset < mapped.
             let host = unsafe { base.add(s.offset as usize) };
             m.0.push(Region { start: s.start, len: s.len, host, user: s.user, base, mapped });
