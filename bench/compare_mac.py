@@ -50,7 +50,7 @@ WAYS = {
     "vz-nat": ("vz", "nat", "router", 1500, "Apple's own NAT, in the kernel"),
     "vz-gvproxy": ("vz", "gvproxy", "192.168.127.254", 1500, "gvproxy's default MTU"),
     "vz-gvproxy-jumbo": ("vz", "gvproxy", "192.168.127.254", 65520, "MTU set by hand"),
-    "vz-netd": ("vz", "--net-dgram", "192.168.5.2", None, "MTU 65520, --net-dgram"),
+    "vz-netd-dgram": ("vz", "--net-dgram", "192.168.5.2", None, "MTU 65520, --net-dgram"),
     "vz-netd-local": ("vz", "local", "192.168.5.2", None, "MTU 65520, netd in the VM's program"),
     "vz-netd": ("vz", "connect", "192.168.5.2", None, "MTU 65520, netd as its own process"),
     "qemu-slirp": ("qemu", "slirp", "10.0.2.2", 1500, "-netdev user"),

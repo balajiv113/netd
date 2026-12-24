@@ -15,8 +15,8 @@ macOS and Linux. While they are idle, so is netd.
 
 * **Fast.** On a Mac 20 to 40 times gvproxy as it comes, 4 to 7 times a tuned one, and twice Apple's
   NAT from Mac to VM. On Linux level with root's tap and vhost-net or ahead of it in most tests.
-* **Light.** An idle VM on a Mac with 20 open connections costs 0.000 % of the processor and 11 MB of memory with
-  vz, 0.005 % and 46 MB with QEMU.
+* **Light.** An idle VM on a Mac with 20 open connections costs 0.000 % of the processor with vz and
+  0.005 % with QEMU, and less than 50 MB of memory.
 * **Nothing to set up.** No root, no driver, no agent in the VM, no patched QEMU.
 * **One network for all VMs.** They reach each other over IPv4 and IPv6, whatever runs them.
 * **Everything included.** DHCP, DNS with names of your own, TCP and UDP port forwards.

@@ -43,7 +43,7 @@
    "rr": 110.12,
    "crr": 46.0
   },
-  "vz-netd": {
+  "vz-netd-dgram": {
    "up1": 26.47,
    "down1": 18.99,
    "up4": 31.26,
@@ -210,7 +210,7 @@
     "crr": null
    }
   ],
-  "vz-netd": [
+  "vz-netd-dgram": [
    {
     "up1": 26.43,
     "down1": 18.99,
