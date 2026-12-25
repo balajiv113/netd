@@ -88,12 +88,12 @@ def profile(vm, log, out):
     for after, test in ((None, "up1"), ("up1", "down1"), ("down1", "up4"), ("up4", "down4")):
         if test not in TESTS:
             continue
-        while after and f"cmp {after} " not in log.read_text(errors="replace"):
+        while after in TESTS and f"cmp {after} " not in log.read_text(errors="replace"):
             if vm.poll() is not None:
                 return
             time.sleep(0.05)
         # The guest has to boot first.
-        time.sleep(1 if after else 5)
+        time.sleep(1 if after in TESTS else 5)
         data = out.with_suffix(".data")
         subprocess.run(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "1999", "-g", "-a", "-o", data, "--", "sleep", "1"], stderr=subprocess.DEVNULL)
         rep = ["sudo", "perf", "report", "-i", data, "--stdio", "-q", "--percent-limit", "0.4", "-g", "none", "--no-children", "--sort"]
@@ -102,7 +102,7 @@ def profile(vm, log, out):
                 r = subprocess.run([*rep, keys], capture_output=True, text=True).stdout
                 f.write(f"== {test} {keys}\n" + "\n".join(x for x in r.splitlines() if x.strip() and x[0] != "#") + "\n")
             # Of each of the two: its functions, and what they are called for.
-            for who in ("netd-worker", "iperf3"):
+            for who in ("netd-worker", "passt.avx2,passt.avx512,passt", "iperf3"):
                 for limit, graph in (("0.3", ["-g", "none", "--no-children"]), ("2", ["-g", "none", "--children"])):
                     r = subprocess.run([*rep[:7], "--percent-limit", limit, "--percentage", "relative", "--comm", who, *graph, "--sort", "sym"],
                                        capture_output=True, text=True).stdout
