@@ -11,6 +11,13 @@ The first release. Options and the Go library may still change.
 * TCP, UDP and ping, port forwards, DNS with names of your own, and addresses that VMs keep.
 * A Go library that brings netd along, a command line, and JSON on a socket.
 
+```sh
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.1
+```
+
+Or take the program for your system from the files below, and see the
+[README](https://github.com/balajiv113/netd#readme) for how to use it.
+
 **What it needs**
 
 * macOS 13 or Linux. The fastest way for vz takes macOS 27, an Apple silicon Mac and guests with Linux 5.0.
@@ -19,6 +26,8 @@ The first release. Options and the Go library may still change.
 
 **Known limits**
 
+* VMs ask the first DNS server in the host's `/etc/resolv.conf`. Names that only the DNS server of a VPN
+  knows do not work in VMs if that is not the first one.
 * Only Linux guests are tested. macOS guests and vfkit are not, and Windows hosts are not supported.
 * For Lima there is a patch to try, not an integration.
 * The programs for macOS are not notarized. A browser marks its downloads, and macOS then refuses to

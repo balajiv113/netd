@@ -1,6 +1,14 @@
 # The netd command
 
-**Install** it with [Rust](https://rustup.rs):
+**Install** it from the [releases](https://github.com/balajiv113/netd/releases):
+
+```sh
+# Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.1/netd-0.1.0-alpha.1-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.1-macos-arm64/netd /usr/local/bin/
+```
+
+Or build it with [Rust](https://rustup.rs):
 
 ```sh
 git clone https://github.com/balajiv113/netd && cd netd

@@ -39,7 +39,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 ### Go library
 
 ```sh
-go get github.com/balajiv113/netd/go@main      # brings netd along, nothing else to install
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.1   # brings netd along, nothing else to install
 ```
 
 ```go
@@ -92,8 +92,9 @@ Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about t
 ### Command line
 
 ```sh
-git clone https://github.com/balajiv113/netd && cd netd
-cargo build --release -p netd && sudo cp target/release/netd /usr/local/bin/
+# Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.1/netd-0.1.0-alpha.1-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.1-macos-arm64/netd /usr/local/bin/
 ```
 
 ```sh
@@ -169,8 +170,9 @@ All numbers are Gbit/s, VM to host / host to VM. More is better.
 | Linux | QEMU | 1 | **48 / 46** | 62 / 56 (tap + vhost-net, root) | 6.0 / 49 | 2.9 / 1.6 | 11 / 5.1 | 1.4 / 7.9 |
 | | | 4 | **60 / 62** | 37 / 55 | 23 / 52 | 2.9 / 2.0 | 11 / 5.6 | 1.3 / 12 |
 
-macOS on an Apple M1, Linux on an AMD EPYC 9V45; compare within a row. *Tuned* is an MTU of 65520 set by hand, and passt
-runs with vhost-user, its fastest way to a VM. Idle, a VM costs netd 0.000 % of the processor with vz and 0.005 % with QEMU.
+macOS on an Apple M1, Linux on an AMD EPYC 9V45; compare within a row. *Tuned* is an MTU of 65520 set by hand.
+passt is measured with vhost-user, like netd; its ordinary socket mode has 23 / 19 and 25 / 19.
+Idle, a VM costs netd 0.000 % of the processor with vz and 0.005 % with QEMU.
 [Lima, latency, processor time, other processors, and how it was measured](docs/benchmarks.md)
 
 ## Learn more

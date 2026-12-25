@@ -30,7 +30,7 @@ silicon, with Linux guests from kernel 5.0 on. netd shares the VM's memory. Try 
 **Step 1.** Add the library. netd comes with it; vz needs Xcode's command line tools.
 
 ```sh
-go get github.com/balajiv113/netd/go@main
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.1
 ```
 
 **Step 2.** Start a network, once for all VMs.
@@ -212,7 +212,7 @@ take 0.3 ms, and 6.8 ms with `user-v2`.
 git clone https://github.com/lima-vm/lima && cd lima
 git checkout ce60afa      # what the patch was made for
 curl -L https://raw.githubusercontent.com/balajiv113/netd/main/docs/lima-user-v2.patch | git apply
-go get github.com/balajiv113/netd/go@main
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.1
 make
 ```
 
