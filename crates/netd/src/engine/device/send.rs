@@ -349,8 +349,7 @@ impl Dev {
         let mss = c.mss;
         // Not in whole segments: Linux's loopback delivers 65483 bytes at once,
         // of which 3 would need a packet of their own.
-        let most = 65535 - ip::len(&c.flow.guest.ip) - TCP;
-        let packet = if !tso { mss } else if self.whole { most / mss * mss } else { most };
+        let packet = if tso { 65535 - ip::len(&c.flow.guest.ip) - TCP } else { mss };
         let wnd = c.snd_wnd as usize;
         // The reserve never holds back the only packet: a guest short of memory
         // shrinks its window below it, and would have no reason to report.
@@ -383,10 +382,12 @@ impl Dev {
         let again = c.unsent();
         if again > 0 {
             want = want.min(again);
-        } else if self.fit {
-            // Buffers beyond what the socket has would be looked up in vain,
-            // and again for every read.
-            want = want.min(c.expect.max(2 * packet));
+        } else if inflight > 0 && self.now < c.gather {
+            // The guest has something to do meanwhile.
+            self.segs = segs;
+            self.iov = iov;
+            mark(&mut self.work, tok, c);
+            return Ok(true);
         }
 
         // Lay out packets over the available buffers, then fill them all with
@@ -451,7 +452,9 @@ impl Dev {
                 // end of the stream is still to be read.
                 if again == 0 {
                     c.readable = left == total || c.hup;
-                    c.expect = (2 * left).next_multiple_of(packet);
+                    if left < self.gather_bytes {
+                        c.gather = self.now + self.gather;
+                    }
                 }
                 // SAFETY: the buffers taken above, with `left` bytes in them if
                 // they were read into.

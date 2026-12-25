@@ -173,8 +173,8 @@ pub struct Dev {
     ack_bytes: usize,
     late_irq: bool,
     no_reserve: bool,
-    fit: bool,
-    whole: bool,
+    gather: Duration,
+    gather_bytes: usize,
     /// Print the state of busy connections, too.
     stats_conns: bool,
     next_tok: u64,
@@ -275,8 +275,8 @@ impl Dev {
             ack_bytes: knob("NETD_ACK_BYTES", 0),
             stats_conns: knob("NETD_STATS", 0) > 1,
             no_reserve: knob("NETD_NO_RESERVE", 0) != 0,
-            fit: knob("NETD_FIT", 1) != 0,
-            whole: knob("NETD_WHOLE", 0) != 0,
+            gather: Duration::from_micros(knob("NETD_GATHER", 0) as u64),
+            gather_bytes: knob("NETD_GATHER_BYTES", 256 << 10),
             late_irq: knob("NETD_LATE_IRQ", 0) != 0,
             next_tok: 1,
             // The guest may still have connections of an earlier netd.
