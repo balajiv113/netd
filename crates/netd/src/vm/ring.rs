@@ -53,9 +53,18 @@ pub struct Vring {
     pub enabled: bool,
     /// Interrupts the guest.
     pub call: Option<OwnedFd>,
+    /// Something wrong with it has been reported.
+    pub warned: bool,
 }
 
 impl Vring {
+    /// Once only: a guest could fill the host's log.
+    pub fn warn(&mut self, what: &str) {
+        if !std::mem::replace(&mut self.warned, true) {
+            eprintln!("netd: vhost-user-net: {what}; more of this is not reported");
+        }
+    }
+
     pub fn ring(&self, mem: &Mem) -> Option<Ring> {
         Ring::new(mem, self.size, self.desc, self.avail, self.used)
     }

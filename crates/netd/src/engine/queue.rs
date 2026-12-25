@@ -30,7 +30,7 @@ impl<'a> Virtqueue<'a> {
         if self.ring.is_none() {
             self.ring = self.st.ring(self.mem);
             if self.ring.is_none() {
-                eprintln!("netd: vhost-user-net: queue is not in guest memory");
+                self.st.warn("queue is not in guest memory");
             }
         }
         self.ring
@@ -50,7 +50,7 @@ impl<'a> Virtqueue<'a> {
             match popped {
                 Popped::Chain(head) => return Some(head),
                 Popped::Malformed(head) => {
-                    eprintln!("netd: vhost-user-net: dropping malformed descriptor chain");
+                    q.warn("dropping malformed descriptor chain");
                     if let Some(head) = head {
                         q.next_used = ring.publish(q.next_used, &[head.into()]);
                     }
