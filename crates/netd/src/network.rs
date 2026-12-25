@@ -166,7 +166,7 @@ pub struct Options {
     pub subnet: Subnet,
     /// None for guests without IPv6.
     pub subnet6: Option<Subnet6>,
-    /// Where DNS queries go; by default to the host's first nameserver.
+    /// Where DNS queries go; by default to what the host itself uses.
     pub resolver: Option<SocketAddr>,
     /// More addresses that lead to the host's loopback, as the gateway does.
     pub aliases: Vec<IpAddr>,
@@ -278,6 +278,7 @@ struct Inner {
     leases: Option<PathBuf>,
     switch: Arc<Switch>,
     names: Arc<Names>,
+    _resolver: engine::Resolver,
     guests: Mutex<Guests>,
 }
 
@@ -374,18 +375,19 @@ impl Network {
             guests.reserved = serde_json::from_slice(&read).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let names = Arc::new(Names::default());
+        let resolver = engine::Resolver::new(o.resolver).map_err(|e| format!("the DNS server for guests: {e}"))?;
         let switch = Switch::new(engine::Config {
             gateway,
             prefix: o.subnet.prefix,
             dns: o.subnet.dns(),
-            resolver: o.resolver,
+            resolver: resolver.addr(),
             net6: o.subnet6.map(|s| s.net()),
             names: names.clone(),
             aliases: aliases.clone(),
             loopback: o.host_access,
             busy_poll: o.busy_poll,
         });
-        Ok(Network(Arc::new(Inner { subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, guests: Mutex::new(guests) })))
+        Ok(Network(Arc::new(Inner { subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, _resolver: resolver, guests: Mutex::new(guests) })))
     }
 
     pub fn info(&self) -> Info {

@@ -150,7 +150,7 @@ impl Dev {
     /// alias.
     pub fn target(&self, Endpoint { ip, port }: Endpoint) -> Option<SocketAddr> {
         if self.is_dns(ip) && port == dns::PORT {
-            return Some(self.resolver.get(self.now));
+            return Some(self.resolver);
         }
         let host = ip == self.lease.gateway || self.aliases.contains(&ip);
         if host {

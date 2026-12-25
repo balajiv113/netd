@@ -4,12 +4,14 @@
 #[cfg(all(target_os = "linux", target_env = "musl", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod clock;
 pub mod cpu;
+#[cfg(target_os = "macos")]
+pub mod dns_sd;
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
@@ -23,6 +25,26 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
 fn owned(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: a freshly created descriptor nobody else owns.
     cvt(fd).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Waits for one of a few descriptors to have something to read, or to be closed
+/// at the other end, and says which. None of them if `until` has come.
+pub fn readable<const N: usize>(fds: &[RawFd; N], until: Option<Instant>) -> [bool; N] {
+    let mut p = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    loop {
+        // Rounded up, so that it does not end early.
+        let ms = until.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
+        match cvt(unsafe { libc::poll(p.as_mut_ptr(), N as libc::nfds_t, ms) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            _ => return p.map(|p| p.revents != 0),
+        }
+    }
+}
+
+/// The number of a network interface.
+pub fn interface(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    Some(unsafe { libc::if_nametoindex(name.as_ptr()) }).filter(|&n| n != 0)
 }
 
 /// What a file descriptor is watched for.

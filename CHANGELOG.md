@@ -1,5 +1,10 @@
 # Changes
 
+## Next
+
+* VMs get the DNS answers that the host itself gets: on macOS from the system's resolver, with the names of
+  VPNs, `/etc/hosts` and `.local`; on Linux from `/etc/hosts` and all nameservers in `/etc/resolv.conf`.
+
 ## 0.1.0-alpha.1
 
 The first release. Options and the Go library may still change.

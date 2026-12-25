@@ -75,7 +75,7 @@ use kept::{Kept, Spare};
 use ports::{Data, Loan, Msg, Pair, Port};
 pub use ports::{Net, PortId};
 use queue::*;
-use resolver::Resolver;
+pub use resolver::Resolver;
 use token::{ForwardId, TcpId, Token, UdpId};
 use writer::Writer;
 
@@ -104,10 +104,9 @@ const MOVE_AFTER: u32 = 16;
 pub struct Config {
     pub gateway: Ipv4Addr,
     pub prefix: u8,
-    /// Address the guest sends DNS queries to, and where they really go: None
-    /// for the host's nameserver.
+    /// Address the guest sends DNS queries to, and where they really go.
     pub dns: Ipv4Addr,
-    pub resolver: Option<SocketAddr>,
+    pub resolver: SocketAddr,
     /// None for a network without IPv6.
     pub net6: Option<Net6>,
     /// Names that are answered here.

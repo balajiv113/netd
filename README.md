@@ -49,7 +49,7 @@ import netd "github.com/balajiv113/netd/go"
 n, err := netd.Spawn(netd.Options{                              // all options are optional
 	Subnet:   "10.10.0.0/24",                                   // default 192.168.5.0/24
 	Subnet6:  "fd00:10:10::/64",                                // default fd6e:6574:6400::/64, or "none"
-	Resolver: netip.MustParseAddrPort("1.1.1.1:53"),            // default: the host's DNS server
+	Resolver: netip.MustParseAddrPort("1.1.1.1:53"),            // default: as the host itself does
 	Control:  "/tmp/netd.sock",                                 // for Connect and the netd command
 })
 defer n.Close()
