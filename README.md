@@ -30,9 +30,8 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 * **IPv4 and IPv6** for every VM, over DHCP, DHCPv6 and router advertisements. A VM that comes back gets the same address.
 * **TCP, UDP and ping** to other VMs, the host and the internet.
 * **Port forwards** from the host to a VM, TCP and UDP, over IPv4 and IPv6, added and removed while VMs run.
-* **DNS** as on the host. VMs reach each other by name, `ping web`, and the host as `host.internal` (newer than alpha.2).
-* **Access control:** rules for all VMs or one, such as `deny 10.0.0.0/8` or `allow host:8080`, changed while VMs run
-  (newer than alpha.2).
+* **DNS** as on the host. VMs reach each other by name, `ping web`, and the host as `host.internal`.
+* **Access control:** rules for all VMs or one, such as `deny 10.0.0.0/8` or `allow host:8080`, changed while VMs run.
 * **No root,** no driver, no agent in the VM, no patched hypervisor.
 * **Go library, command line, and JSON** on a socket for any other language.
 
@@ -41,7 +40,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 ### Go library
 
 ```sh
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.2   # brings netd along, nothing else to install
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.3   # brings netd along, nothing else to install
 ```
 
 ```go
@@ -76,7 +75,7 @@ six, err := n.Forward("[::1]:8080", "fd00:10:10::15", 80)     // IPv6, on both s
 // Names that all VMs can look up.
 err = n.AddName("db.internal", db.IP)
 
-// What VMs may reach beyond their network (newer than alpha.2).
+// What VMs may reach beyond their network.
 err = n.SetRules("deny 10.0.0.0/8")                           // all VMs
 err = n.SetVMRules("web", "allow dns", "allow all:443", "deny all")   // one VM
 
@@ -99,8 +98,8 @@ Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about t
 
 ```sh
 # Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
-curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.2/netd-0.1.0-alpha.2-macos-arm64.tar.gz | tar xz
-sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.2-macos-arm64/netd /usr/local/bin/
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.3/netd-0.1.0-alpha.3-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.3-macos-arm64/netd /usr/local/bin/
 ```
 
 ```sh
@@ -132,7 +131,7 @@ netd forward add '[::1]:8080' '[fd00:10:10::15]:80'           # IPv6, on both si
 # Names that all VMs can look up.
 netd dns add db.internal 10.10.0.16
 
-# What VMs may reach beyond their network (newer than alpha.2).
+# What VMs may reach beyond their network.
 netd rule set 'deny 10.0.0.0/8'
 netd rule set --vm web 'allow dns' 'allow all:443' 'deny all'
 

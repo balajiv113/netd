@@ -1,11 +1,24 @@
 # Changes
 
-## Unreleased
+## 0.1.0-alpha.3
+
+```sh
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.3
+```
 
 * Rules for what VMs may reach, for the whole network or one VM: `--rule 'deny 10.0.0.0/8'`, `netd rule set`,
   and `Rules`, `SetRules` and `SetVMRules` in Go. They can be changed while VMs run.
 * `host.internal` is the host, and names can be added for everything below: `*.apps.test`.
 * A forward to a VM's name also finds a TCP server that only listens on IPv6.
+
+**Known limits**
+
+* vfkit's MTU of 1500 limits it to about 10 Gbit/s. netd's fast device for vz is for Linux guests only.
+* A name that does not exist looks like one without an address on macOS hosts.
+* Windows hosts are not supported. For Lima there is a patch to try, not an integration.
+* The programs for macOS are not notarized. A browser marks its downloads, and macOS then refuses to
+  start them until `xattr -d com.apple.quarantine netd`.
+* Rules take addresses, not names of websites, and do not end connections that are open.
 
 ## 0.1.0-alpha.2
 
