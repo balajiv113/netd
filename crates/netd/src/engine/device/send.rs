@@ -208,7 +208,7 @@ impl Dev {
         if c.need.syn {
             let first = c.state == State::SynSent;
             let scale = (first || c.our_scale > 0).then_some(WSCALE);
-            let opts = tcp::syn_options(our_mss(&c.flow), scale);
+            let opts = tcp::syn_options(our_mss(&c.flow.guest.ip), scale);
             let flags = if first { SYN } else { SYN | ACK };
             let seq = c.snd_una;
             if first {
@@ -347,7 +347,7 @@ impl Dev {
         }
         let inflight = c.inflight() as usize;
         let mss = c.mss;
-        let packet = if tso { (65535 - ip::len(&c.flow.guest.ip) - TCP) / mss * mss } else { mss };
+        let packet = if tso { largest_packet(&c.flow.guest.ip, mss) } else { mss };
         let wnd = c.snd_wnd as usize;
         // The reserve never holds back the only packet: a guest short of memory
         // shrinks its window below it, and would have no reason to report.

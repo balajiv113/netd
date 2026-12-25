@@ -329,6 +329,21 @@ pub fn set_buffer(fd: RawFd, which: libc::c_int, size: usize) {
     }
 }
 
+/// Asks the peers of future connections for segments of at most this size,
+/// options included; 0 leaves it to the system.
+pub fn set_segment(fd: RawFd, size: u16) {
+    if size > 0 {
+        let v = libc::c_int::from(size);
+        unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&raw const v).cast(), 4) };
+    }
+}
+
+/// Bytes of options in every TCP segment on Linux: those of timestamps.
+pub fn tcp_options() -> usize {
+    let on = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_timestamps").is_ok_and(|v| v.trim() != "0");
+    if on { 12 } else { 0 }
+}
+
 /// The largest receive buffer that a socket may ask for, where one that is
 /// fixed is known to help.
 pub fn max_rcvbuf() -> Option<usize> {
@@ -395,8 +410,8 @@ pub fn ping_reply(mut p: &mut [u8], ip4: bool, id: u16) -> Option<&mut [u8]> {
 }
 
 /// Starts a non-blocking TCP connect. Returns the socket and whether the
-/// connect is still in progress.
-pub fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
+/// connect is still in progress. For `segment` see `set_segment`.
+pub fn connect_nb(dst: SocketAddr, segment: u16) -> io::Result<(OwnedFd, bool)> {
     let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let (dom, len) = match dst {
         SocketAddr::V4(a) => {
@@ -430,6 +445,7 @@ pub fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
     };
     set_nodelay(fd.as_raw_fd());
     no_sigpipe(&fd);
+    set_segment(fd.as_raw_fd(), segment);
     let r = unsafe { libc::connect(fd.as_raw_fd(), (&ss as *const libc::sockaddr_storage).cast(), len as u32) };
     if r == 0 {
         return Ok((fd, false));
@@ -589,7 +605,7 @@ mod tests {
     #[test]
     fn closed_peers_do_not_end_the_program() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (fd, _) = connect_nb(l.local_addr().unwrap()).unwrap();
+        let (fd, _) = connect_nb(l.local_addr().unwrap(), 0).unwrap();
         drop(l.accept().unwrap());
         let (rx, tx) = signal().unwrap();
         drop(rx);
@@ -659,7 +675,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
-        let Ok((fd, true)) = connect_nb(addr) else { return };
+        let Ok((fd, true)) = connect_nb(addr, 0) else { return };
         let p = Poller::new().unwrap();
         p.add(fd.as_raw_fd(), Watch::BothEdge, 1).unwrap();
         assert!(wait(&p).iter().any(|e| e.writable && e.hup));

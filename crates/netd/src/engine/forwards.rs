@@ -38,7 +38,12 @@ impl From<UdpSocket> for Listener {
 impl Listener {
     pub fn bind(proto: Proto, addr: SocketAddr) -> io::Result<Self> {
         Ok(match proto {
-            Proto::Tcp => Listener::Tcp(TcpListener::bind(addr)?),
+            Proto::Tcp => {
+                let l = TcpListener::bind(addr)?;
+                // Connections inherit it. Far away peers have smaller ones anyway.
+                os::set_segment(l.as_raw_fd(), segment(&Ipv4Addr::UNSPECIFIED.into(), OUR_MSS));
+                Listener::Tcp(l)
+            },
             Proto::Udp => Listener::Udp(UdpSocket::bind(addr)?),
         })
     }

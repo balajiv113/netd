@@ -64,8 +64,8 @@ pub fn hdrs(flow: &Flow) -> usize {
 }
 
 /// The largest payload of a packet from the guest.
-pub fn our_mss(flow: &Flow) -> u16 {
-    OUR_MSS - (ip::len(&flow.guest.ip) - IP4) as u16
+pub fn our_mss(guest: &IpAddr) -> u16 {
+    OUR_MSS - (ip::len(guest) - IP4) as u16
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -248,7 +248,7 @@ impl Tcp {
         self.acked = self.rcv_nxt;
         self.right = self.rcv_nxt;
         self.seen.1 = self.rcv_nxt;
-        self.mss = usize::from(s.mss.unwrap_or(536).clamp(88, our_mss(&self.flow)));
+        self.mss = usize::from(s.mss.unwrap_or(536).clamp(88, our_mss(&self.flow.guest.ip)));
         self.snd_wnd = u32::from(s.wnd);
         if let Some(w) = s.wscale {
             self.scale = w;

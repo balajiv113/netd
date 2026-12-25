@@ -167,7 +167,7 @@ impl Dev {
 
     pub fn open(&mut self, flow: Flow, s: &tcp::Header) {
         let conn = match self.target(flow.remote) {
-            Some(dst) if self.tcp.len() < MAX_TCP => connect_nb(dst).inspect(|(fd, _)| set_buffers(fd.as_raw_fd(), dst.ip())),
+            Some(dst) if self.tcp.len() < MAX_TCP => connect_nb(dst, if dst.ip().is_loopback() { segment(&flow.guest.ip, s.mss.unwrap_or(536)) } else { 0 }).inspect(|(fd, _)| set_buffers(fd.as_raw_fd(), dst.ip())),
             _ => Err(io::ErrorKind::ConnectionRefused.into()),
         };
         let Ok((fd, in_progress)) = conn else {
