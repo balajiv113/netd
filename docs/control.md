@@ -16,7 +16,7 @@ export NETD_CONTROL=/tmp/netd.sock
 
 netd vm add web --path /tmp/web.sock --mac 52:54:00:00:00:01
 netd forward add 127.0.0.1:8080 web:80
-netd forward add 127.0.0.1:5353/udp web:53
+netd forward add 127.0.0.1:8053/udp web:53
 netd wait web:80
 netd vm list
 ```

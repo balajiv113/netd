@@ -27,7 +27,7 @@ netd --control $NETD_CONTROL &
 | Reaching them | |
 |---|---|
 | `netd forward add 127.0.0.1:8080 web:80` | port 8080 of the host leads to port 80 of the VM |
-| `netd forward add 127.0.0.1:5353/udp web:53` | the same for UDP; [IPv6](network.md#forwards-from-the-host-to-a-vm) works too |
+| `netd forward add 127.0.0.1:8053/udp web:53` | the same for UDP; [IPv6](network.md#forwards-from-the-host-to-a-vm) works too |
 | `netd forward list`, `netd forward remove 127.0.0.1:8080` | |
 | `netd wait web:22` | until the VM accepts connections |
 | `ssh -o ProxyCommand='netd connect web:22' user@web` | without a port on the host |

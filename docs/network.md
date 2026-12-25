@@ -57,16 +57,16 @@ it has, and which address of the *VM* it leads to, are separate choices:
 | Forward | Host listens on | The VM gets it at |
 |---|---|---|
 | `netd forward add 127.0.0.1:8080 web:80` | IPv4, TCP | its IPv4 address |
-| `netd forward add 127.0.0.1:5353/udp web:53` | IPv4, UDP | its IPv4 address |
+| `netd forward add 127.0.0.1:8053/udp web:53` | IPv4, UDP | its IPv4 address |
 | `netd forward add [::1]:8080 web:80` | IPv6, TCP | its IPv4 address |
 | `netd forward add [::1]:8080 [fd6e:6574:6400::15]:80` | IPv6, TCP | its IPv6 address |
-| `netd forward add [::1]:5353/udp [fd6e:6574:6400::15]:53` | IPv6, UDP | its IPv6 address |
+| `netd forward add [::1]:8053/udp [fd6e:6574:6400::15]:53` | IPv6, UDP | its IPv6 address |
 
 In Go:
 
 ```go
 n.Forward("127.0.0.1:8080", "web", 80)                    // TCP, to the IPv4 address
-n.ForwardUDP("[::1]:5353", "fd6e:6574:6400::15", 53)      // UDP, to the IPv6 address
+n.ForwardUDP("[::1]:8053", "fd6e:6574:6400::15", 53)      // UDP, to the IPv6 address
 ```
 
 * A VM's name stands for its IPv4 address. Give the IPv6 address for a service that
