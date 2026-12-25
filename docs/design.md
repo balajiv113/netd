@@ -84,15 +84,16 @@ Frames are copied once more by the hypervisor, and need checksums.
 
 * When netd ends, VMs go on without a network and use no processor time for it. VMs of vz connect
   again by themselves once a netd has a VM with the same socket path; connections from before are reset
-  or time out. QEMU as started in
-  [setup.md](setup.md) gets its connection only once, so it has to be started again.
+  or time out. QEMU does with
+  [`reconnect-ms`](setup.md#if-netd-is-to-be-restarted-under-running-vms), and otherwise has to be started again.
 * A VM that sends damaged packets or breaks its own queues only harms its own network. Tests do that
   with random data: `HOSTILE_SECS=60 HOSTILE_SEED=2 cargo test -p netd hostile`.
 
 ### Limits
 
-* Linux guests are tested. macOS guests are not: with vz, netd's device relies on how
-  Linux uses its queues, so give them vz's own network card and `--net-dgram`.
+* Guests are tested with Linux and macOS 27. macOS guests cannot have netd's device, as Apple allows
+  no custom devices in them: give them vz's own network card and `--net-dgram`.
+* Multicast does not get to the host or other VMs, so a macOS guest does not find `.local` names of the host.
 * The guests' IPv6 addresses are private ones, so guests prefer IPv4 for what has
   both. Reaching the internet over IPv6 takes a host that can.
 * A guest that forwards packets itself, as with Docker, may ignore router

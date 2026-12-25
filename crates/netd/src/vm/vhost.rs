@@ -232,7 +232,15 @@ impl<'a> Session<'a> {
             Request::SetVringCall => {
                 let (w, q) = self.worker(m.u64(0)? as u32 & 0xff)?;
                 let fd = m.take_fd()?;
-                w.lock().vring(q).call = fd;
+                let dev = w.lock();
+                let mut v = dev.vring(q);
+                v.call = fd;
+                // QEMU does this again when the queue runs already. What was
+                // signalled just before is lost then, and with event indices
+                // the guest would wait forever. One too many does no harm.
+                if v.ready {
+                    v.interrupt();
+                }
             }
             Request::SetVringEnable => {
                 let (w, q) = self.worker(m.u32(0)?)?;
@@ -373,6 +381,10 @@ mod tests {
             mem.read_exact_at(&mut got, ring(0) + 0x9000).unwrap();
             assert_eq!(got[VNET..][..6], [2, 0, 0, 0, 0, 1]);
             assert_eq!(got[VNET + 20..][..12], [&[0, 2][..], &OUR_MAC.0, &gateway.octets()].concat());
+            // The old one may not have reached the guest.
+            let (mut call, theirs) = std::io::pipe().unwrap();
+            send(&s, Request::SetVringCall, 0, &quads(&[0]), &[theirs.as_raw_fd()]);
+            call.read_exact(&mut [0; 8]).unwrap();
             for q in [0, 1] {
                 send(&s, Request::GetVringBase, 0, &pair(q, 0), &[]);
                 assert_eq!(reply(&s, Request::GetVringBase), pair(q, 1));

@@ -318,6 +318,11 @@ impl Entry {
 }
 
 impl Guests {
+    /// Has them answered for by name.
+    fn tell(&self, names: &Names) {
+        names.set_guests(self.list.iter().map(|g| (g.name.as_str(), &*g.served)));
+    }
+
     /// By name or address; the first if `vm` is empty.
     fn find(&self, vm: &str) -> Result<&Entry, String> {
         let is = |g: &Entry| match vm.parse() {
@@ -442,7 +447,9 @@ impl Network {
         let inner: Weak<Inner> = Arc::downgrade(&self.0);
         let gone = move || {
             if let Some(i) = inner.upgrade() {
-                i.guests.lock().unwrap().list.retain(|g| g.id != id);
+                let mut guests = i.guests.lock().unwrap();
+                guests.list.retain(|g| g.id != id);
+                guests.tell(&i.names);
             }
         };
         // Its end waits for the lock on the guests.
@@ -455,6 +462,7 @@ impl Network {
         let entry = Entry { id, name: new.name, ip, lease6, mac: new.mac, link: new.link, path: new.path, served: Arc::new(served) };
         let vm = entry.vm();
         guests.list.push(entry);
+        guests.tell(&self.0.names);
         eprintln!("netd: VM {} has the address {ip}", vm.name);
         if let Some(m) = new.mac
             && guests.reserved.get(&ip) != Some(&m)
@@ -488,7 +496,9 @@ impl Network {
             let mut guests = self.0.guests.lock().unwrap();
             let id = guests.find(vm)?.id;
             let i = guests.list.iter().position(|g| g.id == id).unwrap();
-            guests.list.remove(i)
+            let entry = guests.list.remove(i);
+            guests.tell(&self.0.names);
+            entry
         };
         entry.served.detach();
         Ok(())
@@ -585,16 +595,16 @@ impl Network {
         if name.is_empty() || name.len() > 253 || name.split('.').any(|l| l.is_empty() || l.len() > 63) || !name.is_ascii() {
             return Err(format!("bad host name {name:?}"));
         }
-        self.0.names.write().unwrap().insert(name, ip);
+        self.0.names.add(name, ip);
         Ok(())
     }
 
     pub fn remove_name(&self, name: &str) -> Result<(), String> {
-        self.0.names.write().unwrap().remove(&plain(name)).map(drop).ok_or_else(|| format!("no name {name}"))
+        if self.0.names.remove(&plain(name)) { Ok(()) } else { Err(format!("no name {name}")) }
     }
 
     pub fn names(&self) -> BTreeMap<String, IpAddr> {
-        self.0.names.read().unwrap().iter().map(|(n, ip)| (n.clone(), *ip)).collect()
+        self.0.names.added()
     }
 }
 

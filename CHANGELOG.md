@@ -1,9 +1,25 @@
 # Changes
 
-## Next
+## 0.1.0-alpha.2
+
+```sh
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.2
+```
 
 * VMs get the DNS answers that the host itself gets: on macOS from the system's resolver, with the names of
   VPNs, `/etc/hosts` and `.local`; on Linux from `/etc/hosts` and all nameservers in `/etc/resolv.conf`.
+* VMs find each other by name: a VM `web` is `web` and `web.internal`.
+* QEMU VMs with shared memory (Linux) and `reconnect-ms` work again after netd was restarted. Before, about
+  half of them stayed without a network.
+* Tested with vfkit, and with macOS guests.
+
+**Known limits**
+
+* vfkit's MTU of 1500 limits it to about 10 Gbit/s. netd's fast device for vz is for Linux guests only.
+* A name that does not exist looks like one without an address on macOS hosts.
+* Windows hosts are not supported. For Lima there is a patch to try, not an integration.
+* The programs for macOS are not notarized. A browser marks its downloads, and macOS then refuses to
+  start them until `xattr -d com.apple.quarantine netd`.
 
 ## 0.1.0-alpha.1
 

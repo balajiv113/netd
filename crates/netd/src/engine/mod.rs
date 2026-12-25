@@ -35,6 +35,7 @@ mod connection;
 mod device;
 mod forwards;
 mod kept;
+mod names;
 #[cfg(test)]
 mod network_tests;
 mod ports;
@@ -51,7 +52,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,7 @@ use connection::*;
 pub use device::Dev;
 use device::*;
 use kept::{Kept, Spare};
+pub use names::Names;
 use ports::{Data, Loan, Msg, Pair, Port};
 pub use ports::{Net, PortId};
 use queue::*;
@@ -117,8 +119,6 @@ pub struct Config {
     pub busy_poll: Duration,
 }
 
-/// Host names, in lower case and without a final dot.
-pub type Names = RwLock<HashMap<String, IpAddr>>;
 /// Receive buffer of sockets to the host itself. In benchmarks on Linux,
 /// larger ones made single downloads erratic on AMD hosts, and smaller ones
 /// were slower. On an M1, what fits the cache is up to twice as fast as what

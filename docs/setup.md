@@ -7,7 +7,7 @@
 | [1. vz, macOS 27](#1-vz-on-macos-27) | **72 up, 55 down** | Apple's NAT: 71 up, 29 down | Go |
 | [2. QEMU, macOS](#2-qemu-on-macos) | **25 up, 20 down** | slirp: 3 up, 14 down | Go, command |
 | [3. QEMU, Linux](#3-qemu-on-linux) | **60 up, 62 down** ¹ | tap + vhost-net, as root: 37 up, 55 down ¹ | Go, command |
-| [4. vfkit, others](#4-others-with-a-unix-socket) | **31 up, 20 down** | gvproxy: 23 up, 11 down | command, Go |
+| [4. vfkit, macOS guests, others](#4-others-with-a-unix-socket) | **9 to 31 up, 11 to 20 down** | gvproxy: 3 to 23 up, 1 to 11 down | command, Go |
 | [5. Lima, macOS 27](#5-lima) | **73 up, 56 down** | `user-v2`: 3 up, 3 down | a patch for Lima |
 
 Gbit/s with 4 connections; *up* is VM to host. macOS on an Apple M1, ¹ Linux on an AMD EPYC 9V45.
@@ -16,8 +16,8 @@ All readings, and how they were taken: [benchmarks](benchmarks.md).
 ## 1. vz on macOS 27
 
 For Go programs with [Code-Hex/vz](https://github.com/Code-Hex/vz) v4, on Apple
-silicon, with Linux guests from kernel 5.0 on. netd shares the VM's memory. Try macOS guests with
-[a socket](#4-others-with-a-unix-socket) instead; they are untested.
+silicon, with Linux guests from kernel 5.0 on. netd shares the VM's memory. macOS guests take
+[a socket](#4-others-with-a-unix-socket) instead, as Apple allows no custom devices in them.
 
 | Apple M1, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | VM to VM |
 |---|---|---|---|---|---|
@@ -30,7 +30,7 @@ silicon, with Linux guests from kernel 5.0 on. netd shares the VM's memory. Try 
 **Step 1.** Add the library. netd comes with it; vz needs Xcode's command line tools.
 
 ```sh
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.1
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.2
 ```
 
 **Step 2.** Start a network, once for all VMs.
@@ -182,9 +182,30 @@ netd vm add web --path /tmp/web.sock --link dgram
 | `VZFileHandleNetworkDeviceAttachment` | `dgram` | connect to it, with `maximumTransmissionUnit` 65535 |
 | QEMU without shared memory | `stream` | `-netdev stream,id=n0,addr.type=unix,addr.path=/tmp/web.sock` |
 
-Tested with vz and QEMU; not yet with vfkit.
+vfkit always uses an MTU of 1500, which limits its speed. Your own program can use 65535:
+
+| Apple M1, Gbit/s | MTU | up, 1 | up, 4 | down, 1 | down, 4 |
+|---|---|---|---|---|---|
+| Linux guest, vfkit 0.6.4 | 1500 | 10 | 9.4 | 13 | 11 |
+| macOS 27 guest, vfkit 0.6.4 | 1500 | 6.5 | 5.8 | 7.7 | 6.7 |
+| macOS 27 guest, Go with vz | 65535 | 24 | 25 | 21 | 23 |
+
+A macOS guest gets its addresses and DNS server by itself. One that Lima has set up keeps Lima's DNS server:
+`networksetup -setdnsservers Ethernet empty` in the guest changes that.
 
 In Go: `n.AddVM(netd.VM{Name: "web", Link: netd.Dgram})`, whose result has the socket as `vm.Path`.
+
+### If netd is to be restarted under running VMs
+
+Start netd with fixed sockets, and give QEMU 9.2 or later `reconnect-ms`. VMs are back about
+a second after netd is; connections from before are reset or time out.
+
+```sh
+netd --vhost-user-net /tmp/web.sock      # Linux: -chardev socket,id=c0,path=/tmp/web.sock,reconnect-ms=1000
+netd --net-stream /tmp/web.sock          # any:   -netdev stream,id=n0,addr.type=unix,addr.path=/tmp/web.sock,reconnect-ms=1000
+```
+
+VMs of vz with netd's device reconnect by themselves. VMs of vfkit, and those started with `{fd}`, have to be started again.
 
 ## 5. Lima
 
@@ -212,7 +233,7 @@ take 0.3 ms, and 6.8 ms with `user-v2`.
 git clone https://github.com/lima-vm/lima && cd lima
 git checkout ce60afa      # what the patch was made for
 curl -L https://raw.githubusercontent.com/balajiv113/netd/main/docs/lima-user-v2.patch | git apply
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.1
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.2
 make
 ```
 

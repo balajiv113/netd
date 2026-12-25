@@ -123,7 +123,8 @@ const (
 // VM is a virtual machine of the network. Everything is optional when one is
 // added.
 type VM struct {
-	// Name is unique. By default one is made up.
+	// Name is unique. By default one is made up. Other VMs find a VM "web" as
+	// web and web.internal.
 	Name string `json:"name,omitempty"`
 	// Hypervisor decides what AddVM returns: Args for QEMU, Device for VZ, and
 	// for any other, "", the Path of a socket to connect to.

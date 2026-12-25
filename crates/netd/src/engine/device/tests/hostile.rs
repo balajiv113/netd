@@ -213,7 +213,7 @@ fn damaged_questions_do_no_harm() {
         r.damage(&mut q);
         dhcp::reply(&q, OUR_MAC, &lease);
         dhcp::reply6(&q, (GUEST_MAC, GUEST6), OUR_MAC, GUEST6, NET6.dns);
-        dns::reply(&q, |_| Some(HOST.into()));
+        dns::reply(&q, |_| Some(vec![HOST.into()]));
         tcp::Header::parse(&q);
         // Asked about frames only.
         dhcp::is_dhcp(&[&[0; ETH + IP4][..], &q].concat());

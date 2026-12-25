@@ -64,10 +64,10 @@ impl Dev {
             }
             return;
         }
-        if flow.remote.port == dns::PORT && self.is_dns(flow.remote.ip) && len <= 512 && !self.names.read().unwrap().is_empty() {
+        if flow.remote.port == dns::PORT && self.is_dns(flow.remote.ip) && len <= 512 {
             let mut q = vec![0u8; len];
             segs_read(whole, off, &mut q);
-            if let Some(r) = dns::reply(&q, |name| self.names.read().unwrap().get(name).copied()) {
+            if let Some(r) = dns::reply(&q, |name| self.names.find(name)) {
                 self.push_frame(udp::frame(Macs { to: self.guest_mac, from: OUR_MAC }, flow.remote, flow.guest, &r));
                 return;
             }

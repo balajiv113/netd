@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::ethernet::{self, EtherType, Mac, Macs};
 use super::ip::{self, Endpoint, Net6, Protocol};
-use super::{ETH, be16, udp};
+use super::{ETH, be16, dns, udp};
 
 /// The ports of DHCP servers and clients.
 pub const SERVER: u16 = 67;
@@ -95,6 +95,7 @@ pub fn reply(q: &[u8], us: Mac, l: &Lease) -> Option<Vec<u8>> {
         opt(1, &mask.to_be_bytes());
         opt(3, &l.gateway.octets());
         opt(6, &l.dns.octets());
+        opt(15, dns::DOMAIN.as_bytes());
         opt(26, &l.mtu.to_be_bytes());
     }
     r.push(255);
@@ -230,6 +231,7 @@ mod tests {
         assert_eq!(&body[4..8], b"xid!");
         assert_eq!(&body[16..20], &[192, 168, 5, 15]);
         assert!(body.windows(6).any(|w| w == [1, 4, 255, 255, 255, 0]));
+        assert!(body.windows(10).any(|w| w == b"\x0f\x08internal"));
         assert_eq!(kind(&reply(&query(3, Some([192, 168, 5, 15])), US, &lease()).unwrap()), 5);
         assert_eq!(kind(&reply(&query(3, Some([10, 0, 0, 1])), US, &lease()).unwrap()), 6);
         assert!(reply(&query(7, None), US, &lease()).is_none());

@@ -114,7 +114,7 @@ impl Stop {
 
 /// A guest as the rest of the program sees it. It stays until `detach`.
 pub struct Attached {
-    port: Arc<Port>,
+    pub(super) port: Arc<Port>,
     pub forwards: Arc<Forwards>,
     stop: Arc<Stop>,
     ended: Mutex<Receiver<()>>,

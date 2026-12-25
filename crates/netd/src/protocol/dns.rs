@@ -6,6 +6,8 @@ use super::be16;
 
 /// The port of servers.
 pub const PORT: u16 = 53;
+/// The domain that guests have their names in, which is reserved for private use.
+pub const DOMAIN: &str = "internal";
 /// What fits a message over UDP if the client does not say.
 const SMALL: usize = 512;
 /// The most over UDP, so that it is not split up.
@@ -157,10 +159,10 @@ impl<'a> Query<'a> {
 }
 
 /// Answers a DNS query for a name that `find` knows, given in lower case.
-pub fn reply(q: &[u8], find: impl Fn(&str) -> Option<IpAddr>) -> Option<Vec<u8>> {
+pub fn reply(q: &[u8], find: impl Fn(&str) -> Option<Vec<IpAddr>>) -> Option<Vec<u8>> {
     let q = Query::parse(q)?;
-    let ip = find(&q.host()?)?;
-    Some(q.answer(true, Outcome::Fine, &q.addresses(&[ip], 5), q.room()))
+    let ips = find(&q.host()?)?;
+    Some(q.answer(true, Outcome::Fine, &q.addresses(&ips, 5), q.room()))
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -229,7 +231,7 @@ mod tests {
             q.extend([0, 0, kind, 0, 1]);
             q
         };
-        let find = |n: &str| (n == "host.lima.internal").then_some(Ipv4Addr::new(1, 2, 3, 4).into());
+        let find = |n: &str| (n == "host.lima.internal").then(|| vec![Ipv4Addr::new(1, 2, 3, 4).into()]);
         let q = query("Host.lima.internal", 1);
         let r = reply(&q, find).unwrap();
         assert_eq!((&r[..8], &r[12..q.len()]), (&[7, 8, 0x85, 0x80, 0, 1, 0, 1][..], &q[12..]));
@@ -239,10 +241,10 @@ mod tests {
         assert_eq!((r[3] & 15, r[7], r.len()), (0, 0, q.len()));
         assert!(reply(&query("other.internal", 1), find).is_none());
         let q = query("six", 28);
-        let r = reply(&q, |_| Some(Ipv6Addr::LOCALHOST.into())).unwrap();
+        let r = reply(&q, |_| Some(vec![Ipv6Addr::LOCALHOST.into()])).unwrap();
         assert_eq!((r[7], &r[q.len()..q.len() + 12], &r[q.len() + 12..]), (1, &[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 5, 0, 16][..], &Ipv6Addr::LOCALHOST.octets()[..]));
         for n in 0..q.len() {
-            assert!(reply(&q[..n], |_| Some(Ipv4Addr::LOCALHOST.into())).is_none(), "{n}");
+            assert!(reply(&q[..n], |_| Some(vec![Ipv4Addr::LOCALHOST.into()])).is_none(), "{n}");
         }
     }
 

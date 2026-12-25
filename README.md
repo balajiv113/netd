@@ -23,13 +23,13 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 
 * **Hosts:** macOS on Apple silicon and Intel, and Linux.
 * **Hypervisors:** vz on macOS 27, QEMU 7.2 or later on macOS and Linux, and any other that connects to a
-  Unix socket, such as vfkit (not tested yet).
+  Unix socket, such as vfkit. Guests run Linux or macOS.
 * **Shared memory** with QEMU on Linux and with vz, so that packets need no extra copy.
 * **Many VMs in one network,** with different hypervisors, talking to each other directly.
 * **IPv4 and IPv6** for every VM, over DHCP, DHCPv6 and router advertisements. A VM that comes back gets the same address.
 * **TCP, UDP and ping** to other VMs, the host and the internet.
 * **Port forwards** from the host to a VM, TCP and UDP, over IPv4 and IPv6, added and removed while VMs run.
-* **DNS** for all VMs, with names of your own.
+* **DNS** as on the host. VMs reach each other by name: `ping web`.
 * **Access control:** VMs can be kept away from the host's `localhost`.
 * **No root,** no driver, no agent in the VM, no patched hypervisor.
 * **Go library, command line, and JSON** on a socket for any other language.
@@ -39,7 +39,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 ### Go library
 
 ```sh
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.1   # brings netd along, nothing else to install
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.2   # brings netd along, nothing else to install
 ```
 
 ```go
@@ -93,8 +93,8 @@ Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about t
 
 ```sh
 # Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
-curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.1/netd-0.1.0-alpha.1-macos-arm64.tar.gz | tar xz
-sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.1-macos-arm64/netd /usr/local/bin/
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.2/netd-0.1.0-alpha.2-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.2-macos-arm64/netd /usr/local/bin/
 ```
 
 ```sh

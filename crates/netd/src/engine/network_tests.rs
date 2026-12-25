@@ -2,7 +2,7 @@
 //! other end of a socket.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -282,14 +282,40 @@ fn ipv6_can_be_chosen() {
 fn answers_names_and_guards_the_host() {
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = web.local_addr().unwrap().port();
+    // The next one, which knows nothing.
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let next = dead.try_clone().unwrap();
+    std::thread::spawn(move || {
+        let mut b = [0; 600];
+        while let Ok((n, from)) = next.recv_from(&mut b) {
+            b[2] |= 0x80;
+            _ = next.send_to(&b[..n], from);
+        }
+    });
     for access in [true, false] {
-        let net = Network::start(Options { host_access: access, ..Options::default() }).unwrap();
+        let net = Network::start(Options { host_access: access, resolver: dead.local_addr().ok(), ..Options::default() }).unwrap();
         net.add_name("Host.Lima.Internal.", Ipv4Addr::new(192, 168, 5, 2).into()).unwrap();
         assert!(net.add_name("a..b", Ipv4Addr::LOCALHOST.into()).is_err() && net.remove_name("other").is_err());
         let (vm, t) = plugged(&net, "a", 1);
         let q = b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0\x04host\x04lima\x08internal\0\0\x01\0\x01";
         t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), q));
         assert!(t.recv().unwrap().ends_with(&[192, 168, 5, 2]));
+
+        // Guests have names as long as they are there, unless one was added.
+        let ask = |name: &str| {
+            let labels: Vec<u8> = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat()).collect();
+            let q = [b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0", &labels[..], b"\0\0\x01\0\x01"].concat();
+            t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), &q));
+            let f = t.recv().unwrap();
+            (f[ETH + IP4 + UDP + 7] > 0).then(|| f[f.len() - 1])
+        };
+        let (_db, _t) = plugged(&net, "Db", 2);
+        assert_eq!((ask("db"), ask("dB.internal"), ask("a.internal")), (Some(16), Some(16), Some(15)));
+        net.add_name("db", Ipv4Addr::new(9, 9, 9, 9).into()).unwrap();
+        assert_eq!((ask("db"), ask("db.internal")), (Some(9), Some(16)));
+        net.remove_name("db").unwrap();
+        net.remove_vm("Db").unwrap();
+        assert!(net.names().len() == 1 && ask("db.internal") != Some(16));
 
         let mut b = vec![0u8; ETH + IP4 + TCP];
         let at = ip::write(&mut b, Macs { to: OUR_MAC, from: t.mac }, vm.ip.into(), Ipv4Addr::new(192, 168, 5, 2).into(), Protocol::TCP, TCP);
