@@ -156,6 +156,8 @@ pub struct Tcp {
     /// flight at most.
     pub recover: Option<Seq>,
     pub burst: usize,
+    /// How much the next read may bring, going by the last ones.
+    pub expect: usize,
     pub sent_at: Instant,
     pub rto: Duration,
     pub tries: u32,
@@ -224,6 +226,7 @@ impl Tcp {
             reserved_at: now,
             recover: None,
             burst: 1,
+            expect: 0,
             sent_at: now,
             rto: RTO,
             tries: 0,

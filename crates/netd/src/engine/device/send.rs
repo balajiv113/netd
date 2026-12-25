@@ -380,6 +380,10 @@ impl Dev {
         let again = c.unsent();
         if again > 0 {
             want = want.min(again);
+        } else if self.fit {
+            // Buffers beyond what the socket has would be looked up in vain,
+            // and again for every read.
+            want = want.min(c.expect.max(2 * packet));
         }
 
         // Lay out packets over the available buffers, then fill them all with
@@ -444,6 +448,7 @@ impl Dev {
                 // end of the stream is still to be read.
                 if again == 0 {
                     c.readable = left == total || c.hup;
+                    c.expect = (2 * left).next_multiple_of(packet);
                 }
                 // SAFETY: the buffers taken above, with `left` bytes in them if
                 // they were read into.
