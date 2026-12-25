@@ -111,23 +111,32 @@ Without any VM traffic, Gbit/s, while such a network exists:
 
 ## Linux, KVM
 
-One computer with an AMD EPYC 9V45, medians of three rounds in which all took turns.
+One computer with an AMD EPYC 9V45, medians of five rounds in which all took turns.
 
 | | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
 |---|---|---|---|---|---|---|
-| **QEMU, netd** `--vhost-user-net` | **50.7** | **67.4** | **45.9** | **65.5** | **27** | **9276** |
-| **QEMU, netd** `--net-stream` | **27.1** | **26.6** | **21.9** | **23.9** | **89** | **3881** |
-| QEMU, tap + vhost-net (needs root) | 65.8 | 46.2 | 64.5 | 60.4 | 46 | 6747 |
-| QEMU, passt, vhost-user | 14.8 | 27.4 | 52.6 | 54.3 | 52 | 5136 |
-| QEMU, passt | 13.3 | 12.3 | 20.5 | 20.6 | 77 | 3917 |
-| QEMU, gvproxy, MTU 65520 | 11.8 | 12.0 | 5.6 | 6.2 | 113 | 45 |
-| QEMU, gvproxy (default MTU) | 3.1 | 3.1 | 1.8 | 2.1 | 104 | 46 |
-| QEMU, slirp (default) | 1.3 | 1.4 | 8.3 | 12.8 | 52 | 3044 |
-| _host's loopback, no VM_ | _47.5_ | _149.9_ | _47.9_ | _149.0_ | _19_ | _13205_ |
+| **QEMU, netd** `--vhost-user-net` | **47.8** | **59.9** | **46.3** | **62.0** | **28** | **8791** |
+| **QEMU, netd** `--net-stream` | **24.8** | **24.4** | **21.2** | **22.1** | **90** | **3550** |
+| QEMU, tap + vhost-net (needs root) | 62.1 | 36.9 | 56.1 | 55.3 | 43 | 6827 |
+| QEMU, passt, vhost-user | 6.0 | 23.4 | 49.3 | 51.5 | 57 | 4692 |
+| QEMU, passt | 23.2 | 25.0 | 19.1 | 19.1 | 78 | 3635 |
+| QEMU, gvproxy, MTU 65520 | 11.1 | 11.2 | 5.1 | 5.6 | 114 | 45 |
+| QEMU, gvproxy (default MTU) | 2.9 | 2.9 | 1.6 | 2.0 | 109 | 45 |
+| QEMU, slirp (default) | 1.4 | 1.3 | 7.9 | 12.1 | 59 | 2829 |
+| _host's loopback, no VM_ | _44.5_ | _141.0_ | _43.6_ | _146.0_ | _21_ | _12440_ |
 
-* With one connection, tap + vhost-net is faster than netd, and from host to VM so is passt with
-  vhost-user. With 4 connections, in latency and in new connections netd is ahead.
-* passt's uploads vary a lot: 7.7 to 15.7 with vhost-user and 1.0 to 26.9 without, for one connection.
+* With one connection, tap + vhost-net is faster than netd. From host to VM, passt with vhost-user
+  is level with netd: 44 to 51 in these rounds, and netd 40 to 51. In another run on this processor
+  netd had 49 and passt 45. With 4 connections, in latency and in new connections netd is ahead.
+* passt's uploads vary a lot: 5.6 to 14.7 with vhost-user and 7.7 to 23.6 without, for one connection.
+
+One connection from host to VM on other processors, medians of five rounds in Gbit/s:
+
+| | netd | passt, vhost-user |
+|---|---|---|
+| AMD EPYC 9V74 | 37.8 | 34.0 |
+| AMD EPYC 7763 | 27.0 | 26.6 |
+| Intel Xeon 6973P-C | 45.2 | 35.0 |
 
 Other processors, in earlier runs, as a share of the loopback of the same computer:
 

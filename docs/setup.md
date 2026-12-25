@@ -6,7 +6,7 @@
 |---|---|---|---|
 | [1. vz, macOS 27](#1-vz-on-macos-27) | **72 up, 55 down** | Apple's NAT: 71 up, 29 down | Go |
 | [2. QEMU, macOS](#2-qemu-on-macos) | **25 up, 20 down** | slirp: 3 up, 14 down | Go, command |
-| [3. QEMU, Linux](#3-qemu-on-linux) | **67 up, 66 down** ¹ | tap + vhost-net, as root: 46 up, 60 down ¹ | Go, command |
+| [3. QEMU, Linux](#3-qemu-on-linux) | **60 up, 62 down** ¹ | tap + vhost-net, as root: 37 up, 55 down ¹ | Go, command |
 | [4. vfkit, others](#4-others-with-a-unix-socket) | **31 up, 20 down** | gvproxy: 23 up, 11 down | command, Go |
 | [5. Lima, macOS 27](#5-lima) | **73 up, 56 down** | `user-v2`: 3 up, 3 down | a patch for Lima |
 
@@ -113,11 +113,11 @@ netd shares the VM's memory (vhost-user), and needs no root. Full speed takes Li
 
 | KVM, AMD EPYC 9V45, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | latency µs |
 |---|---|---|---|---|---|
-| **netd** | **51** | **67** | **46** | **66** | **27** |
-| tap + vhost-net, needs root | 66 | 46 | 65 | 60 | 46 |
-| passt, vhost-user | 15 | 27 | 53 | 54 | 52 |
-| gvproxy, MTU 65520 | 12 | 12 | 5.6 | 6.2 | 113 |
-| slirp, QEMU's default | 1.3 | 1.4 | 8.3 | 13 | 52 |
+| **netd** | **48** | **60** | **46** | **62** | **28** |
+| tap + vhost-net, needs root | 62 | 37 | 56 | 55 | 43 |
+| passt, vhost-user | 6.0 | 23 | 49 | 52 | 57 |
+| gvproxy, MTU 65520 | 11 | 11 | 5.1 | 5.6 | 114 |
+| slirp, QEMU's default | 1.4 | 1.3 | 7.9 | 12 | 59 |
 
 netd is slower on other processors, Intel Xeons for example: [all readings](benchmarks.md#linux-kvm).
 

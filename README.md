@@ -161,11 +161,11 @@ All numbers are Gbit/s, VM to host / host to VM. More is better.
 | | | 4 | **72 / 55** | 71 / 29 | | 4.0 / 1.4 | 23 / 11 | |
 | macOS | QEMU | 1 | **34 / 24** | needs root | Linux only | 3.4 / 3.0 | 17 / 3.5 | 2.9 / 8.0 |
 | | | 4 | **25 / 20** | | | 3.4 / 2.5 | 17 / 3.7 | 2.9 / 14 |
-| Linux | QEMU | 1 | **51 / 46** | 66 / 65 (tap + vhost-net, root) | 15 / 53 | 3.1 / 1.8 | 12 / 5.6 | 1.3 / 8.3 |
-| | | 4 | **67 / 66** | 46 / 60 | 27 / 54 | 3.1 / 2.1 | 12 / 6.2 | 1.4 / 13 |
+| Linux | QEMU | 1 | **48 / 46** | 62 / 56 (tap + vhost-net, root) | 6.0 / 49 | 2.9 / 1.6 | 11 / 5.1 | 1.4 / 7.9 |
+| | | 4 | **60 / 62** | 37 / 55 | 23 / 52 | 2.9 / 2.0 | 11 / 5.6 | 1.3 / 12 |
 
 macOS on an Apple M1, Linux on an AMD EPYC 9V45; compare within a row. *Tuned* is an MTU of 65520 set by hand, and passt
-runs with vhost-user, its fastest way. Idle, a VM costs netd 0.000 % of the processor with vz and 0.005 % with QEMU.
+runs with vhost-user, its fastest way to a VM. Idle, a VM costs netd 0.000 % of the processor with vz and 0.005 % with QEMU.
 [Lima, latency, processor time, other processors, and how it was measured](docs/benchmarks.md)
 
 ## Learn more
