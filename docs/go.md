@@ -14,6 +14,7 @@ Needs Go 1.26. The netd program is part of it, so there is nothing else to insta
 host, err := n.Forward("127.0.0.1:8080", "web", 80)      // a TCP port of the host leads to the VM
 host, err = n.ForwardUDP("127.0.0.1:8053", "web", 53)    // the same for UDP
 err = n.AddName("db.internal", vm.IP)                    // a name that all VMs can look up
+err = n.SetVMRules("web", "allow dns", "allow all:443", "deny all")   // what the VM may reach
 err = n.WaitPort(ctx, "web", 22)                         // until the VM accepts connections
 conn, err := n.Dial(ctx, "web", 22)                      // connect without a port on the host
 err = n.RemoveVM("web")
@@ -27,4 +28,4 @@ err = n.RemoveVM("web")
 * If your program has the hardened runtime, sign the library that
   `go/build.sh --vz OUT` makes with your team, and set `netd.VZLibrary` to its path.
 
-Forwards over IPv6: [network.md](network.md#forwards-from-the-host-to-a-vm).
+More in network.md: [rules](network.md#rules-what-vms-may-reach), [forwards over IPv6](network.md#forwards-from-the-host-to-a-vm).

@@ -8,7 +8,7 @@ pub mod cpu;
 pub mod dns_sd;
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -39,6 +39,26 @@ pub fn readable<const N: usize>(fds: &[RawFd; N], until: Option<Instant>) -> [bo
             _ => return p.map(|p| p.revents != 0),
         }
     }
+}
+
+/// Whether this computer has that address on any of its interfaces.
+pub fn is_our_address(ip: IpAddr) -> bool {
+    let mut list = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return true; // for all we know
+    }
+    let (mut found, mut at) = (false, list);
+    while let Some(i) = unsafe { at.as_ref() } {
+        // SAFETY: an address is as long as its family says.
+        found |= unsafe { i.ifa_addr.as_ref() }.is_some_and(|a| match i32::from(a.sa_family) {
+            libc::AF_INET => ip == IpAddr::from(unsafe { i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned() }.sin_addr.s_addr.to_ne_bytes()),
+            libc::AF_INET6 => ip == IpAddr::from(unsafe { i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() }.sin6_addr.s6_addr),
+            _ => false,
+        });
+        at = i.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
 }
 
 /// The number of a network interface.

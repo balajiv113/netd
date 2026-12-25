@@ -41,6 +41,7 @@ mod network_tests;
 mod ports;
 mod queue;
 mod resolver;
+mod rules;
 mod switch;
 mod token;
 mod writer;
@@ -78,6 +79,8 @@ use ports::{Data, Loan, Msg, Pair, Port};
 pub use ports::{Net, PortId};
 use queue::*;
 pub use resolver::Resolver;
+pub use rules::Rule;
+use rules::{Dest, Kind};
 use token::{ForwardId, TcpId, Token, UdpId};
 use writer::Writer;
 

@@ -23,7 +23,9 @@ impl Dev {
             return false;
         };
         if s.flags.has(RST) {
-            self.abort(tok, false);
+            if !self.try_ip6(tok) {
+                self.abort(tok, false);
+            }
             return false;
         }
         let now = self.now;

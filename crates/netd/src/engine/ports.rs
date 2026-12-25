@@ -15,7 +15,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::{Flow, MAX_PAIRS, OUR_MAC, Proto, Tcp, UNKNOWN, Udp};
+use super::{Flow, MAX_PAIRS, OUR_MAC, Proto, Rule, Tcp, UNKNOWN, Udp};
 use crate::protocol::ethernet::Mac;
 use crate::protocol::fragments::Pieces;
 use crate::system::Waker;
@@ -251,12 +251,14 @@ pub struct Port {
     flows: Mutex<HashMap<AnyFlow, usize>>,
     /// Of packets from the guest.
     pub pieces: Mutex<Pieces>,
+    /// For what the guest opens; these go before those of the network.
+    pub rules: RwLock<Vec<Rule>>,
 }
 
 impl Port {
     fn new(id: PortId, ip: Ipv4Addr) -> Self {
         let pair = |_| Pair { rx: Mutex::default(), waiters: Mutex::default(), waiting: AtomicBool::new(false), inbox: Inbox::new(), load: AtomicUsize::new(0) };
-        Port { id, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new((UNKNOWN, ip)), guest6: Mutex::default(), flows: Mutex::default(), pieces: Mutex::default() }
+        Port { id, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new((UNKNOWN, ip)), guest6: Mutex::default(), flows: Mutex::default(), pieces: Mutex::default(), rules: RwLock::default() }
     }
 
     /// Who is in charge of a flow; with `claim`, `pair` is from now on if
@@ -324,17 +326,20 @@ pub struct Net {
     ports: RwLock<BTreeMap<PortId, Arc<Port>>>,
     last: AtomicUsize,
     macs: RwLock<HashMap<Mac, PortId>>,
+    /// For what all guests open.
+    pub rules: RwLock<Vec<Rule>>,
 }
 
 impl Net {
     pub fn new(ips: impl IntoIterator<Item = Ipv4Addr>) -> Arc<Self> {
-        let net = Arc::new(Net { ports: RwLock::default(), last: AtomicUsize::new(0), macs: RwLock::default() });
-        ips.into_iter().for_each(|ip| drop(net.add(ip)));
+        let net = Arc::new(Net { ports: RwLock::default(), last: AtomicUsize::new(0), macs: RwLock::default(), rules: RwLock::default() });
+        ips.into_iter().for_each(|ip| drop(net.add(ip, vec![])));
         net
     }
 
-    pub fn add(&self, ip: Ipv4Addr) -> Arc<Port> {
+    pub fn add(&self, ip: Ipv4Addr, rules: Vec<Rule>) -> Arc<Port> {
         let p = Arc::new(Port::new(PortId(self.last.fetch_add(1, Ordering::Relaxed)), ip));
+        *p.rules.write().unwrap() = rules;
         self.ports.write().unwrap().insert(p.id, p.clone());
         p
     }
@@ -411,7 +416,7 @@ mod tests {
         assert!(n.learn(mac, PortId(1)));
         n.remove(PortId(1));
         assert_eq!((n.find(&mac), n.owns_ip(Ipv4Addr::new(10, 0, 0, 2))), (None, false));
-        assert_eq!(n.add(Ipv4Addr::new(10, 0, 0, 2)).id, PortId(2));
+        assert_eq!(n.add(Ipv4Addr::new(10, 0, 0, 2), vec![]).id, PortId(2));
         assert_eq!(n.others(PortId(2)).iter().map(|p| p.id).collect::<Vec<_>>(), [PortId(0)]);
     }
 }

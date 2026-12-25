@@ -17,10 +17,10 @@ pub const USAGE: &str = "usage: netd COMMAND [--control PATH] ...
 with the control socket of a running netd, by default $NETD_CONTROL:
   info                                  show the network's addresses
   vm list                               name, address, MAC address, link, state, socket and IPv6 address of all VMs
-  vm add NAME --path PATH [--link LINK] [--mac MAC] [--ip IP]
+  vm add NAME --path PATH [--link LINK] [--mac MAC] [--ip IP] [--rule RULE]...
                                         make a socket for the hypervisor of a new VM; LINK is
                                         vhost-user, stream, dgram or vz
-  vm exec NAME [--link LINK] [--mac MAC] [--ip IP] -- COMMAND...
+  vm exec NAME [--link LINK] [--mac MAC] [--ip IP] [--rule RULE]... -- COMMAND...
                                         start COMMAND, a hypervisor, with a VM's connection in place of {fd},
                                         or {path} on Linux; the VM is removed when it ends. By default for QEMU,
                                         on Linux: -chardev socket,id=c0,path={path} -netdev vhost-user,id=n0,chardev=c0
@@ -32,13 +32,16 @@ with the control socket of a running netd, by default $NETD_CONTROL:
                                         with [IPV6]:PORT they come to the VM's IPv6 address
   forward remove ADDR:PORT[/udp]
   dns list | dns add NAME IP | dns remove NAME
-                                        names that VMs can look up
+                                        names that VMs can look up; '*.NAME' is for all below
+  rule list [--vm VM]
+  rule set [RULE]... [--vm VM]          replace what VMs may open beyond their network, such as 'allow host:8080'
+                                        'deny 10.0.0.0/8'; see --rule. Those of one VM go before those for all
   wait [VM:]PORT [--timeout SECONDS]    wait until a VM accepts connections
   connect [VM:]PORT                     connect standard input and output to a port of a VM
                                         (ssh -o ProxyCommand='netd connect vm1:22' user@vm1)
   call JSON                             send a request, and print the answer";
 
-const COMMANDS: [&str; 7] = ["info", "vm", "forward", "dns", "wait", "connect", "call"];
+const COMMANDS: [&str; 8] = ["info", "vm", "forward", "dns", "rule", "wait", "connect", "call"];
 
 /// Options and the rest of a command line.
 #[derive(Default, Debug)]
@@ -72,6 +75,12 @@ impl Args {
 
     fn option(&mut self, name: &str) -> Option<String> {
         let i = self.options.iter().rposition(|o| o.0 == name)?;
+        Some(self.options.remove(i).1)
+    }
+
+    /// Of an option that can be there more than once.
+    fn first(&mut self, name: &str) -> Option<String> {
+        let i = self.options.iter().position(|o| o.0 == name)?;
         Some(self.options.remove(i).1)
     }
 
@@ -119,6 +128,7 @@ fn action(mut a: Args) -> Result<Action, String> {
                     link,
                     path: a.option("path"),
                     once: false,
+                    rules: std::iter::from_fn(|| a.first("rule")).map(|r| r.parse()).collect::<Result<_, _>>()?,
                 };
                 let has_path = matches!(&r, Request::VmAdd { path: Some(_), .. });
                 if how == "exec" {
@@ -154,6 +164,11 @@ fn action(mut a: Args) -> Result<Action, String> {
             "add" => Request::DnsAdd { name: a.word("the name")?, ip: parse(&a.word("the address")?, "address")? },
             "remove" => Request::DnsRemove { name: a.word("the name")? },
             w => return Err(format!("unknown command dns {w}")),
+        },
+        "rule" => match a.word("list or set")?.as_str() {
+            "list" => Request::RulesList { vm: a.option("vm") },
+            "set" => Request::RulesSet { vm: a.option("vm"), rules: a.words.drain(..).map(|r| r.parse()).collect::<Result<_, _>>()? },
+            w => return Err(format!("unknown command rule {w}")),
         },
         "wait" | "connect" => {
             let (vm, port) = target(&a.word("the VM's port")?)?;
@@ -202,6 +217,7 @@ fn show(r: &Request, v: &Value) -> String {
         Request::VmAdd { .. } => vm(v),
         Request::ForwardList {} => list(&forward),
         Request::ForwardAdd { .. } => forward(v),
+        Request::RulesList { .. } => list(&|r| text(r) + "\n"),
         Request::Info {} | Request::DnsList {} => v.as_object().into_iter().flatten().map(|(k, v)| format!("{k}\t{}\n", text(v))).collect(),
         _ => String::new(),
     }
@@ -321,6 +337,13 @@ mod tests {
         assert_eq!(request("forward add [::1]:0 [fd00::15]:80"), serde_json::json!({"cmd": "forward_add", "host": "[::1]:0", "vm": "fd00::15", "port": 80}));
         assert_eq!(request("forward remove [::1]:53/udp"), serde_json::json!({"cmd": "forward_remove", "proto": "udp", "host": "[::1]:53"}));
         assert_eq!(request("wait 22 --timeout 1.5"), serde_json::json!({"cmd": "wait_port", "vm": "", "port": 22, "timeout_ms": 1500}));
+        let words = |w: &[&str]| match action(Args::parse(w.iter().map(|w| w.to_string())).unwrap()) {
+            Ok(Action::Request(r)) => serde_json::to_value(r).unwrap(),
+            _ => panic!("{w:?}"),
+        };
+        assert_eq!(words(&["rule", "set", "allow dns", "deny all", "--vm", "a"]), serde_json::json!({"cmd": "rules_set", "vm": "a", "rules": ["allow dns", "deny all"]}));
+        assert_eq!(words(&["rule", "set"]), serde_json::json!({"cmd": "rules_set", "rules": []}));
+        assert_eq!(words(&["vm", "add", "a", "--path", "/a", "--rule", "allow dns", "--rule", "deny all"])["rules"], serde_json::json!(["allow dns", "deny all"]));
         assert!(matches!(parsed("vm exec a -- qemu --x {fd}"), Ok(Action::Exec(_, _, c)) if c == ["qemu", "--x", "{fd}"]));
         for (bad, why) in [
             ("vm add a", "--path"),

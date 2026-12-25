@@ -67,7 +67,10 @@ impl Dev {
         if flow.remote.port == dns::PORT && self.is_dns(flow.remote.ip) && len <= 512 {
             let mut q = vec![0u8; len];
             segs_read(whole, off, &mut q);
-            if let Some(r) = dns::reply(&q, |name| self.names.find(name)) {
+            let own = dns::reply(&q, |name| self.names.find(name));
+            // Without an answer the guest would ask again and again.
+            let denied = || self.target(flow.remote, Some(Proto::Udp)).is_none().then(|| dns::refuse(&q)).flatten();
+            if let Some(r) = own.or_else(denied) {
                 self.push_frame(udp::frame(Macs { to: self.guest_mac, from: OUR_MAC }, flow.remote, flow.guest, &r));
                 return;
             }
@@ -113,7 +116,7 @@ impl Dev {
     }
 
     fn open_udp(&mut self, flow: Flow) -> Option<UdpId> {
-        let dst = self.target(flow.remote)?;
+        let dst = self.target(flow.remote, (flow.remote.port != 0).then_some(Proto::Udp))?;
         let sock = if flow.remote.port == 0 {
             Sock::Ping(os::ping_socket(dst).ok()?, self.next_tok as u16)
         } else {

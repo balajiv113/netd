@@ -20,7 +20,7 @@ mod protocol;
 mod system;
 mod vm;
 
-pub use network::{Forward, Info, Link, Mac, Network, NewVm, Options, Proto, Subnet, Subnet6, Vm};
+pub use network::{Forward, Info, Link, Mac, Network, NewVm, Options, Proto, Rule, Subnet, Subnet6, Vm};
 
 use std::process::exit;
 

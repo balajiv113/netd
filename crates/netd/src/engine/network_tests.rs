@@ -279,6 +279,43 @@ fn ipv6_can_be_chosen() {
 }
 
 #[test]
+fn rules_keep_guests_from_what_is_outside() {
+    let rules = |l: &[&str]| l.iter().map(|r| r.parse().unwrap()).collect::<Vec<crate::Rule>>();
+    let web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = web.local_addr().unwrap().port();
+    let net = Network::start(Options { rules: rules(&["deny all"]), ..Options::default() }).unwrap();
+    let (vm, t) = plugged(&net, "a", 1);
+    let mut sport = 1000;
+    let mut opens = |to: [u8; 4]| {
+        sport += 1;
+        let mut b = vec![0u8; ETH + IP4 + TCP];
+        let at = ip::write(&mut b, Macs { to: OUR_MAC, from: t.mac }, vm.ip.into(), Ipv4Addr::from(to).into(), Protocol::TCP, TCP);
+        tcp::Header { sport, dport: port, seq: Seq(1), flags: SYN, wnd: 1000, ..Default::default() }.write(&mut b[at..]);
+        t.send(&b);
+        tcp::Header::parse(&t.recv().unwrap()[ETH + IP4..]).unwrap().flags == SYN | ACK
+    };
+    let host = [192, 168, 5, 2];
+    assert!(!opens(host));
+    // Those of the guest go first.
+    net.set_rules(Some("a"), rules(&[&format!("allow host:{port}/tcp")])).unwrap();
+    assert!(opens(host));
+    net.set_rules(Some("a"), rules(&["deny host"])).unwrap();
+    net.set_rules(None, vec![]).unwrap();
+    assert!(!opens(host));
+    assert_eq!((net.rules(Some("a")).unwrap(), net.rules(None).unwrap()), (rules(&["deny host"]), vec![]));
+    assert!(net.set_rules(Some("b"), vec![]).is_err());
+
+    // Without DNS there are still netd's own names, and a clear answer.
+    net.set_rules(Some("a"), rules(&["deny dns"])).unwrap();
+    assert!(opens(host));
+    for (name, code) in [(&b"\x01a\x08internal\0"[..], 0), (b"\x01a\x03com\0", 5)] {
+        let q = [b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0", name, b"\0\x01\0\x01"].concat();
+        t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), &q));
+        assert_eq!(t.recv().unwrap()[ETH + IP4 + UDP + 3] & 15, code);
+    }
+}
+
+#[test]
 fn answers_names_and_guards_the_host() {
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = web.local_addr().unwrap().port();
@@ -314,6 +351,15 @@ fn answers_names_and_guards_the_host() {
         net.add_name("db", Ipv4Addr::new(9, 9, 9, 9).into()).unwrap();
         assert_eq!((ask("db"), ask("db.internal")), (Some(9), Some(16)));
         net.remove_name("db").unwrap();
+        // All below a name, but for those that somebody has.
+        net.add_name("*.internal", Ipv4Addr::new(9, 9, 9, 8).into()).unwrap();
+        net.add_name("*.b.internal", Ipv4Addr::new(9, 9, 9, 7).into()).unwrap();
+        assert_eq!((ask("x.internal"), ask("a.b.internal"), ask("b.internal"), ask("internal")), (Some(8), Some(7), Some(8), None));
+        assert_eq!((ask("db.internal"), ask("host.internal"), ask("host")), (Some(16), Some(2), None));
+        for name in ["*.internal", "*.b.internal"] {
+            net.remove_name(name).unwrap();
+        }
+        assert!(["*", "a.*.b", "*a.b", "*."].iter().all(|n| net.add_name(n, Ipv4Addr::LOCALHOST.into()).is_err()));
         net.remove_vm("Db").unwrap();
         assert!(net.names().len() == 1 && ask("db.internal") != Some(16));
 

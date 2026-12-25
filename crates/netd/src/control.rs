@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::network::{Link, Mac, Network, NewVm, Proto};
+use crate::network::{Link, Mac, Network, NewVm, Proto, Rule};
 use crate::system as os;
 
 /// The version of what is below. Additions do not change it.
@@ -51,6 +51,8 @@ pub enum Request {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         once: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rules: Vec<Rule>,
     },
     VmRemove { vm: String },
     /// All `Vm`s.
@@ -74,6 +76,16 @@ pub enum Request {
     DnsRemove { name: String },
     /// An object of names and addresses.
     DnsList {},
+    /// Without `vm` they are for all; those of a guest go first.
+    RulesSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vm: Option<String>,
+        rules: Vec<Rule>,
+    },
+    RulesList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vm: Option<String>,
+    },
     /// The connection's descriptor comes along with the answer.
     Dial {
         #[serde(default)]
@@ -105,7 +117,7 @@ pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Op
             spawn(move || serve(&net, &ours)).map_err(|e| e.to_string())?;
             Ok((Value::Null, Some(theirs.into())))
         }
-        Request::VmAdd { name, mac, ip, link, path, once } => value(net.add_vm(NewVm { name, mac, ip, link, path, once, socket: fd })?),
+        Request::VmAdd { name, mac, ip, link, path, once, rules } => value(net.add_vm(NewVm { name, mac, ip, link, path, once, rules, socket: fd })?),
         Request::VmRemove { vm } => value(net.remove_vm(&vm)?),
         Request::VmList {} => value(net.vms()),
         Request::ForwardAdd { proto, host, vm, port } => {
@@ -117,6 +129,8 @@ pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Op
         Request::DnsAdd { name, ip } => value(net.add_name(&name, ip)?),
         Request::DnsRemove { name } => value(net.remove_name(&name)?),
         Request::DnsList {} => value(net.names()),
+        Request::RulesSet { vm, rules } => value(net.set_rules(vm.as_deref(), rules)?),
+        Request::RulesList { vm } => value(net.rules(vm.as_deref())?),
         Request::Dial { vm, port, timeout_ms } => Ok((Value::Null, Some(net.dial(&vm, port, Duration::from_millis(timeout_ms))?.into()))),
         Request::WaitPort { vm, port, timeout_ms } => value(net.wait_port(&vm, port, Duration::from_millis(timeout_ms))?),
     }

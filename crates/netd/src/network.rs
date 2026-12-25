@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::engine::Proto;
+pub use crate::engine::{Proto, Rule};
 use crate::engine::{self, Attached, Listener, Names, Source, Switch, To};
 pub use crate::protocol::ethernet::Mac;
 use crate::protocol::ip::Net6;
@@ -172,6 +172,8 @@ pub struct Options {
     pub aliases: Vec<IpAddr>,
     /// Whether guests reach the host's loopback at all.
     pub host_access: bool,
+    /// What guests may open connections to beyond their network; all without.
+    pub rules: Vec<Rule>,
     /// A file that keeps the addresses of guests that have a fixed MAC address:
     /// a JSON object of IP and MAC addresses.
     pub leases: Option<PathBuf>,
@@ -181,7 +183,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { subnet: Subnet::default(), subnet6: Some(Subnet6::default()), resolver: None, aliases: vec![], host_access: true, leases: None, busy_poll: Duration::from_micros(50) }
+        Options { subnet: Subnet::default(), subnet6: Some(Subnet6::default()), resolver: None, aliases: vec![], host_access: true, rules: vec![], leases: None, busy_poll: Duration::from_micros(50) }
     }
 }
 
@@ -196,6 +198,8 @@ pub struct NewVm {
     /// By default the next one that is free.
     pub ip: Option<Ipv4Addr>,
     pub link: Link,
+    /// These go before those of the network.
+    pub rules: Vec<Rule>,
     /// The name of the socket that netd makes for the hypervisor. The guest
     /// stays until it is removed, also while no hypervisor is there.
     pub path: Option<String>,
@@ -379,7 +383,7 @@ impl Network {
             };
             guests.reserved = serde_json::from_slice(&read).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let names = Arc::new(Names::default());
+        let names = Arc::new(Names::new([Some(gateway.into()), o.subnet6.map(|s| s.gateway().into())].into_iter().flatten().collect()));
         let resolver = engine::Resolver::new(o.resolver).map_err(|e| format!("the DNS server for guests: {e}"))?;
         let switch = Switch::new(engine::Config {
             gateway,
@@ -392,6 +396,7 @@ impl Network {
             loopback: o.host_access,
             busy_poll: o.busy_poll,
         });
+        switch.set_rules(o.rules);
         Ok(Network(Arc::new(Inner { subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, _resolver: resolver, guests: Mutex::new(guests) })))
     }
 
@@ -453,7 +458,7 @@ impl Network {
             }
         };
         // Its end waits for the lock on the guests.
-        let served = self.0.switch.attach(new.link, source, ip, gone).map_err(|e| match &new.path {
+        let served = self.0.switch.attach(new.link, source, ip, new.rules, gone).map_err(|e| match &new.path {
             Some(p) => format!("{p}: {e}"),
             None => format!("{}: {e}", new.name),
         })?;
@@ -513,11 +518,11 @@ impl Network {
         self.0.guests.lock().unwrap().find(vm).map(Entry::vm)
     }
 
-    /// Its IPv6 address stands for the VM at that address, everything else for
-    /// its IPv4 one.
+    /// An address stands for the VM at that one, and a name for the IPv4 one, and
+    /// for the IPv6 one if that is refused.
     fn target(&self, vm: &str, port: u16) -> Result<(String, Arc<Attached>, To), String> {
         let (name, served) = self.served(vm)?;
-        Ok((name, served, To { port, ip6: vm.parse::<Ipv6Addr>().is_ok() }))
+        Ok((name, served, To { port, ip6: vm.parse::<Ipv6Addr>().is_ok(), or6: vm.parse::<IpAddr>().is_err() }))
     }
 
     fn served(&self, vm: &str) -> Result<(String, Arc<Attached>), String> {
@@ -526,8 +531,8 @@ impl Network {
 
     /// Has connections or datagrams to an address of the host go to a port of a guest, given
     /// by name or address, or the first if `vm` is empty. They come to the
-    /// guest's IPv6 address if `vm` is that, and else to the IPv4 one, whatever `host` is. The address
-    /// is returned, as the host picks the port if it is 0.
+    /// guest's IPv6 address if `vm` is that, and else to the IPv4 one, whatever `host` is. With a
+    /// name, TCP connections that the guest refuses there are tried at its IPv6 address. The address of the host is returned, as the host picks the port if it is 0.
     pub fn forward(&self, proto: Proto, host: SocketAddr, vm: &str, port: u16) -> Result<SocketAddr, String> {
         let (name, served, to) = self.target(vm, port)?;
         if port == 0 {
@@ -548,8 +553,25 @@ impl Network {
 
     pub fn forwards(&self) -> Vec<Forward> {
         let guests = self.0.guests.lock().unwrap();
-        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|((proto, host), To { port, ip6 })| Forward { proto, host, vm: g.name.clone(), port, ip6 }).collect::<Vec<_>>();
+        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|((proto, host), To { port, ip6, .. })| Forward { proto, host, vm: g.name.clone(), port, ip6 }).collect::<Vec<_>>();
         guests.list.iter().flat_map(of).collect()
+    }
+
+    /// Decides what guests may open from now on, all or one of them, whose rules
+    /// go before those for all. Connections that were made stay.
+    pub fn set_rules(&self, vm: Option<&str>, rules: Vec<Rule>) -> Result<(), String> {
+        match vm {
+            Some(vm) => self.served(vm)?.1.set_rules(rules),
+            None => self.0.switch.set_rules(rules),
+        }
+        Ok(())
+    }
+
+    pub fn rules(&self, vm: Option<&str>) -> Result<Vec<Rule>, String> {
+        Ok(match vm {
+            Some(vm) => self.served(vm)?.1.rules(),
+            None => self.0.switch.rules(),
+        })
     }
 
     /// Connects to a TCP port of a guest without a port of the host that others
@@ -590,9 +612,11 @@ impl Network {
     }
 
     /// Gives a name an address in the guests' DNS, in place of the one it had.
+    /// `*.example.com` is for all names below that have no address of their own.
     pub fn add_name(&self, name: &str, ip: IpAddr) -> Result<(), String> {
         let name = plain(name);
-        if name.is_empty() || name.len() > 253 || name.split('.').any(|l| l.is_empty() || l.len() > 63) || !name.is_ascii() {
+        let rest = name.strip_prefix("*.").unwrap_or(&name);
+        if name.len() > 253 || rest.split('.').any(|l| l.is_empty() || l.len() > 63) || !rest.is_ascii() || rest.contains('*') {
             return Err(format!("bad host name {name:?}"));
         }
         self.0.names.add(name, ip);

@@ -47,6 +47,10 @@ type Options struct {
 	HostAliases []netip.Addr
 	// NoHostAccess keeps VMs from servers on the host's loopback.
 	NoHostAccess bool
+	// Rules are what VMs may open connections to beyond their own network, like
+	// "allow host:8080", "deny 10.0.0.0/8" and "deny all". The first that fits
+	// decides, and else it is allowed. More in docs/network.md.
+	Rules []string
 	// Leases is a file that keeps the addresses of VMs with a MAC address for
 	// the next time.
 	Leases string
@@ -84,6 +88,9 @@ func (o Options) Args() []string {
 	}
 	if o.NoHostAccess {
 		a = append(a, "--host-access", "off")
+	}
+	for _, r := range o.Rules {
+		a = append(a, "--rule", r)
 	}
 	if o.Leases != "" {
 		a = append(a, "--leases", o.Leases)
@@ -141,6 +148,8 @@ type VM struct {
 	// network is up, so ask VMs for it. With a DHCPv6 client that is the one
 	// with the last digits of IP: fd6e:6574:6400::15 for 192.168.5.15.
 	IP6 netip.Addr `json:"ip6"`
+	// Rules go before those of the network, for this VM alone.
+	Rules []string `json:"-"`
 	// Link is by default the fastest there is for the hypervisor. With QEMU,
 	// Stream does without sharing memory.
 	Link Link `json:"link,omitempty"`
@@ -369,7 +378,7 @@ func (n *Network) AddVM(vm VM) (added VM, err error) {
 	default:
 		return VM{}, fmt.Errorf("netd: unknown hypervisor %q", vm.Hypervisor)
 	}
-	added.Hypervisor, added.MemoryMB = vm.Hypervisor, vm.MemoryMB
+	added.Hypervisor, added.MemoryMB, added.Rules = vm.Hypervisor, vm.MemoryMB, vm.Rules
 	return added, err
 }
 
@@ -410,6 +419,9 @@ func (n *Network) newPath() (string, error) {
 // add adds a VM, whose socket is given or has a path.
 func (n *Network) add(vm VM, socket *os.File) (VM, error) {
 	r := request{Cmd: "vm_add", Name: vm.Name, MAC: vm.MAC, Link: vm.Link, Path: vm.Path}
+	if len(vm.Rules) > 0 {
+		r.Rules = &vm.Rules
+	}
 	if vm.IP.IsValid() {
 		r.IP = vm.IP.String()
 	}
@@ -433,7 +445,8 @@ func (n *Network) VMs() (list []VM, err error) {
 
 // Forward has connections to a TCP address of the host, like "127.0.0.1:8080",
 // go to a port of a VM, given by name or address. They come to its IPv6 address if
-// that is given, and else to the IPv4 one. The result is that address; the host picks the port if
+// that is given, and else to the IPv4 one; by name, a server that only listens on IPv6 is found too.
+// The result is the address of the host; the host picks the port if
 // it is 0.
 func (n *Network) Forward(host, vm string, port uint16) (netip.AddrPort, error) {
 	return n.forward("", host, vm, port)
@@ -468,7 +481,25 @@ func (n *Network) Forwards() (list []Forward, err error) {
 	return list, err
 }
 
-// AddName gives a name an address in the DNS of the VMs.
+// SetRules replaces Options.Rules, for what VMs open from now on. Connections that
+// were made stay. Without rules everything is allowed.
+func (n *Network) SetRules(rules ...string) error {
+	return n.setRules(nil, rules)
+}
+
+// SetVMRules replaces the rules of one VM, which go before those of the network.
+func (n *Network) SetVMRules(vm string, rules ...string) error {
+	return n.setRules(&vm, rules)
+}
+
+func (n *Network) setRules(vm *string, rules []string) error {
+	rules = append([]string{}, rules...) // null is no list
+	_, err := n.ask(context.Background(), request{Cmd: "rules_set", VM: vm, Rules: &rules}, nil, nil)
+	return err
+}
+
+// AddName gives a name an address in the DNS of the VMs. "*.example.com" is for all
+// names below that have no address of their own.
 func (n *Network) AddName(name string, ip netip.Addr) error {
 	_, err := n.ask(context.Background(), request{Cmd: "dns_add", Name: name, IP: ip.String()}, nil, nil)
 	return err
@@ -526,6 +557,8 @@ type request struct {
 	Host    string  `json:"host,omitempty"`
 	Port    uint16  `json:"port,omitempty"`
 	Timeout int64   `json:"timeout_ms,omitempty"`
+	// None is something else than no change.
+	Rules *[]string `json:"rules,omitempty"`
 }
 
 func (n *Network) ask(ctx context.Context, r request, file *os.File, result any) (*os.File, error) {

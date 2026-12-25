@@ -111,6 +111,7 @@ impl Dev {
         c.widest = self.window;
         c.need.syn = true;
         c.opened = opened;
+        c.or6 = gport.or6;
         if to != self.pair {
             self.port.hand_over((Proto::Tcp, flow), to, Msg::Tcp(Box::new(c)));
             return;
@@ -119,6 +120,21 @@ impl Dev {
             Ok(tok) => self.mark(tok),
             Err(e) => eprintln!("netd: watching a socket: {e}"),
         }
+    }
+
+    /// The guest refuses a connection of the host. If its IPv6 address is as good,
+    /// that is next. Returns whether it is.
+    pub fn try_ip6(&mut self, tok: TcpId) -> bool {
+        let Some(c) = self.tcp.get(&tok).filter(|c| c.or6 && c.state == State::SynSent) else { return false };
+        if self.net6.is_none() || self.port.guest6.lock().unwrap().is_none() {
+            return false;
+        }
+        let Ok(fd) = c.fd.try_clone() else { return false };
+        self.poller.remove(c.fd.as_raw_fd());
+        let (port, opened) = (c.flow.guest.port, c.opened.clone());
+        self.remove(tok);
+        self.open_to_guest(fd, To { port, ip6: true, or6: false }, opened);
+        true
     }
 
     /// A new flow to the guest's port `gport` for the worker `to`. For the guest
@@ -147,12 +163,17 @@ impl Dev {
 
     /// Where a guest destination leads; None for addresses that would reach
     /// the host's loopback, its links or a group without going through an
-    /// alias.
-    pub fn target(&self, Endpoint { ip, port }: Endpoint) -> Option<SocketAddr> {
-        if self.is_dns(ip) && port == dns::PORT {
+    /// alias, and for what the rules deny. Without a protocol it is for a ping.
+    pub fn target(&self, Endpoint { ip, port }: Endpoint, proto: Option<Proto>) -> Option<SocketAddr> {
+        let is_dns = self.is_dns(ip) && port == dns::PORT;
+        let host = ip == self.lease.gateway || self.aliases.contains(&ip);
+        let kind = if is_dns { Kind::Dns } else if host { Kind::Host } else { Kind::Other };
+        if !self.allowed(&Dest { ip, port: proto.map(|p| (p, port)), kind }) {
+            return None;
+        }
+        if is_dns {
             return Some(self.resolver);
         }
-        let host = ip == self.lease.gateway || self.aliases.contains(&ip);
         if host {
             return self.loopback.then(|| SocketAddr::new(loopback(&ip), port));
         }
@@ -165,8 +186,12 @@ impl Dev {
         (!bad).then(|| SocketAddr::new(ip, port))
     }
 
+    fn allowed(&self, d: &Dest) -> bool {
+        rules::decide(&self.port.rules.read().unwrap(), d).or_else(|| rules::decide(&self.net.rules.read().unwrap(), d)).unwrap_or(true)
+    }
+
     pub fn open(&mut self, flow: Flow, s: &tcp::Header) {
-        let conn = match self.target(flow.remote) {
+        let conn = match self.target(flow.remote, Some(Proto::Tcp)) {
             Some(dst) if self.tcp.len() < MAX_TCP => connect_nb(dst).inspect(|(fd, _)| set_buffers(fd.as_raw_fd(), dst.ip())),
             _ => Err(io::ErrorKind::ConnectionRefused.into()),
         };

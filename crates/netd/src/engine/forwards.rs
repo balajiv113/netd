@@ -75,11 +75,13 @@ pub struct Forwards {
 pub struct To {
     pub port: u16,
     pub ip6: bool,
+    /// At the IPv6 one too, if it refuses a TCP connection at the other.
+    pub or6: bool,
 }
 
 impl From<u16> for To {
     fn from(port: u16) -> Self {
-        To { port, ip6: false }
+        To { port, ip6: false, or6: false }
     }
 }
 

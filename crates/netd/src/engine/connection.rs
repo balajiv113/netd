@@ -93,6 +93,8 @@ pub struct Tcp {
     pub state: State,
     /// Waits for the guest to accept.
     pub opened: Option<SyncSender<()>>,
+    /// If the guest refuses, its IPv6 address is next.
+    pub or6: bool,
     pub queued: bool,
     /// On the list of connections to visit before the worker sleeps.
     pub later: bool,
@@ -186,6 +188,7 @@ impl Tcp {
             fd,
             state,
             opened: None,
+            or6: false,
             queued: false,
             later: false,
             need: Need::default(),

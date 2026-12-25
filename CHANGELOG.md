@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+* Rules for what VMs may reach, for the whole network or one VM: `--rule 'deny 10.0.0.0/8'`, `netd rule set`,
+  and `Rules`, `SetRules` and `SetVMRules` in Go. They can be changed while VMs run.
+* `host.internal` is the host, and names can be added for everything below: `*.apps.test`.
+* A forward to a VM's name also finds a TCP server that only listens on IPv6.
+
 ## 0.1.0-alpha.2
 
 ```sh

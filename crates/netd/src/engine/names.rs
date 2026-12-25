@@ -12,11 +12,19 @@ use crate::protocol::dns::DOMAIN;
 #[derive(Default)]
 pub struct Names {
     /// Those that were added. They come first.
+    ///
+    /// With `*.` in front, one is for all names below it that nobody else has.
     added: RwLock<HashMap<String, IpAddr>>,
+    /// The host, which is `host.internal`.
+    host: Vec<IpAddr>,
     guests: RwLock<HashMap<String, Arc<Port>>>,
 }
 
 impl Names {
+    pub fn new(host: Vec<IpAddr>) -> Self {
+        Names { host, ..Self::default() }
+    }
+
     pub fn add(&self, name: String, ip: IpAddr) {
         self.added.write().unwrap().insert(name, ip);
     }
@@ -37,6 +45,14 @@ impl Names {
     /// A guest `web` is `web.internal`, and also `web` for clients that do not
     /// add the domain they get over DHCP.
     pub fn find(&self, name: &str) -> Option<Vec<IpAddr>> {
+        self.exactly(name).or_else(|| {
+            let added = self.added.read().unwrap();
+            let mut above = name.match_indices('.').map(|(i, _)| &name[i..]);
+            above.find_map(|n| added.get(&format!("*{n}"))).map(|ip| vec![*ip])
+        })
+    }
+
+    fn exactly(&self, name: &str) -> Option<Vec<IpAddr>> {
         if let Some(ip) = self.added.read().unwrap().get(name) {
             return Some(vec![*ip]);
         }
@@ -46,7 +62,9 @@ impl Names {
             None if name.contains('.') => return None,
             None => name,
         };
-        let port = self.guests.read().unwrap().get(guest)?.clone();
+        let Some(port) = self.guests.read().unwrap().get(guest).cloned() else {
+            return (guest == "host" && guest != name && !self.host.is_empty()).then(|| self.host.clone());
+        };
         let ip6 = *port.guest6.lock().unwrap();
         Some([Some(IpAddr::V4(port.ip)), ip6.map(IpAddr::V6)].into_iter().flatten().collect())
     }

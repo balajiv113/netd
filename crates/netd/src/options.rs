@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use crate::network::{self, Link, Network, NewVm, Options, Proto, Subnet, Subnet6};
+use crate::network::{self, Link, Network, NewVm, Options, Proto, Rule, Subnet, Subnet6};
 use crate::control;
 use crate::system::cpu;
 
@@ -40,6 +40,9 @@ pub const USAGE: &str = "usage: netd [run] [options]
   --leases FILE            keep the IP addresses of guests that are added with a MAC address in FILE
   --dns-name NAME=IP       answer DNS queries for NAME (repeatable)
   --host-access on|off     whether guests reach servers on the host's loopback (default on)
+  --rule RULE              what guests may open beyond their own network: 'deny 10.0.0.0/8', 'allow host:8080/tcp',
+                           'allow [fd00::/8]:80-90', 'deny all'. The first that fits decides, and
+                           else it is allowed. host is this computer, dns the DNS server (repeatable)
   --host-alias IP          guest-visible address that maps to host loopback (repeatable)
   --busy-poll-us US        keep polling active connections this long
                            before sleeping (default 50, 0 = event driven only)";
@@ -53,6 +56,7 @@ pub struct Config {
     leases: Option<String>,
     names: Vec<(String, IpAddr)>,
     no_host_access: bool,
+    rules: Vec<Rule>,
     dns: Option<SocketAddr>,
     forwards: Vec<ForwardSpec>,
     control: Option<String>,
@@ -108,6 +112,7 @@ pub fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Resu
                     _ => return Err(format!("--host-access is on or off, not {v}")),
                 }
             }
+            "--rule" => c.rules.push(v.parse()?),
             "--host-alias" => c.aliases.push(parse(&v, "alias")?),
             "--busy-poll-us" => c.busy_poll = Some(Duration::from_micros(parse(&v, "microseconds")?)),
             _ => return Err(format!("unknown option {a}")),
@@ -139,6 +144,7 @@ impl Config {
             resolver: self.dns,
             aliases: self.aliases.clone(),
             host_access: !self.no_host_access,
+            rules: self.rules.clone(),
             leases: self.leases.clone().map(Into::into),
             busy_poll: self.busy_poll.unwrap_or(default.busy_poll),
         })?;
@@ -199,6 +205,7 @@ mod tests {
             ("--control-fd 3", "is for the netd program"),
             ("--subnet 10.0.0.1/8", "does not begin there"),
             ("--host-access no", "on or off"),
+            ("--rule deny everything", "look like"),
         ] {
             let e = parse_lines(bad).err().unwrap();
             assert!(e.contains(why), "{bad}: {e}");

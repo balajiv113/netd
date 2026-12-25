@@ -52,7 +52,7 @@ func fails(t *testing.T, err error, why string) {
 
 func TestEverythingWithoutAVM(t *testing.T) {
 	control := filepath.Join("/tmp", "netd-go-test-"+strconv.Itoa(os.Getpid()))
-	n := spawn(t, Options{Subnet: "10.7.0.0/24", Control: control, HostAliases: []netip.Addr{netip.MustParseAddr("10.7.0.9")}})
+	n := spawn(t, Options{Subnet: "10.7.0.0/24", Control: control, HostAliases: []netip.Addr{netip.MustParseAddr("10.7.0.9")}, Rules: []string{"deny 10.0.0.0/8"}})
 	defer os.Remove(control)
 	if i := n.Info(); i.Gateway != netip.MustParseAddr("10.7.0.2") || i.Subnet != netip.MustParsePrefix("10.7.0.0/24") || i.PID == os.Getpid() {
 		t.Fatal(i)
@@ -92,6 +92,25 @@ func TestEverythingWithoutAVM(t *testing.T) {
 	}
 	fails(t, n.Unforward(host.String()), "not forwarded")
 	check(t, n.UnforwardUDP(host.String()))
+	b, err := n.AddVM(VM{Name: "b", Link: Stream, Rules: []string{"allow dns", "deny all"}})
+	check(t, err)
+	rules := func(vm string) string {
+		b, _, err := n.call(context.Background(), []byte(`{"cmd":"rules_list"`+vm+`}`), nil)
+		check(t, err)
+		return string(b)
+	}
+	for _, r := range [][2]string{{"", `{"ok":["deny 10.0.0.0/8"]}`}, {`,"vm":"b"`, `{"ok":["allow dns","deny all"]}`}, {`,"vm":"a"`, `{"ok":[]}`}} {
+		if got := rules(r[0]); got != r[1] {
+			t.Fatal(got, r)
+		}
+	}
+	check(t, n.SetRules())
+	check(t, n.SetVMRules(b.Name, "deny host:22"))
+	if rules("") != `{"ok":[]}` || rules(`,"vm":"b"`) != `{"ok":["deny host:22"]}` {
+		t.Fatal(rules(""), rules(`,"vm":"b"`))
+	}
+	fails(t, n.SetRules("deny example.com"), "bad rule")
+	check(t, n.RemoveVM("b"))
 	check(t, n.AddName("db.internal", a.IP))
 	names, err := n.Names()
 	check(t, err)

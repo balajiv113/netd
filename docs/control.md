@@ -43,7 +43,7 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 |---|---|---|
 | `info` | | `version`, `protocol`, `pid`, `subnet`, `gateway`, `dns`, `mtu`, and with IPv6 `subnet6`, `gateway6`, `dns6`; `cpu_flags` if QEMU's `-cpu host` needs an addition for full speed on this computer |
 | `control` | | null, and a descriptor: another connection for requests |
-| `vm_add` | `name`, `mac`, `ip`, `link`, `path`, `once`, all optional | the VM |
+| `vm_add` | `name`, `mac`, `ip`, `link`, `path`, `once`, `rules`, all optional | the VM |
 | `vm_remove` | `vm` | null |
 | `vm_list` | | a list of VMs: `name`, `ip`, `mac`, `link`, `path`, `connected`, and `ip6` once the VM uses an IPv6 address |
 | `forward_add` | `proto`, `host`, `vm`, `port` | the same |
@@ -52,13 +52,17 @@ $ netd call '{"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "web", "port": 
 | `dns_add` | `name`, `ip` | null |
 | `dns_remove` | `name` | null |
 | `dns_list` | | an object of names and addresses |
+| `rules_set` | `vm`, `rules` | null |
+| `rules_list` | `vm` | a list of rules |
 | `dial` | `vm`, `port`, `timeout_ms` | null, and a descriptor |
 | `wait_port` | `vm`, `port`, `timeout_ms` | null |
 
 * `vm` is a VM's name, or one of its IP addresses. With its IPv6 address, forwards,
-  `dial` and `wait_port` reach the VM over IPv6, and otherwise over IPv4; forwards
+  `dial` and `wait_port` reach the VM over IPv6. By name that is only so if it refuses over IPv4; forwards
   to IPv6 have `"ip6": true` in results. Without `vm`, forwards, `dial` and `wait_port`
-  take the first VM.
+  take the first VM, and `rules_set` and `rules_list` mean the network's own rules.
+* `rules` is a list like `["allow host:8080", "deny all"]`, as in [network.md](network.md#rules-what-vms-may-reach).
+  An empty one allows everything.
 * `host` is an address of the host like `127.0.0.1:8080`. With port 0 the host
   picks one, and the result has it.
 * `proto` is `tcp`, also if it is missing, or `udp`. Results have it for UDP only.

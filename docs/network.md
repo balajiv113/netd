@@ -49,6 +49,37 @@ curl http://192.168.5.16/                  # in VM 1, to VM 2
 curl http://[fd6e:6574:6400::16]/          # the same over IPv6
 ```
 
+### Rules: what VMs may reach
+
+Without rules a VM reaches everything that the host does. Rules limit that, for all VMs or for one, from
+outside the VMs:
+
+```sh
+netd --rule 'deny 10.0.0.0/8' --rule 'deny fd00::/8' ...                    # keep all VMs out of the office network
+netd vm exec agent --rule 'allow dns' --rule 'allow all:443' --rule 'deny all' -- ...    # one VM: only HTTPS
+netd rule set --vm agent 'allow 203.0.113.7:443/tcp' 'deny all'             # replace its rules while it runs
+netd rule list --vm agent
+```
+
+In Go: `Rules` of `netd.Options` and `netd.VM`, `n.SetRules(...)` and `n.SetVMRules("agent", ...)`.
+
+| A rule is `allow` or `deny`, and | |
+|---|---|
+| `all` | everything, also the host and DNS |
+| `host` | this computer: 192.168.5.2, and its addresses in other networks |
+| `dns` | names that netd has to ask the host for; its [own names](#dns) are always answered |
+| `10.0.0.0/8`, `10.1.2.3`, `fd00::/8` | addresses |
+| any of them with `:443`, `:8000-8080`, `:53/udp`, `:443/tcp` | only these ports; without a protocol, TCP and UDP. IPv6 needs brackets: `[fd00::/8]:443` |
+
+* The first rule that fits decides: those of the VM, then those of the network. If none fits, it is allowed.
+* A denied TCP connection is refused at once, a DNS query too; other UDP packets and pings get no answer.
+* Rules are for what a VM opens. Forwards into it still work, and so do connections that were open before a
+  change.
+* VMs of one network always reach each other, and could pass something on. Put a VM that must not into a network
+  of its own, with another netd.
+* Names are not possible in rules, only addresses.
+* A VM that may ask DNS can also send data out in the names it asks for. `deny dns` prevents that.
+
 ### Forwards: from the host to a VM
 
 A forward is a port of the host that leads to a port of a VM. Which address of the *host*
@@ -69,8 +100,8 @@ n.Forward("127.0.0.1:8080", "web", 80)                    // TCP, to the IPv4 ad
 n.ForwardUDP("[::1]:8053", "fd6e:6574:6400::15", 53)      // UDP, to the IPv6 address
 ```
 
-* A VM's name stands for its IPv4 address. Give the IPv6 address for a service that
-  only listens there.
+* A VM's name stands for its IPv4 address, and for TCP also for the IPv6 one if the VM refuses at the first. So
+  a server that only listens on IPv6 is found too. For UDP, give the IPv6 address.
 * With `127.0.0.1` or `[::1]` only this computer can connect. `0.0.0.0:8080` and
   `[::]:8080` let the whole network in.
 * The VM sees 192.168.5.2 or fd6e:6574:6400::2 as the sender, not the client's address.
@@ -83,6 +114,7 @@ VMs learn the DNS server 192.168.5.3 over DHCP, and fd6e:6574:6400::3 over IPv6.
 1. A name that you have added is answered by netd itself.
 2. So is the name of a VM: one added as `web` is `web` and `web.internal` for all VMs, with its IPv4 and
    IPv6 address, for as long as it is part of the network. The domain `internal` comes over DHCP.
+   `host.internal` is the host, unless a VM has that name.
 3. Everything else is answered as the host itself would, over UDP or TCP, and follows the host at once when it
    gets another Wi-Fi or a VPN:
    * On macOS the system's resolver answers. VMs reach the names that only a VPN's DNS server knows,
@@ -97,6 +129,7 @@ host's address, 192.168.5.2.
 ```sh
 netd dns add db.internal 192.168.5.16            # an IPv4 address (A)
 netd dns add db6.internal fd6e:6574:6400::16     # an IPv6 address (AAAA)
+netd dns add '*.apps.test' 192.168.5.16          # every name below apps.test that has no address of its own
 ```
 
 In Go: `n.AddName("db.internal", vm.IP)`. A name that you add has one address, and goes

@@ -136,6 +136,15 @@ impl Attached {
         *self.port.guest6.lock().unwrap()
     }
 
+    /// For what it opens from now on, before those of the network.
+    pub fn set_rules(&self, rules: Vec<Rule>) {
+        *self.port.rules.write().unwrap() = rules;
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        self.port.rules.read().unwrap().clone()
+    }
+
     /// Ends its connections and frees its address and socket.
     pub fn detach(&self) {
         self.stop.stop();
@@ -155,9 +164,18 @@ impl Switch {
         Arc::new(Switch { cfg, net: Net::new([]) })
     }
 
+    /// For what all guests open from now on.
+    pub fn set_rules(&self, rules: Vec<Rule>) {
+        *self.net.rules.write().unwrap() = rules;
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        self.net.rules.read().unwrap().clone()
+    }
+
     /// Serves a guest until it is detached, or until the socket that it came
     /// with ends; `gone` is called then.
-    pub fn attach(self: &Arc<Self>, link: Link, source: Source, ip: Ipv4Addr, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
+    pub fn attach(self: &Arc<Self>, link: Link, source: Source, ip: Ipv4Addr, rules: Vec<Rule>, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
         let once = !matches!(source, Source::Path { once: false, .. });
         let mut first = Some(match source {
             Source::Path { path, .. } => (Place::bind(&path, link)?, Some(path)),
@@ -166,7 +184,7 @@ impl Switch {
         let (wait, wake) = os::signal()?;
         let stop = Arc::new(Stop { set: AtomicBool::new(false), wait, wake, live: Mutex::default() });
         let forwards = Arc::new(Forwards::default());
-        let port = self.net.add(ip);
+        let port = self.net.add(ip, rules);
         let (end, ended) = std::sync::mpsc::channel();
         let g = Attached { port: port.clone(), forwards: forwards.clone(), stop: stop.clone(), ended: Mutex::new(ended) };
         let sw = self.clone();

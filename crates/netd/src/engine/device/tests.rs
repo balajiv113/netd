@@ -1143,10 +1143,10 @@ fn forwards_reach_ipv6_addresses() {
     let forwards = g.dev.forwards.clone();
     let l = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
-    forwards.add(l, To { port: 53, ip6: true }).unwrap();
+    forwards.add(l, To { port: 53, ip6: true, or6: false }).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let web = tcp.local_addr().unwrap();
-    forwards.add(tcp, To { port: 80, ip6: true }).unwrap();
+    forwards.add(tcp, To { port: 80, ip6: true, or6: false }).unwrap();
     let c = UdpSocket::bind("127.0.0.1:0").unwrap();
     c.connect(addr).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1174,6 +1174,27 @@ fn forwards_reach_ipv6_addresses() {
     let f = g.until(|g| g.recv().pop()).frame;
     let (ip, s) = (ip::parse6(&f[ETH..]).unwrap(), tcp::Header::parse(&f[ETH + IP6..]).unwrap());
     assert_eq!((ip.src, ip.dst, s.dport, s.flags), (NET6.gateway, GUEST6, 80, SYN));
+
+    // By name: at the IPv6 address once the other refuses, and then no more.
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut both = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+    both.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    g.dev.forwards.clone().add(tcp, To { port: 81, ip6: false, or6: true }).unwrap();
+    let f = g.until(|g| g.recv().pop()).frame;
+    let (ip, s) = (ip::parse4(&f[ETH..]).unwrap(), tcp::Header::parse(&f[ETH + IP4..]).unwrap());
+    let refusal = |hdr: usize, s: &tcp::Header, from: IpAddr, to: IpAddr| {
+        let mut b = vec![0u8; ETH + hdr + TCP];
+        let at = ip::write(&mut b, Macs { to: OUR_MAC, from: GUEST_MAC }, from, to, Protocol::TCP, TCP);
+        tcp::Header { sport: s.dport, dport: s.sport, ack: s.seq + 1, flags: RST | ACK, ..Default::default() }.write(&mut b[at..]);
+        b
+    };
+    g.send_raw(&refusal(IP4, &s, ip.dst.into(), ip.src.into()));
+    let f = g.until(|g| g.recv().pop()).frame;
+    let (ip, s) = (ip::parse6(&f[ETH..]).unwrap(), tcp::Header::parse(&f[ETH + IP6..]).unwrap());
+    assert_eq!((ip.src, ip.dst, s.dport, s.flags), (NET6.gateway, GUEST6, 81, SYN));
+    g.send_raw(&refusal(IP6, &s, ip.dst.into(), ip.src.into()));
+    g.run();
+    assert!(!matches!(both.read(&mut [0; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 }
 
 #[test]

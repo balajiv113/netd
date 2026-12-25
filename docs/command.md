@@ -25,6 +25,9 @@ export NETD_CONTROL=/tmp/netd.sock
 netd --control $NETD_CONTROL &
 ```
 
+On a Mac, set `ProcessType` to `Interactive` if launchd starts it. As a `Background` one it has only about half
+the speed, as macOS keeps such programs on its slow cores.
+
 | VMs | |
 |---|---|
 | `netd vm exec web -- COMMAND...` | start a hypervisor in the network; the VM is removed when it ends |
@@ -40,6 +43,7 @@ netd --control $NETD_CONTROL &
 | `netd wait web:22` | until the VM accepts connections |
 | `ssh -o ProxyCommand='netd connect web:22' user@web` | without a port on the host |
 | `netd dns add db.internal 192.168.5.16` | a name that all VMs can look up |
+| `netd rule set 'allow host:8080' 'deny 10.0.0.0/8'` | what VMs may reach; [with `--vm web`](network.md#rules-what-vms-may-reach) one of them |
 | `netd info` | the network's addresses |
 
 `netd info --help` lists all commands, and `netd --help` the options of the network. Programs

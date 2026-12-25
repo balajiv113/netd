@@ -30,7 +30,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 * **TCP, UDP and ping** to other VMs, the host and the internet.
 * **Port forwards** from the host to a VM, TCP and UDP, over IPv4 and IPv6, added and removed while VMs run.
 * **DNS** as on the host. VMs reach each other by name: `ping web`.
-* **Access control:** VMs can be kept away from the host's `localhost`.
+* **Access control:** rules for all VMs or one, such as `deny 10.0.0.0/8` or `allow host:8080`, changed while VMs run.
 * **No root,** no driver, no agent in the VM, no patched hypervisor.
 * **Go library, command line, and JSON** on a socket for any other language.
 
@@ -73,6 +73,10 @@ six, err := n.Forward("[::1]:8080", "fd00:10:10::15", 80)     // IPv6, on both s
 
 // Names that all VMs can look up.
 err = n.AddName("db.internal", db.IP)
+
+// What VMs may reach beyond their network (newer than alpha.2).
+err = n.SetRules("deny 10.0.0.0/8")                           // all VMs
+err = n.SetVMRules("web", "allow dns", "allow all:443", "deny all")   // one VM
 
 // What there is.
 info := n.Info()                                              // addresses of the network
@@ -125,6 +129,10 @@ netd forward add '[::1]:8080' '[fd00:10:10::15]:80'           # IPv6, on both si
 
 # Names that all VMs can look up.
 netd dns add db.internal 10.10.0.16
+
+# What VMs may reach beyond their network (newer than alpha.2).
+netd rule set 'deny 10.0.0.0/8'
+netd rule set --vm web 'allow dns' 'allow all:443' 'deny all'
 
 # What there is.
 netd info                                                     # addresses of the network

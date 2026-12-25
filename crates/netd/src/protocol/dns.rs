@@ -30,6 +30,7 @@ pub enum Outcome {
     Failed = 2,
     #[cfg(target_os = "macos")]
     Unsupported = 4,
+    Refused = 5,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -163,6 +164,12 @@ pub fn reply(q: &[u8], find: impl Fn(&str) -> Option<Vec<IpAddr>>) -> Option<Vec
     let q = Query::parse(q)?;
     let ips = find(&q.host()?)?;
     Some(q.answer(true, Outcome::Fine, &q.addresses(&ips, 5), q.room()))
+}
+
+/// What a guest hears that may not ask.
+pub fn refuse(q: &[u8]) -> Option<Vec<u8>> {
+    let q = Query::parse(q)?;
+    Some(q.answer(false, Outcome::Refused, &[], q.room()))
 }
 
 #[cfg(any(test, target_os = "macos"))]
