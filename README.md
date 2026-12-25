@@ -46,7 +46,12 @@ go get github.com/balajiv113/netd/go@main      # brings netd along, nothing else
 import netd "github.com/balajiv113/netd/go"
 
 // The network. It ends with your program.
-n, err := netd.Spawn(netd.Options{Control: "/tmp/netd.sock"})   // all options are optional
+n, err := netd.Spawn(netd.Options{                              // all options are optional
+	Subnet:   "10.10.0.0/24",                                   // default 192.168.5.0/24
+	Subnet6:  "fd00:10:10::/64",                                // default fd6e:6574:6400::/64, or "none"
+	Resolver: netip.MustParseAddrPort("1.1.1.1:53"),            // default: the host's DNS server
+	Control:  "/tmp/netd.sock",                                 // for Connect and the netd command
+})
 defer n.Close()
 // n, err := netd.Connect("/tmp/netd.sock")                      // or use one that runs already
 
@@ -64,7 +69,7 @@ err = n.WaitPort(ctx, "web", 22)                              // wait until it a
 conn, err := n.Dial(ctx, "web", 22)                           // connect, without a port on the host
 host, err := n.Forward("127.0.0.1:8080", "web", 80)           // TCP: localhost:8080 leads to the VM
 udp, err := n.ForwardUDP("127.0.0.1:8053", "web", 53)         // UDP
-six, err := n.Forward("[::1]:8080", "fd6e:6574:6400::15", 80) // IPv6, on both sides
+six, err := n.Forward("[::1]:8080", "fd00:10:10::15", 80)     // IPv6, on both sides
 
 // Names that all VMs can look up.
 err = n.AddName("db.internal", db.IP)
@@ -94,7 +99,7 @@ cargo build --release -p netd && sudo cp target/release/netd /usr/local/bin/
 ```sh
 # The network. The other commands find it by $NETD_CONTROL.
 export NETD_CONTROL=/tmp/netd.sock
-netd --control $NETD_CONTROL &
+netd --control $NETD_CONTROL --subnet 10.10.0.0/24 --subnet6 fd00:10:10::/64 --dns 1.1.1.1:53 &
 
 # A VM with QEMU on macOS: add your own arguments in place of the dots.
 netd vm exec web --mac 52:54:00:00:00:01 -- qemu-system-aarch64 -m 2048 ... \
@@ -115,10 +120,10 @@ netd wait web:22                                              # wait until it ac
 ssh -o ProxyCommand='netd connect web:22' user@web            # connect, without a port on the host
 netd forward add 127.0.0.1:8080 web:80                        # TCP: localhost:8080 leads to the VM
 netd forward add 127.0.0.1:8053/udp web:53                    # UDP
-netd forward add '[::1]:8080' '[fd6e:6574:6400::15]:80'       # IPv6, on both sides
+netd forward add '[::1]:8080' '[fd00:10:10::15]:80'           # IPv6, on both sides
 
 # Names that all VMs can look up.
-netd dns add db.internal 192.168.5.16
+netd dns add db.internal 10.10.0.16
 
 # What there is.
 netd info                                                     # addresses of the network

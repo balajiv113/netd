@@ -117,7 +117,7 @@ pub struct Dev {
     net6: Option<Net6>,
     /// When to tell the guest of it, by the first worker.
     announce_at: Option<Instant>,
-    resolver: SocketAddr,
+    resolver: Resolver,
     names: Arc<Names>,
     aliases: Vec<IpAddr>,
     loopback: bool,
@@ -229,7 +229,7 @@ impl Dev {
             lease: Lease { guest: port.ip, gateway: cfg.gateway, dns: cfg.dns, prefix: cfg.prefix, mtu: MTU },
             net6: cfg.net6,
             announce_at: cfg.net6.filter(|_| pair == 0).map(|_| Instant::now()),
-            resolver: cfg.resolver,
+            resolver: Resolver::new(cfg.resolver),
             names: cfg.names.clone(),
             aliases: cfg.aliases.clone(),
             loopback: cfg.loopback,

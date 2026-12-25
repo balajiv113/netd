@@ -39,6 +39,7 @@ mod kept;
 mod network_tests;
 mod ports;
 mod queue;
+mod resolver;
 mod switch;
 mod token;
 mod writer;
@@ -74,6 +75,7 @@ use kept::{Kept, Spare};
 use ports::{Data, Loan, Msg, Pair, Port};
 pub use ports::{Net, PortId};
 use queue::*;
+use resolver::Resolver;
 use token::{ForwardId, TcpId, Token, UdpId};
 use writer::Writer;
 
@@ -102,9 +104,10 @@ const MOVE_AFTER: u32 = 16;
 pub struct Config {
     pub gateway: Ipv4Addr,
     pub prefix: u8,
-    /// Address the guest sends DNS queries to, and where they really go.
+    /// Address the guest sends DNS queries to, and where they really go: None
+    /// for the host's nameserver.
     pub dns: Ipv4Addr,
-    pub resolver: SocketAddr,
+    pub resolver: Option<SocketAddr>,
     /// None for a network without IPv6.
     pub net6: Option<Net6>,
     /// Names that are answered here.
@@ -152,16 +155,6 @@ pub fn knob(name: &str, default: usize) -> usize {
 /// Receive window offered to the guest.
 pub fn window(lent: bool) -> u32 {
     knob("NETD_WINDOW", if lent { LENT_WINDOW } else { DEFAULT_WINDOW } as usize) as u32
-}
-
-/// First nameserver of the host, for guest DNS queries.
-pub fn host_resolver() -> SocketAddr {
-    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let ip = conf.lines().find_map(|l| {
-        let mut w = l.split_whitespace();
-        (w.next() == Some("nameserver")).then(|| w.next()?.parse().ok()).flatten()
-    });
-    SocketAddr::new(ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)), 53)
 }
 
 /// What the guest's address is until its first packet.

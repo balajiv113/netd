@@ -26,7 +26,7 @@ pub const USAGE: &str = "usage: netd [run] [options]
                            (QEMU: -netdev dgram,id=n0,local.type=fd,local.str={fd}
                            or -netdev stream,id=n0,addr.type=fd,addr.str={fd})
   --dns ADDR:PORT          where guest DNS queries go (default: first
-                           nameserver in /etc/resolv.conf)
+                           nameserver in /etc/resolv.conf, also after it changed)
   --forward ADDR[/udp]=[IP:]PORT
                            forward host TCP or UDP ADDR (e.g. 127.0.0.1:8080) to port PORT
                            of the guest at IP, an IPv6 one in brackets (default: the first)

@@ -81,7 +81,8 @@ n.ForwardUDP("[::1]:8053", "fd6e:6574:6400::15", 53)      // UDP, to the IPv6 ad
 VMs learn the DNS server 192.168.5.3 over DHCP, and fd6e:6574:6400::3 over IPv6.
 
 1. A name that you have added is answered by netd itself.
-2. Everything else goes to the host's first nameserver, or the one of `--dns`, over UDP or TCP.
+2. Everything else goes to the host's first nameserver in `/etc/resolv.conf`, or the one of `--dns`, over UDP
+   or TCP. When the host gets another one, with a different Wi-Fi for example, netd follows within a second.
 
 ```sh
 netd dns add db.internal 192.168.5.16            # an IPv4 address (A)

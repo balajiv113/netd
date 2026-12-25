@@ -41,7 +41,7 @@ type Options struct {
 	// address: 192.168.5.15 is ::15.
 	Subnet6 string
 	// Resolver is where DNS queries of VMs go, by default to the first
-	// nameserver of the host.
+	// nameserver that the host has at the time.
 	Resolver netip.AddrPort
 	// HostAliases are more addresses that lead to the host.
 	HostAliases []netip.Addr

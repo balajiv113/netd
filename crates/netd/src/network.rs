@@ -378,7 +378,7 @@ impl Network {
             gateway,
             prefix: o.subnet.prefix,
             dns: o.subnet.dns(),
-            resolver: o.resolver.unwrap_or_else(engine::host_resolver),
+            resolver: o.resolver,
             net6: o.subnet6.map(|s| s.net()),
             names: names.clone(),
             aliases: aliases.clone(),

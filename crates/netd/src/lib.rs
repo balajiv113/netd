@@ -55,6 +55,10 @@ pub fn main() {
         println!("{}\n\n{}", options::USAGE, cli::USAGE);
         return;
     }
+    if matches!(first, Some("-V" | "--version")) {
+        println!("netd {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let own = usize::from(first == Some("run"));
     let cfg = options::parse_args(args.into_iter().skip(own), false).unwrap_or_else(|e| die(&e));
     system::block_sigpipe();

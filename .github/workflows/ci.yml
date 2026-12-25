@@ -4,7 +4,8 @@ name: ci
 
 on:
   push:
-    paths-ignore: ["**.md", "docs/**", "bench/baseline/**", ".github/workflows/bench.yml"]
+    branches: ["**"]
+    paths-ignore: ["**.md", "docs/**", "bench/baseline/**", ".github/workflows/bench.yml", ".github/workflows/release.yml"]
 
 concurrency:
   group: ci-${{ github.ref }}

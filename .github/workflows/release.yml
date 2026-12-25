@@ -1,0 +1,49 @@
+# For a tag like v0.1.0: a release with the programs of go/bin, which ci has
+# tested, and the notes of CHANGELOG.md. By hand it only shows what it would do.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archives and notes
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "v$V" ] || { echo "$GITHUB_REF_NAME, but netd is $V"; exit 1; }
+          go/build.sh --check
+          mkdir out
+          for p in darwin-arm64:macos-arm64 darwin-amd64:macos-intel linux-amd64:linux-x86_64 linux-arm64:linux-arm64; do
+            d=netd-$V-${p#*:}
+            mkdir "$d"
+            gunzip -c "go/bin/${p%:*}.gz" > "$d/netd"
+            chmod +x "$d/netd"
+            cp LICENSE go/bin/LICENSES.md "$d"
+            tar czf "out/$d.tar.gz" "$d"
+          done
+          [ "$("netd-$V-linux-x86_64/netd" --version)" = "netd $V" ]
+          (cd out && sha256sum ./*.tar.gz | sed 's|\./||' | tee SHA256SUMS)
+          awk -v v="## $V" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          cat notes.md
+          echo "V=$V" >> "$GITHUB_ENV"
+      - name: Release
+        if: github.ref_type == 'tag'
+        run: |
+          [[ $V != *-* ]] || pre=--prerelease
+          gh release create "v$V" ${pre:-} --title "netd $V" --notes-file notes.md out/*

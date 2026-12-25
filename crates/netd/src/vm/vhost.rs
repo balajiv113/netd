@@ -311,7 +311,7 @@ mod tests {
         mem.set_len(1 << 20).unwrap();
 
         let gateway = Ipv4Addr::new(192, 168, 5, 2);
-        let cfg = Config { gateway, prefix: 24, names: Arc::default(), loopback: true, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: "127.0.0.1:53".parse().unwrap(), aliases: vec![], net6: None, busy_poll: Duration::ZERO };
+        let cfg = Config { gateway, prefix: 24, names: Arc::default(), loopback: true, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: Some("127.0.0.1:53".parse().unwrap()), aliases: vec![], net6: None, busy_poll: Duration::ZERO };
         let net = Net::new([Ipv4Addr::new(192, 168, 5, 15)]);
         let workers: Vec<_> = (0..MAX_PAIRS).map(|p| Worker::new(Dev::new(&cfg, net.clone(), net.port(PortId::FIRST).unwrap(), p, Arc::default()).unwrap())).collect();
         let (s, theirs) = UnixStream::pair().unwrap();

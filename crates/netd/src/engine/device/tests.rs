@@ -81,7 +81,7 @@ impl Guest {
             names: Arc::default(),
             loopback: true,
             dns: Ipv4Addr::new(192, 168, 5, 3),
-            resolver: "127.0.0.1:53".parse().unwrap(),
+            resolver: Some("127.0.0.1:53".parse().unwrap()),
             net6: Some(NET6),
             aliases: vec![HOST.into(), NET6.gateway.into()],
             busy_poll: Duration::ZERO,
@@ -1637,7 +1637,7 @@ fn echo_over_link(link: vm::socket::Carrier, send: impl Fn(&[u8]), recv: impl Fn
         names: Arc::default(),
         loopback: true,
         dns: Ipv4Addr::new(192, 168, 5, 3),
-        resolver: "127.0.0.1:53".parse().unwrap(),
+        resolver: Some("127.0.0.1:53".parse().unwrap()),
         aliases: vec![IpAddr::V4(HOST)],
         busy_poll: Duration::ZERO,
     };

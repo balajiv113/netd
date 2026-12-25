@@ -1,0 +1,26 @@
+# Changes
+
+## 0.1.0-alpha.1
+
+The first release. Options and the Go library may still change.
+
+**What it does**
+
+* One network for VMs of QEMU, Apple's Virtualization framework (vz) and others that connect to a
+  Unix socket, without root: the host, the internet and each other, over IPv4 and IPv6.
+* TCP, UDP and ping, port forwards, DNS with names of your own, and addresses that VMs keep.
+* A Go library that brings netd along, a command line, and JSON on a socket.
+
+**What it needs**
+
+* macOS 13 or Linux. The fastest way for vz takes macOS 27, an Apple silicon Mac and guests with Linux 5.0.
+* On Linux hosts, 6.9 for full speed. Older ones work, with an extra copy.
+* QEMU 7.2, unpatched. Go 1.26 for the library.
+
+**Known limits**
+
+* Only Linux guests are tested. macOS guests and vfkit are not, and Windows hosts are not supported.
+* For Lima there is a patch to try, not an integration.
+* The programs for macOS are not notarized. A browser marks its downloads, and macOS then refuses to
+  start them until `xattr -d com.apple.quarantine netd`.
+* A VM of QEMU has to be started again after netd was.
