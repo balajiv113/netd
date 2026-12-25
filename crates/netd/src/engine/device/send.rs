@@ -6,6 +6,12 @@ use super::*;
 pub const TX_BATCH: usize = 1 << 20;
 /// Host payload received with one call, across several packets.
 pub const RX_BATCH: usize = 16 * OUR_MSS as usize;
+/// After a read that brought no more than `GATHER_BYTES`, the next one waits
+/// this long while the guest still has data to take: each disturbs the program
+/// that sends, so few large ones are faster. Longer than 40 us was slower on an
+/// M1, where nothing was gained either.
+pub const GATHER_US: usize = if cfg!(target_os = "linux") { 80 } else { 0 };
+pub const GATHER_BYTES: usize = 256 << 10;
 /// Reads that bring less belong to small messages, which should not wait.
 pub const GATHER_FROM: usize = 16 << 10;
 /// Threads that help a worker with several uploads, and the backlog from which

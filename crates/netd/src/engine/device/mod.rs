@@ -275,8 +275,8 @@ impl Dev {
             ack_bytes: knob("NETD_ACK_BYTES", 0),
             stats_conns: knob("NETD_STATS", 0) > 1,
             no_reserve: knob("NETD_NO_RESERVE", 0) != 0,
-            gather: Duration::from_micros(knob("NETD_GATHER", 0) as u64),
-            gather_bytes: knob("NETD_GATHER_BYTES", 256 << 10),
+            gather: Duration::from_micros(knob("NETD_GATHER", GATHER_US) as u64),
+            gather_bytes: knob("NETD_GATHER_BYTES", GATHER_BYTES),
             late_irq: knob("NETD_LATE_IRQ", 0) != 0,
             next_tok: 1,
             // The guest may still have connections of an earlier netd.
