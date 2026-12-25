@@ -1848,24 +1848,3 @@ fn lent_packets_of_a_stuck_connection() {
     a.until(|a| a.dev.tcp.values().all(|c| c.txq_bytes == 0).then_some(()));
     assert!(reader.join().unwrap().chunks(60_000).all(|c| c == chunk));
 }
-
-/// What the host's programs send at once has to fill the guest's packets, or
-/// each would be followed by one with the few bytes that are left.
-#[cfg(target_os = "linux")]
-#[test]
-fn peers_send_what_fits_into_a_packet() {
-    use std::os::fd::AsRawFd;
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    for mss in [0, 536, 1400, 1460, 8960, OUR_MSS, u16::MAX] {
-        for guest in ["10.0.0.2".parse::<IpAddr>().unwrap(), "fd00::2".parse().unwrap()] {
-            let (_fd, _) = connect_nb(l.local_addr().unwrap(), segment(&guest, mss)).unwrap();
-            let s = l.accept().unwrap().0;
-            let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-            let mut len = size_of_val(&info) as libc::socklen_t;
-            unsafe { libc::getsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut info).cast(), &mut len) };
-            let packet = largest_packet(&guest, usize::from(mss.clamp(536, our_mss(&guest))));
-            let (size, n) = (info.tcpi_snd_mss as usize, packet.div_ceil(32767 - os::tcp_options()));
-            assert!((packet - n..=packet).contains(&(n * size)), "{mss} {guest}: {n} segments of {size} for {packet}");
-        }
-    }
-}

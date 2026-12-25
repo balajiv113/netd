@@ -144,27 +144,6 @@ fn set_buffers(fd: RawFd, peer: IpAddr) {
     }
 }
 
-/// The most payload that fits into one packet for a guest which takes segments
-/// of `mss` and has the rest cut by its virtio device.
-fn largest_packet(ip: &IpAddr, mss: usize) -> usize {
-    (65535 - ip::len(ip) - TCP) / mss * mss
-}
-
-/// The segment size to ask a peer on this host for, or 0. Loopback delivers up
-/// to 64 KiB at once, in whole segments. If that is a little more than fits into
-/// a packet, every other packet for the guest has just the few bytes left over.
-fn segment(guest: &IpAddr, mss: u16) -> u16 {
-    /// Linux takes no larger ones (MAX_TCP_WINDOW).
-    const LIMIT: usize = 32767;
-    static OPTIONS: LazyLock<usize> = LazyLock::new(os::tcp_options);
-    static ON: LazyLock<bool> = LazyLock::new(|| knob("NETD_SEGMENT", 1) != 0);
-    if !cfg!(target_os = "linux") || !*ON {
-        return 0;
-    }
-    let packet = largest_packet(guest, usize::from(mss.clamp(536, our_mss(guest))));
-    (packet / packet.div_ceil(LIMIT - *OPTIONS) + *OPTIONS) as u16
-}
-
 /// A size that experiments can vary through the environment.
 pub fn knob(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
