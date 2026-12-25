@@ -84,8 +84,8 @@ Frames are copied once more by the hypervisor, and need checksums.
 
 * When netd ends, VMs go on without a network and use no processor time for it. VMs of vz connect
   again by themselves once a netd has a VM with the same socket path; connections from before are reset
-  or time out. QEMU as started in the
-  README gets its connection only once, so it has to be started again.
+  or time out. QEMU as started in
+  [setup.md](setup.md) gets its connection only once, so it has to be started again.
 * A VM that sends damaged packets or breaks its own queues only harms its own network. Tests do that
   with random data: `HOSTILE_SECS=60 HOSTILE_SEED=2 cargo test -p netd hostile`.
 

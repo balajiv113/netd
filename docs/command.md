@@ -1,0 +1,38 @@
+# The netd command
+
+**Install** it with [Rust](https://rustup.rs):
+
+```sh
+git clone https://github.com/balajiv113/netd && cd netd
+cargo build --release -p netd
+sudo cp target/release/netd /usr/local/bin/
+```
+
+**How it works.** One `netd` keeps running: that is the network. It listens on a
+control socket, and every other `netd ...` command talks to it there. They find the socket by
+`$NETD_CONTROL`, or `--control PATH`.
+
+```sh
+export NETD_CONTROL=/tmp/netd.sock
+netd --control $NETD_CONTROL &
+```
+
+| VMs | |
+|---|---|
+| `netd vm exec web -- COMMAND...` | start a hypervisor in the network; the VM is removed when it ends |
+| `netd vm add web --path /tmp/web.sock` | make a socket for a hypervisor that you start yourself |
+| `netd vm list` | names, IPv4 and IPv6 addresses, and whether they are connected |
+| `netd vm remove web` | |
+
+| Reaching them | |
+|---|---|
+| `netd forward add 127.0.0.1:8080 web:80` | port 8080 of the host leads to port 80 of the VM |
+| `netd forward add 127.0.0.1:5353/udp web:53` | the same for UDP; [IPv6](network.md#forwards-from-the-host-to-a-vm) works too |
+| `netd forward list`, `netd forward remove 127.0.0.1:8080` | |
+| `netd wait web:22` | until the VM accepts connections |
+| `ssh -o ProxyCommand='netd connect web:22' user@web` | without a port on the host |
+| `netd dns add db.internal 192.168.5.16` | a name that all VMs can look up |
+| `netd info` | the network's addresses |
+
+`netd info --help` lists all commands, and `netd --help` the options of the network. Programs
+in other languages can send the same commands as JSON: [controlling netd](control.md).

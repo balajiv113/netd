@@ -1,0 +1,92 @@
+# Addresses, forwards and DNS
+
+## Addresses
+
+Every VM gets an IPv4 and an IPv6 address with the same last digits. Other VMs, and
+forwards from the host, reach it at both.
+
+| | IPv4 | IPv6 |
+|---|---|---|
+| network | 192.168.5.0/24 | fd6e:6574:6400::/64 |
+| the host | 192.168.5.2 | fd6e:6574:6400::2 |
+| DNS | 192.168.5.3 | fd6e:6574:6400::3 |
+| VM 1, 2, 3, ... in the order in which they are added | 192.168.5.15, .16, .17, ... | fd6e:6574:6400::15, ::16, ::17, ... |
+| how the VM gets it | DHCP | DHCPv6, announced by router advertisements |
+
+* A VM without a DHCPv6 client makes up its own IPv6 address in the same network, and
+  that works just as well. `netd vm list`, or `IP6` in what `n.VMs()` returns, has the one
+  that a VM really uses, as soon as its network is up.
+* `--subnet` and `--subnet6` pick other networks; `--subnet6 none` does without IPv6.
+* In Go: `Subnet`, `Subnet6` and `Leases` of `netd.Options`.
+
+### When a VM gets the same address again
+
+| What happens | Same addresses? |
+|---|---|
+| the VM stops and starts, or its hypervisor crashes | yes, as long as it was not removed from the network |
+| it is removed and added again, as `netd vm exec` does each time | yes, if it is added with the same MAC address |
+| netd itself starts again | yes, with the same MAC address and `--leases FILE` |
+
+`--leases FILE` (`Leases` in Go) is a JSON file with the IPv4 and MAC address of each VM. IPv6
+needs no entry of its own, as that address follows from the IPv4 one. Without the file,
+netd remembers them only while it runs. To pick an address yourself, use `--ip` of
+`netd vm add` and `netd vm exec`, or `IP` in Go.
+
+## Who reaches whom
+
+| From | To | TCP | UDP | ping | IPv4 | IPv6 |
+|---|---|---|---|---|---|---|
+| VM | another VM, at its address | ✓ | ✓ | ✓ | ✓ | ✓ |
+| VM | the host's 127.0.0.1 and ::1, at 192.168.5.2 and fd6e:6574:6400::2 | ✓ | ✓ | ✓ ¹ | ✓ | ✓ |
+| VM | the internet and the host's network | ✓ | ✓ | ✓ | ✓ | if the host has it |
+| host | VM, through a [forward](#forwards-from-the-host-to-a-vm) | ✓ | ✓ | | ✓ | ✓ |
+
+¹ netd answers itself. Nothing has to be set up for the first three. VMs talk to each other
+directly, without the host's network in between:
+
+```sh
+curl http://192.168.5.16/                  # in VM 1, to VM 2
+curl http://[fd6e:6574:6400::16]/          # the same over IPv6
+```
+
+### Forwards: from the host to a VM
+
+A forward is a port of the host that leads to a port of a VM. Which address of the *host*
+it has, and which address of the *VM* it leads to, are separate choices:
+
+| Forward | Host listens on | The VM gets it at |
+|---|---|---|
+| `netd forward add 127.0.0.1:8080 web:80` | IPv4, TCP | its IPv4 address |
+| `netd forward add 127.0.0.1:5353/udp web:53` | IPv4, UDP | its IPv4 address |
+| `netd forward add [::1]:8080 web:80` | IPv6, TCP | its IPv4 address |
+| `netd forward add [::1]:8080 [fd6e:6574:6400::15]:80` | IPv6, TCP | its IPv6 address |
+| `netd forward add [::1]:5353/udp [fd6e:6574:6400::15]:53` | IPv6, UDP | its IPv6 address |
+
+In Go:
+
+```go
+n.Forward("127.0.0.1:8080", "web", 80)                    // TCP, to the IPv4 address
+n.ForwardUDP("[::1]:5353", "fd6e:6574:6400::15", 53)      // UDP, to the IPv6 address
+```
+
+* A VM's name stands for its IPv4 address. Give the IPv6 address for a service that
+  only listens there.
+* With `127.0.0.1` or `[::1]` only this computer can connect. `0.0.0.0:8080` and
+  `[::]:8080` let the whole network in.
+* The VM sees 192.168.5.2 or fd6e:6574:6400::2 as the sender, not the client's address.
+* UDP answers go back to whoever has sent; netd forgets a sender after 90 quiet seconds.
+
+### DNS
+
+VMs learn the DNS server 192.168.5.3 over DHCP, and fd6e:6574:6400::3 over IPv6.
+
+1. A name that you have added is answered by netd itself.
+2. Everything else goes to the host's first nameserver, or the one of `--dns`, over UDP or TCP.
+
+```sh
+netd dns add db.internal 192.168.5.16            # an IPv4 address (A)
+netd dns add db6.internal fd6e:6574:6400::16     # an IPv6 address (AAAA)
+```
+
+In Go: `n.AddName("db.internal", vm.IP)`. A name has one address, and VMs do not get
+names by themselves.

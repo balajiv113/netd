@@ -131,7 +131,7 @@ varies a lot between them:
 | Intel Xeon 6975P-C | 68 to 83 % | 87 to 90 % | 35 % | 31 % |
 | Intel Xeon 8573C, 8370C | 73 to 77 % | 90 to 93 % | 34 % | 27 % |
 | Intel Xeon 6973P-C | 60 to 75 % | 78 to 94 % | 31 % | 27 % |
-| AMD EPYC 7763, with [`-cpu` flags](../README.md#3-qemu-on-linux) | 65 to 81 % | 73 to 88 % | 44 % | 43 % |
+| AMD EPYC 7763, with [`-cpu` flags](setup.md#3-qemu-on-linux) | 65 to 81 % | 73 to 88 % | 44 % | 43 % |
 | AMD EPYC 7763, plain `-cpu host` | 37 to 53 % | 72 to 84 % | 43 % | 43 % |
 
 | tap + vhost-net, in the same runs | up, 1 | down, 1 | up, 4 | down, 4 |
