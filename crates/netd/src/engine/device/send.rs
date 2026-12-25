@@ -6,6 +6,8 @@ use super::*;
 pub const TX_BATCH: usize = 1 << 20;
 /// Host payload received with one call, across several packets.
 pub const RX_BATCH: usize = 16 * OUR_MSS as usize;
+/// Reads that bring less belong to small messages, which should not wait.
+pub const GATHER_FROM: usize = 16 << 10;
 /// Threads that help a worker with several uploads, and the backlog from which
 /// one is used.
 pub const WRITERS: usize = 2;
@@ -452,7 +454,7 @@ impl Dev {
                 // end of the stream is still to be read.
                 if again == 0 {
                     c.readable = left == total || c.hup;
-                    if left < self.gather_bytes {
+                    if (GATHER_FROM..self.gather_bytes).contains(&left) {
                         c.gather = self.now + self.gather;
                     }
                 }
