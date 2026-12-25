@@ -3,32 +3,12 @@
 **VM networking that keeps up with your computer. No root.**
 
 One small program gives your virtual machines the host, the internet and each other, on
-macOS and Linux. While they are idle, so is netd.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img alt="Apple M1, one connection: netd has 83 Gbit/s from VM to Mac and 64 back, for 0.5 seconds of processor time per GB; gvproxy has 3.9 and 1.6, for 16" src="docs/speed-light.svg">
-</picture>
-
-<sub>Linux VM of Apple's Virtualization framework on an M1, one connection. *Tuned* is an MTU of 65520 set by hand.
-[All readings](docs/benchmarks.md)</sub>
-
-* **Nothing to set up.** No root, no driver, no agent in the VM, no patched QEMU.
-* **One network for all VMs.** They reach each other over IPv4 and IPv6, whatever runs them.
-* **Everything included.** DHCP, DNS with names of your own, TCP and UDP port forwards.
+macOS and Linux.
 
 > **Alpha.** Tested with Linux VMs on macOS and Linux. Options may still change. macOS
 > VMs are untested, and Windows hosts are not supported yet.
 
-## What it is good for
-
-* **Development VMs**: pull images, sync files and use databases without waiting.
-* **Local Kubernetes** with several nodes that talk to each other.
-* **CI and shared computers** where you have no root.
-* **Apps that ship a VM**, and should not ask for a password.
-* **Sandboxes** that may use the internet, but not what listens on your `localhost`: `--host-access off`.
-
-## How it fits together
+## Architecture
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
@@ -39,22 +19,22 @@ One netd per host is the network for all of its VMs. With QEMU on Linux and vz o
 the VM's memory, so packets are not copied on their way to netd. Other hypervisors connect to a
 Unix socket. netd uses ordinary sockets of the host, which is why it needs no root.
 
-## Performance
+## Highlights
 
-One connection, VM to host / host to VM. More is better.
+* **Fast.** On a Mac 20 to 40 times gvproxy as it comes, and twice Apple's NAT from Mac to VM.
+* **Light.** An idle VM costs 0.000 % of the processor with vz, and 0.005 % with QEMU.
+* **Nothing to set up.** No root, no driver, no agent in the VM, no patched QEMU.
+* **One network for all VMs.** They reach each other directly, whatever runs them.
+* **Real IPv4 and IPv6.** Every VM gets an address of each kind, and the same ones when it comes back.
+* **TCP, UDP and ping**, to the host, the internet and other VMs.
+* **Port forwards and DNS** with names of your own, changed while VMs run.
+* **Go library, command line, or JSON** on a socket for other languages.
 
-| Host | VMs run with | **netd** | Built in, or as root | gvproxy, default | gvproxy, tuned | slirp | passt |
-|---|---|---|---|---|---|---|---|
-| macOS | vz | **83 / 64** | Apple's NAT: 93 / 33 | 3.9 / 1.6 | 23 / 9.5 | | |
-| macOS | QEMU | **34 / 24** | | 3.4 / 3.0 | 17 / 3.5 | 2.9 / 8.0 | |
-| macOS | Lima, vz | **88 / 63** | `vzNAT`: 90 / 32 | `user-v2`: 3.5 / 3.1 | | | |
-| Linux ¹ | QEMU, KVM | **110 % / 111 %** | tap + vhost-net, root: 75 % / 81 % | 4 % / 3 % | | 2 % / 9 % | 24 % / 63 % |
+Good for development VMs, local Kubernetes, CI without root, sandboxes, and apps that ship a VM.
 
-macOS: Gbit/s on an Apple M1. ¹ Share of the speed that the computer has without a VM, as netd was measured on
-another one than the rest. That is netd's best processor: on Intel Xeons it has 60 to 83 % up and 78 to 94 % down.
-[4 connections, latency, processor time, and how it was measured](docs/benchmarks.md)
+## How to use
 
-## Go library
+### Go library
 
 ```sh
 go get github.com/balajiv113/netd/go@main      # brings netd along, nothing else to install
@@ -102,7 +82,7 @@ err = n.RemoveVM("web")
 
 Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about the library](docs/go.md)
 
-## Command line
+### Command line
 
 ```sh
 git clone https://github.com/balajiv113/netd && cd netd
@@ -153,13 +133,36 @@ netd vm remove web
 
 [More about the commands](docs/command.md)
 
-## Setup, step by step
+### Setup, step by step
 
 [vz on macOS 27](docs/setup.md#1-vz-on-macos-27) ·
 [QEMU on macOS](docs/setup.md#2-qemu-on-macos) ·
 [QEMU on Linux](docs/setup.md#3-qemu-on-linux) ·
 [vfkit and others](docs/setup.md#4-others-with-a-unix-socket) ·
 [Lima, as a trial](docs/setup.md#5-lima)
+
+## Performance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img alt="Apple M1, one connection: netd has 83 Gbit/s from VM to Mac and 64 back, for 0.5 seconds of processor time per GB; gvproxy has 3.9 and 1.6, for 16" src="docs/speed-light.svg">
+</picture>
+
+<sub>Linux VM of Apple's Virtualization framework on an M1, one connection. *Tuned* is an MTU of 65520 set by hand.
+[All readings](docs/benchmarks.md)</sub>
+
+One connection, VM to host / host to VM. More is better.
+
+| Host | VMs run with | **netd** | Built in, or as root | gvproxy, default | gvproxy, tuned | slirp | passt |
+|---|---|---|---|---|---|---|---|
+| macOS | vz | **83 / 64** | Apple's NAT: 93 / 33 | 3.9 / 1.6 | 23 / 9.5 | | |
+| macOS | QEMU | **34 / 24** | | 3.4 / 3.0 | 17 / 3.5 | 2.9 / 8.0 | |
+| macOS | Lima, vz | **88 / 63** | `vzNAT`: 90 / 32 | `user-v2`: 3.5 / 3.1 | | | |
+| Linux ¹ | QEMU, KVM | **110 % / 111 %** | tap + vhost-net, root: 75 % / 81 % | 4 % / 3 % | | 2 % / 9 % | 24 % / 63 % |
+
+macOS: Gbit/s on an Apple M1. ¹ Share of the speed that the computer has without a VM, as netd was measured on
+another one than the rest. That is netd's best processor: on Intel Xeons it has 60 to 83 % up and 78 to 94 % down.
+[4 connections, latency, processor time, and how it was measured](docs/benchmarks.md)
 
 ## Learn more
 
