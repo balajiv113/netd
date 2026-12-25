@@ -10,9 +10,9 @@ only results of one run can be compared. tap-vhost needs sudo, those of passt
 and gvproxy need $PASST and $GVPROXY.
 
 For experiments, netd takes settings: netd:queues=1,vcpus=4,NETD_WRITERS=2,
---busy-poll-us=0,bin=/path/to/netd, and NETD_WITHOUT is a mask of virtio features
+--busy-poll-us=0,bin=/path/to/netd (passt: only pin, vmpin, hostpin and ring), and NETD_WITHOUT is a mask of virtio features
 that guests are not offered. pin=3, vmpin=0+1 and hostpin=2 keep netd, the VM and
-the host's programs on some CPUs; A and a are the two threads of the first core,
+the host's programs on some CPUs, and ring=256 sets the entries of the rings; A and a are the two threads of the first core,
 B and b those of the second. thp=advise has the host use huge pages for
 shared memory, and append=idle=poll adds to the guest's command line;
 cpu=-fsrm+-erms takes features from its processor (by default those that netd
@@ -113,6 +113,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
     kind, _, settings = name.partition(":")
     opts = dict(o.split("=", 1) for o in settings.split(",") if o)
     vcpus, queues = opts.pop("vcpus", "2"), int(opts.pop("queues", "2"))
+    ring = opts.pop("ring", None if kind.startswith("passt") else "1024")
     cpu = f"host,{opts.pop('cpu').replace('+', ',')}" if "cpu" in opts else "host" + CPU_FLAGS
     thp, append = opts.pop("thp", None), opts.pop("append", "").replace("+", " ")
     w = Path(tempfile.mkdtemp(prefix="nc-", dir="/tmp"))
@@ -139,10 +140,11 @@ def measure(name, initrd, secs, crr=True, perf=None):
         elif kind.startswith("passt"):
             # The guest's router is the host.
             s, host = w / "p.sock", "router"
-            procs.add([E["PASST"], "-f", "-q", *["--vhost-user"] * (kind == "passt-vu"), "--socket", s], w / "net.log")
+            procs.add([*pin["pin"], E["PASST"], "-f", "-q", *["--vhost-user"] * (kind == "passt-vu"), "--socket", s], w / "net.log")
             wait_for(s.exists)
             net = (["-chardev", f"socket,id=c0,path={s}", "-netdev", "vhost-user,id=n0,chardev=c0"] if kind == "passt-vu"
                    else ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={s}"])
+            dev += f",rx_queue_size={ring},tx_queue_size={ring}" if ring else ""
         elif kind.startswith("gvproxy"):
             s, host, mtu = w / "g.sock", "192.168.127.254", 65520 if kind == "gvproxy-jumbo" else 1500
             procs.add([E["GVPROXY"], "-mtu", mtu, "-ssh-port", "-1", "-listen", f"unix://{w}/api.sock", "-listen-qemu", f"unix://{s}"], w / "net.log")
@@ -159,7 +161,7 @@ def measure(name, initrd, secs, crr=True, perf=None):
                 net = ["-netdev", f"stream,id=n0,server=off,addr.type=unix,addr.path={s}"]
             else:
                 net = ["-chardev", f"socket,id=c0,path={s}", "-netdev", f"vhost-user,id=n0,chardev=c0,queues={queues}"]
-                dev += ",rx_queue_size=1024,tx_queue_size=1024" + (f",mq=on,vectors={2 * queues + 2}" if queues > 1 else "")
+                dev += f",rx_queue_size={ring},tx_queue_size={ring}" + (f",mq=on,vectors={2 * queues + 2}" if queues > 1 else "")
         log = w / "guest.log"
         vm = procs.add([*pin["vmpin"], "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", cpu, "-smp", vcpus, "-m", "1G",
                         "-object", "memory-backend-memfd,id=mem,size=1G,share=on", "-numa", "node,memdev=mem",
