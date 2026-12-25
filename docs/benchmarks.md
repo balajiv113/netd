@@ -111,19 +111,25 @@ Without any VM traffic, Gbit/s, while such a network exists:
 
 ## Linux, KVM
 
-(Share of the host's own loopback in brackets.)
+One computer with an AMD EPYC 9V45, medians of three rounds in which all took turns.
 
 | | up, 1 | up, 4 | down, 1 | down, 4 | latency µs | connections/s |
 |---|---|---|---|---|---|---|
-| **QEMU, netd** `--vhost-user-net` | **48.9** (110 %) | **67.3** (49 %) | **48.8** (111 %) | **65.4** (44 %) | **27** | **8720** |
-| QEMU, tap + vhost-net (needs root) | 16.6 (75 %) | 19.5 (45 %) | 18.0 (81 %) | 15.1 (35 %) | 119 | 1913 |
-| QEMU, passt, vhost-user | 5.3 (24 %) | 10.2 (23 %) | 13.8 (63 %) | 7.8 (18 %) | 209 | 1348 |
-| QEMU, passt | 6.4 (29 %) | 7.2 (17 %) | 6.1 (28 %) | 5.7 (13 %) | 351 | 970 |
-| QEMU, gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 | 43 |
-| QEMU, slirp | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 | 929 |
+| **QEMU, netd** `--vhost-user-net` | **50.7** | **67.4** | **45.9** | **65.5** | **27** | **9276** |
+| **QEMU, netd** `--net-stream` | **27.1** | **26.6** | **21.9** | **23.9** | **89** | **3881** |
+| QEMU, tap + vhost-net (needs root) | 65.8 | 46.2 | 64.5 | 60.4 | 46 | 6747 |
+| QEMU, passt, vhost-user | 14.8 | 27.4 | 52.6 | 54.3 | 52 | 5136 |
+| QEMU, passt | 13.3 | 12.3 | 20.5 | 20.6 | 77 | 3917 |
+| QEMU, gvproxy, MTU 65520 | 11.8 | 12.0 | 5.6 | 6.2 | 113 | 45 |
+| QEMU, gvproxy (default MTU) | 3.1 | 3.1 | 1.8 | 2.1 | 104 | 46 |
+| QEMU, slirp (default) | 1.3 | 1.4 | 8.3 | 12.8 | 52 | 3044 |
+| _host's loopback, no VM_ | _47.5_ | _149.9_ | _47.9_ | _149.0_ | _19_ | _13205_ |
 
-That is the best of the processors that were measured. The share of the loopback
-varies a lot between them:
+* With one connection, tap + vhost-net is faster than netd, and from host to VM so is passt with
+  vhost-user. With 4 connections, in latency and in new connections netd is ahead.
+* passt's uploads vary a lot: 7.7 to 15.7 with vhost-user and 1.0 to 26.9 without, for one connection.
+
+Other processors, in earlier runs, as a share of the loopback of the same computer:
 
 | netd | up, 1 | down, 1 | up, 4 | down, 4 |
 |---|---|---|---|---|
@@ -155,9 +161,7 @@ up and from 78 to 95 % down.
 * VMs with 2 CPUs. macOS: medians of three rounds with `bench/compare_mac.py`;
   VM to VM: single runs of `bench/vmtest/vz.sh`. Readings:
   [`macos-m1.json`](../bench/baseline/macos-m1.json).
-* Linux: GitHub's 4-CPU runners, whose processors differ. In the first table, netd ran on another one
-  (AMD EPYC 9V45) than the others, so compare the percentages. Speeds of netd are
-  from `bench.yml`, latency and connections from `ci.yml`. Readings of the others:
+* Linux: `bench.yml` on GitHub's 4-CPU runners, whose processors differ from run to run. Readings:
   [`linux-kvm.json`](../bench/baseline/linux-kvm.json).
 * gvproxy is [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock)
   0.9.1. Its connection test stalls for about a minute.

@@ -6,13 +6,12 @@
 |---|---|---|---|
 | [1. vz, macOS 27](#1-vz-on-macos-27) | **72 up, 55 down** | Apple's NAT: 71 up, 29 down | Go |
 | [2. QEMU, macOS](#2-qemu-on-macos) | **25 up, 20 down** | slirp: 3 up, 14 down | Go, command |
-| [3. QEMU, Linux](#3-qemu-on-linux) | **49 % up, 44 % down** ¹ | tap + vhost-net, as root: 45 % up, 35 % down ¹ | Go, command |
+| [3. QEMU, Linux](#3-qemu-on-linux) | **67 up, 66 down** ¹ | tap + vhost-net, as root: 46 up, 60 down ¹ | Go, command |
 | [4. vfkit, others](#4-others-with-a-unix-socket) | **31 up, 20 down** | gvproxy: 23 up, 11 down | command, Go |
 | [5. Lima, macOS 27](#5-lima) | **73 up, 56 down** | `user-v2`: 3 up, 3 down | a patch for Lima |
 
-Gbit/s with 4 connections on an Apple M1; *up* is VM to host. ¹ Of the speed that the
-computer has without a VM, as the two were measured on different ones. All readings, and
-how they were taken: [benchmarks](benchmarks.md).
+Gbit/s with 4 connections; *up* is VM to host. macOS on an Apple M1, ¹ Linux on an AMD EPYC 9V45.
+All readings, and how they were taken: [benchmarks](benchmarks.md).
 
 ## 1. vz on macOS 27
 
@@ -112,18 +111,15 @@ The VM leaves the network when QEMU ends. Give every VM its own name and MAC add
 
 netd shares the VM's memory (vhost-user), and needs no root. Full speed takes Linux 6.9 or later.
 
-| KVM, Gbit/s (share of that computer's loopback) | up, 1 | up, 4 | down, 1 | down, 4 | latency µs |
+| KVM, AMD EPYC 9V45, Gbit/s | up, 1 | up, 4 | down, 1 | down, 4 | latency µs |
 |---|---|---|---|---|---|
-| **netd** | **49** (110 %) | **67** (49 %) | **49** (111 %) | **65** (44 %) | **27** |
-| tap + vhost-net, needs root | 17 (75 %) | 20 (45 %) | 18 (81 %) | 15 (35 %) | 119 |
-| passt, vhost-user | 5 (24 %) | 10 (23 %) | 14 (63 %) | 8 (18 %) | 209 |
-| gvproxy | 0.9 (4 %) | 1.0 (2 %) | 0.7 (3 %) | 0.7 (2 %) | 418 |
-| slirp, QEMU's default | 0.4 (2 %) | 0.5 (1 %) | 1.9 (9 %) | 3.3 (8 %) | 205 |
+| **netd** | **51** | **67** | **46** | **66** | **27** |
+| tap + vhost-net, needs root | 66 | 46 | 65 | 60 | 46 |
+| passt, vhost-user | 15 | 27 | 53 | 54 | 52 |
+| gvproxy, MTU 65520 | 12 | 12 | 5.6 | 6.2 | 113 |
+| slirp, QEMU's default | 1.3 | 1.4 | 8.3 | 13 | 52 |
 
-netd was measured on a faster computer (AMD EPYC 9V45) than the others, so compare
-the percentages. It is the best of several processors: on Intel Xeons netd has 60 to
-83 % up and 78 to 94 % down with one connection, and 27 to 35 % with four.
-[All processors](benchmarks.md#linux-kvm)
+netd is slower on other processors, Intel Xeons for example: [all readings](benchmarks.md#linux-kvm).
 
 ### With Go
 
