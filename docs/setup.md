@@ -7,7 +7,7 @@
 | [1. vz, macOS 27](#1-vz-on-macos-27) | **72 up, 55 down** | Apple's NAT: 71 up, 29 down | Go |
 | [2. QEMU, macOS](#2-qemu-on-macos) | **25 up, 20 down** | slirp: 3 up, 14 down | Go, command |
 | [3. QEMU, Linux](#3-qemu-on-linux) | **60 up, 62 down** ¹ | tap + vhost-net, as root: 37 up, 55 down ¹ | Go, command |
-| [4. vfkit, macOS guests, others](#4-others-with-a-unix-socket) | **9 to 31 up, 11 to 20 down** | gvproxy: 3 to 23 up, 1 to 11 down | command, Go |
+| [4. vfkit, macOS guests, others](#4-others-with-a-unix-socket) | **6 to 39 up, 7 to 23 down** | gvproxy: 3 to 23 up, 1 to 11 down | command, Go |
 | [5. Lima, macOS 27](#5-lima) | **73 up, 56 down** | `user-v2`: 3 up, 3 down | a patch for Lima |
 
 Gbit/s with 4 connections; *up* is VM to host. macOS on an Apple M1, ¹ Linux on an AMD EPYC 9V45.

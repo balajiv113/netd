@@ -5,8 +5,8 @@
 One small program gives your virtual machines the host, the internet and each other, on
 macOS and Linux.
 
-> **Alpha.** Tested with Linux VMs on macOS and Linux. Options may still change. macOS
-> VMs are untested, and Windows hosts are not supported yet.
+> **Alpha.** Tested with Linux VMs on macOS and Linux, and with macOS VMs on macOS. Options may
+> still change. Windows hosts are not supported yet.
 
 ## Architecture
 
@@ -24,13 +24,15 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 * **Hosts:** macOS on Apple silicon and Intel, and Linux.
 * **Hypervisors:** vz on macOS 27, QEMU 7.2 or later on macOS and Linux, and any other that connects to a
   Unix socket, such as vfkit. Guests run Linux or macOS.
-* **Shared memory** with QEMU on Linux and with vz, so that packets need no extra copy.
+* **Shared memory** for Linux VMs with QEMU on Linux and with vz, so that packets need no extra copy. macOS VMs
+  use a socket, as Apple allows them no other device.
 * **Many VMs in one network,** with different hypervisors, talking to each other directly.
 * **IPv4 and IPv6** for every VM, over DHCP, DHCPv6 and router advertisements. A VM that comes back gets the same address.
 * **TCP, UDP and ping** to other VMs, the host and the internet.
 * **Port forwards** from the host to a VM, TCP and UDP, over IPv4 and IPv6, added and removed while VMs run.
-* **DNS** as on the host. VMs reach each other by name: `ping web`.
-* **Access control:** rules for all VMs or one, such as `deny 10.0.0.0/8` or `allow host:8080`, changed while VMs run.
+* **DNS** as on the host. VMs reach each other by name, `ping web`, and the host as `host.internal` (newer than alpha.2).
+* **Access control:** rules for all VMs or one, such as `deny 10.0.0.0/8` or `allow host:8080`, changed while VMs run
+  (newer than alpha.2).
 * **No root,** no driver, no agent in the VM, no patched hypervisor.
 * **Go library, command line, and JSON** on a socket for any other language.
 
@@ -173,12 +175,16 @@ All numbers are Gbit/s, VM to host / host to VM. More is better.
 |---|---|---|---|---|---|---|---|---|
 | macOS | vz | 1 | **83 / 64** | 93 / 33 (Apple's NAT) | Linux only | 3.9 / 1.6 | 23 / 9.5 | QEMU only |
 | | | 4 | **72 / 55** | 71 / 29 | | 4.0 / 1.4 | 23 / 11 | |
+| macOS | vz, macOS VM | 1 | **24 / 21** | not measured | Linux only | not measured | not measured | QEMU only |
+| | | 4 | **25 / 23** | | | | | |
 | macOS | QEMU | 1 | **34 / 24** | needs root | Linux only | 3.4 / 3.0 | 17 / 3.5 | 2.9 / 8.0 |
 | | | 4 | **25 / 20** | | | 3.4 / 2.5 | 17 / 3.7 | 2.9 / 14 |
 | Linux | QEMU | 1 | **48 / 46** | 62 / 56 (tap + vhost-net, root) | 6.0 / 49 | 2.9 / 1.6 | 11 / 5.1 | 1.4 / 7.9 |
 | | | 4 | **60 / 62** | 37 / 55 | 23 / 52 | 2.9 / 2.0 | 11 / 5.6 | 1.3 / 12 |
 
-macOS on an Apple M1, Linux on an AMD EPYC 9V45; compare within a row. *Tuned* is an MTU of 65520 set by hand.
+macOS on an Apple M1, Linux on an AMD EPYC 9V45; compare within a row. VMs run Linux where
+nothing else is said. The macOS VM uses a socket with an MTU of 65535; with vfkit, whose MTU is 1500, it has 6.5 / 7.7.
+*Tuned* is an MTU of 65520 set by hand.
 passt is measured with vhost-user, like netd; its ordinary socket mode has 23 / 19 and 25 / 19.
 Idle, a VM costs netd 0.000 % of the processor with vz and 0.005 % with QEMU.
 [Lima, latency, processor time, other processors, and how it was measured](docs/benchmarks.md)
