@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+* Fixed: a connection between two VMs could stop for good under heavy load. netd
+  dropped packets of a VM that sent faster than the other one received; now that
+  VM waits, as it does with a full network card.
+* Fixed: a VM that was busy receiving from the host left no room for packets of
+  other VMs. They take turns now.
+* Fixed: large TCP packets for a VM behind a socket (QEMU `dgram` and `stream`)
+  were dropped if they came from a VM with offloads. They are cut to size now.
+
 ## 0.1.0-alpha.3
 
 ```sh

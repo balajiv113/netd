@@ -54,14 +54,14 @@ impl Dev {
     }
 
     pub fn process_tx(&mut self, txq: &mut Virtqueue) {
-        let hold = usize::from(txq.st.size) / 2;
+        self.hold = usize::from(txq.st.size) / 2;
         let mut segs = std::mem::take(&mut self.segs);
         let mut done = Vec::new();
         for _ in 0..TX_BUDGET {
             segs.clear();
             let Some(head) = txq.pop(false, &mut segs) else { break };
             self.stats.tx_pkts += 1;
-            if self.on_packet(&segs, (self.held < hold).then_some(head)) {
+            if self.on_packet(&segs, Some(head)) {
                 self.held += 1;
             } else {
                 self.quiet += u16::from(segs_len(&segs) <= HDRS + 40);
@@ -103,11 +103,10 @@ impl Dev {
         }
         if dst != OUR_MAC && !dst.is_group() {
             let Some(port) = self.net.find(&dst).filter(|&p| p != self.port.id) else { return false };
-            let Some(head) = head else {
-                self.stats.fwd_dropped += 1;
-                return false;
-            };
-            self.fwd.push_back(Passing { port, head, segs: segs.to_vec(), since: self.now });
+            // Only whole packets from the ring get here. These may fill it up:
+            // then the guest waits, and nothing is lost.
+            let Some(head) = head else { return false };
+            self.fwd.push_back(Passing { port, head, segs: segs.to_vec() });
             return true;
         }
         if dst != OUR_MAC && !dhcp::is_dhcp(&f[..n - VNET]) {
@@ -139,6 +138,7 @@ impl Dev {
             Protocol::TCP => {
                 let Some(s) = tcp::Header::parse(h) else { return false };
                 let flow = Flow { guest: Endpoint::new(ip.src, s.sport), remote: Endpoint::new(ip.dst, s.dport) };
+                let head = head.filter(|_| self.held < self.hold);
                 self.tcp_in(flow, &s, segs, l4 + s.hlen, l4_len - s.hlen, head)
             }
             Protocol::UDP => {

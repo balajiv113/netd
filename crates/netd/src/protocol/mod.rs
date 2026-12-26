@@ -3,6 +3,7 @@
 //! can be tested with bytes alone.
 
 pub mod checksum;
+pub mod cut;
 pub mod dhcp;
 pub mod dns;
 pub mod ethernet;

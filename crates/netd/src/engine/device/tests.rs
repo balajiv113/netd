@@ -3,6 +3,7 @@
 mod hostile;
 
 use super::*;
+use crate::engine::ports::Turn;
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 
@@ -1326,6 +1327,48 @@ fn checksums_are_completed_for_guests_without_offloads() {
     }
 }
 
+/// One without offloads gets large TCP packets in the size of its MTU.
+#[test]
+fn large_packets_are_cut_for_guests_without_offloads() {
+    let (mut a, mut b) = pair(Features(ALL.0 & !(Features::GUEST_CSUM.0 | Features::GUEST_TSO4.0 | Features::GUEST_TSO6.0)));
+    let data = pattern(50_000);
+    let l4 = ETH + IP4;
+    let mut f = vec![0; l4 + TCP + data.len()];
+    ip::write(&mut f, Macs { to: PEER_MAC, from: GUEST_MAC }, GUEST.into(), PEER_IP.into(), Protocol::TCP, TCP + data.len());
+    tcp::Header { sport: 1, dport: 2, seq: Seq(5), ack: Seq(6), flags: ACK | PSH, wnd: 7, ..Default::default() }.write(&mut f[l4..]);
+    f[l4 + TCP..].copy_from_slice(&data);
+    let send = |a: &mut Guest, size: u16| {
+        let id = a.avail[Queue::Tx as usize] % QSIZE;
+        a.send_raw(&f);
+        let h = VirtioHeader { flags: VirtioHeader::NEEDS_CSUM, gso: VirtioHeader::GSO_TCP4, gso_size: size, csum_start: l4 as u16, csum_offset: 16, ..Default::default() };
+        a.mem.write_slice(&h.bytes(), TX_BUFS + u64::from(id) * TX_SLOT);
+    };
+    // More than the guest has buffers for at once.
+    for _ in 0..20 {
+        send(&mut a, 1448);
+    }
+    let mut got = Vec::new();
+    a.until(|_| {
+        got.extend(b.recv());
+        (got.len() == 20 * 35).then_some(())
+    });
+    for whole in got.chunks(35) {
+        let mut all = Vec::new();
+        for p in whole {
+            let (h, d) = p.tcp();
+            assert_eq!((p.vnet[0], p.vnet[1], h.seq), (0, 0, Seq(5 + all.len() as u32)));
+            assert_eq!(h.flags.has(PSH), all.len() + d.len() == data.len());
+            all.extend_from_slice(d);
+        }
+        assert!(all == data);
+    }
+    assert_eq!((a.dev.held, a.dev.stats.fwd_dropped), (0, 0));
+    // Into more pieces than it could ever take.
+    send(&mut a, 1);
+    a.run();
+    assert_eq!((a.dev.held, a.dev.stats.fwd_dropped, b.recv().len()), (0, 1, 0));
+}
+
 #[test]
 fn sums_do_not_depend_on_the_pieces() {
     let mut d = pattern(5000);
@@ -1355,18 +1398,90 @@ fn packets_wait_for_a_guest_without_buffers() {
     });
     assert_eq!(a.dev.held, 0);
 
-    // A guest that never comes back only delays the sender for a while.
+    // The sender may fill its queue: it waits then, and nothing gets lost.
+    for _ in 0..QSIZE {
+        a.send_raw(&f);
+    }
+    let mut got = 0;
+    a.until(|_| {
+        got += b.recv().iter().filter(|p| p.frame == f).count();
+        (got == usize::from(QSIZE)).then_some(())
+    });
+    assert_eq!((a.dev.held, a.dev.stats.fwd_dropped), (0, 0));
+
+    // A guest that never comes back only delays the sender for a while, once.
+    let done = a.tx_done + 40;
     for _ in 0..40 {
         a.send_raw(&f);
     }
-    a.until(|g| (g.tx_done == 80).then_some(()));
-    assert_eq!(a.dev.held, 0);
+    a.until(|g| (g.tx_done == done).then_some(()));
+    a.send_raw(&f);
+    a.run();
+    assert_eq!((a.dev.held, a.tx_done), (0, done + 1));
+    // As soon as it does, it gets everything again.
+    b.recv();
+    a.send_raw(&f);
+    a.run();
+    assert_eq!((a.dev.held, b.recv().len()), (0, 1));
 
     // One that is gone does not hold anything up.
     a.dev.net.detach(PortId(1));
     a.send_raw(&f);
     a.run();
-    assert_eq!((a.dev.held, a.tx_done), (0, 81));
+    assert_eq!((a.dev.held, a.tx_done), (0, done + 3));
+}
+
+/// What the host has for a guest does not take all of its buffers while
+/// another guest waits for some.
+#[test]
+fn guests_get_their_turn_beside_the_host() {
+    let (mut b, mut a) = pair(ALL);
+    let (mut p, mut s) = connected_with(&mut b, OUR_MSS, u16::MAX);
+    std::thread::spawn(move || while s.write_all(&[7; 1 << 16]).is_ok() {});
+    let f = udp::frame(Macs { to: GUEST_MAC, from: PEER_MAC }, Endpoint::new(PEER_IP, 1), Endpoint::new(GUEST, 2), &pattern(60_000));
+    let (mut from_a, mut from_host) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(10);
+    while from_a < 50 {
+        assert!(Instant::now() < end, "{from_a} packets, {:?}", a.dev.stats);
+        while a.tx_busy() < 8 {
+            a.send_raw(&f);
+        }
+        // The host always comes first, with more than there is room for.
+        for _ in 0..10 {
+            b.run();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        a.run();
+        for r in b.recv() {
+            if r.frame == f {
+                from_a += 1;
+                continue;
+            }
+            let (t, d) = r.tcp();
+            from_host += d.len();
+            p.ack = t.seq + d.len() as u32;
+            p.send(&mut b, ACK, &[], &[]);
+        }
+    }
+    assert_eq!(a.dev.stats.fwd_dropped, 0);
+    assert!(from_host > 1_000_000, "{from_host}");
+}
+
+#[test]
+fn turns_end() {
+    let (now, me, other) = (Instant::now(), PortId(1), PortId(2));
+    let mut t = Turn::default();
+    assert_eq!((t.leave(me, now, 256), t.end(me)), (0, false));
+    t.take(me, now);
+    t.take(other, now);
+    assert_eq!((t.leave(me, now, 256), t.leave(other, now, 256), t.leave(other, now, 16)), (0, 64, 8));
+    assert_eq!((t.end(other), t.end(me), t.leave(other, now, 256)), (false, true, 0));
+    // One that never comes back loses it.
+    t.take(me, now);
+    let later = now + Duration::from_millis(20);
+    assert_eq!(t.leave(other, later, 256), 0);
+    t.take(other, later);
+    assert!(t.leave(me, later, 256) > 0);
 }
 
 #[test]

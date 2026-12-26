@@ -133,6 +133,8 @@ pub struct Dev {
     moving: Option<Moving>,
     balanced_at: Instant,
     fwd: VecDeque<Passing>,
+    /// Ports without room for them, and when that began.
+    full: HashMap<PortId, Instant>,
     /// When a packet was last passed to another guest or worker.
     fwd_at: Option<Instant>,
 
@@ -140,6 +142,8 @@ pub struct Dev {
     mem: Option<Arc<Mem>>,
     /// Guest packets held by the backlogs.
     held: usize,
+    /// How many of them connections may hold, so that acknowledgements get in.
+    hold: usize,
     vrings: [Arc<Mutex<Vring>>; 2],
     /// Signalled when the guest has added buffers to a queue.
     kicks: [Option<OwnedFd>; 2],
@@ -193,6 +197,8 @@ pub struct Dev {
     /// Connections to service now / when RX buffers arrive / before sleeping.
     work: Vec<TcpId>,
     starved: Vec<TcpId>,
+    /// They may be because others have to get buffers first.
+    leaves: bool,
     later: Vec<TcpId>,
     /// Descriptors of dropped connections, to be given back.
     orphans: Vec<Used>,
@@ -242,9 +248,11 @@ impl Dev {
             moving: None,
             balanced_at: Instant::now(),
             fwd: VecDeque::new(),
+            full: HashMap::new(),
             fwd_at: None,
             mem: None,
             held: 0,
+            hold: 0,
             vrings,
             kicks: [None, None],
             listening: ForwardId(0),
@@ -291,6 +299,7 @@ impl Dev {
             frames: VecDeque::new(),
             work: Vec::new(),
             starved: Vec::new(),
+            leaves: false,
             later: Vec::new(),
             orphans: Vec::new(),
             loan: None,
@@ -557,7 +566,8 @@ impl Dev {
             return;
         }
         let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && (c.readable || c.unsent() > 0)) || c.holds();
-        let want = if !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
+        let left = self.leaves && !(self.starved.is_empty() && self.frames.is_empty());
+        let want = if left || !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
             Some(FAST_TICK)
         } else if !self.udp.is_empty() {
             Some(SLOW_TICK)

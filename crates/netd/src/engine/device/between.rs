@@ -1,8 +1,10 @@
 //! Packets for other guests, and what the workers of one guest pass to each other.
 
 use super::*;
+use crate::engine::ports::Turn;
+use crate::protocol::cut::Cut;
 
-/// How long packets wait for another guest's RX buffers.
+/// How long packets wait for another guest that takes none.
 pub const FORWARD_WAIT: Duration = Duration::from_millis(100);
 /// Bytes copied to another guest between updates of its RX ring.
 pub const FORWARD_BATCH: usize = 128 << 10;
@@ -15,14 +17,13 @@ pub struct Passing {
     pub port: PortId,
     pub head: Head,
     pub segs: Vec<Seg>,
-    pub since: Instant,
 }
 
 impl Dev {
     /// Copies a broadcast to all other guests that have room for it.
     pub fn flood(&mut self, segs: &[Seg]) {
         for p in self.net.others(self.port.id) {
-            let _ = self.with_port(&p, |s, q, features, _| {
+            let _ = self.with_port(&p, |s, q, features, _, _| {
                 if s.deliver(q, features, segs) == Some(true) {
                     q.signal();
                 }
@@ -32,7 +33,7 @@ impl Dev {
 
     /// Runs `f` on an RX queue of another port; None while it has none. Each
     /// worker keeps to one queue, so packets stay in order.
-    fn with_port<T>(&mut self, p: &Port, f: impl FnOnce(&mut Self, &mut Virtqueue, Features, &Pair) -> T) -> Option<T> {
+    fn with_port<T>(&mut self, p: &Port, f: impl FnOnce(&mut Self, &mut Virtqueue, Features, &Pair, &mut Turn) -> T) -> Option<T> {
         for i in [self.pair, 0] {
             let pair = &p.pairs[i];
             let side = &mut *pair.rx.lock().unwrap();
@@ -41,7 +42,8 @@ impl Dev {
                 continue;
             }
             let mut q = Virtqueue::new(vring, mem, &mut side.signalled);
-            return q.ready().then(|| f(self, &mut q, side.features, pair));
+            q.leave = side.turn.leave(self.port.id, self.now, q.st.size);
+            return q.ready().then(|| f(self, &mut q, side.features, pair, &mut side.turn));
         }
         None
     }
@@ -54,6 +56,14 @@ impl Dev {
         let mut h = [0u8; VNET];
         segs_read(src, 0, &mut h);
         let mut h = VirtioHeader::parse(&h);
+        let cut = match h.gso {
+            VirtioHeader::GSO_TCP4 => !features.has(Features::GUEST_TSO4),
+            VirtioHeader::GSO_TCP6 => !features.has(Features::GUEST_TSO6),
+            _ => false,
+        };
+        if cut {
+            return self.deliver_cut(q, merge, usize::from(h.gso_size), src);
+        }
         let start = q.st.next_avail;
         let (mut segs, mut chains) = (Vec::with_capacity(24), Vec::with_capacity(24));
         let got = q.take(len, merge, &mut segs, &mut chains);
@@ -68,12 +78,7 @@ impl Dev {
         // Checksums can be completed on the way, as sockets carry no metadata.
         let (from, at) = (VNET + usize::from(h.csum_start), usize::from(h.csum_offset));
         let complete = csum && h.gso == VirtioHeader::GSO_NONE && !features.has(Features::GUEST_CSUM);
-        let gso = match h.gso {
-            VirtioHeader::GSO_NONE => true,
-            VirtioHeader::GSO_TCP4 => features.has(Features::GUEST_TSO4),
-            VirtioHeader::GSO_TCP6 => features.has(Features::GUEST_TSO6),
-            _ => false,
-        };
+        let gso = matches!(h.gso, VirtioHeader::GSO_NONE | VirtioHeader::GSO_TCP4 | VirtioHeader::GSO_TCP6);
         let digestible = if complete { from + at + 2 <= len } else { gso && (!csum || features.has(Features::GUEST_CSUM)) };
         if !fits || !digestible {
             q.st.next_avail = start;
@@ -96,6 +101,48 @@ impl Dev {
         Some(true)
     }
 
+    /// Copies a large TCP packet as several with `size` bytes of data and
+    /// complete checksums. All of them have to fit, or it waits.
+    fn deliver_cut(&mut self, q: &mut Virtqueue, merge: bool, size: usize, src: &[Seg]) -> Option<bool> {
+        let len = segs_len(src);
+        let mut b = [0u8; ETH + 60 + 60];
+        let n = (len - VNET).min(b.len());
+        segs_read(src, VNET, &mut b[..n]);
+        let Some(cut) = Cut::new(&b[..n], len - VNET, size).filter(|c| c.count() <= usize::from(q.st.size)) else {
+            self.stats.fwd_dropped += 1;
+            return Some(false);
+        };
+        let start = q.st.next_avail;
+        let mut used = Vec::with_capacity(cut.count());
+        for i in 0..cut.count() {
+            let data = cut.data(i);
+            let head = cut.head(i, segs_sum(src, VNET + data.start, data.len()));
+            let len = VNET + head.len() + data.len();
+            let (mut segs, mut chains) = (Vec::new(), Vec::new());
+            if q.take(len, merge, &mut segs, &mut chains) < len {
+                q.st.next_avail = start;
+                if merge || chains.is_empty() {
+                    return None;
+                }
+                self.stats.fwd_dropped += 1;
+                return Some(false);
+            }
+            segs_write(&segs, 0, &VirtioHeader { buffers: chains.len() as u16, ..Default::default() }.bytes());
+            segs_write(&segs, VNET, &head);
+            let mut at = VNET + head.len();
+            segs_range(src, VNET + data.start, data.len(), |p, n| {
+                // SAFETY: segs_range stays inside mapped guest memory of the sender.
+                segs_write(&segs, at, unsafe { std::slice::from_raw_parts(p, n) });
+                at += n;
+            });
+            used.extend(fill(&chains, len));
+        }
+        q.publish(&used);
+        self.stats.fwd_pkts += cut.count() as u64;
+        self.stats.fwd_bytes += len as u64;
+        Some(true)
+    }
+
     /// Moves waiting packets to the other guests. With `idle`, asks for a
     /// wakeup where buffers are missing; returns true if some have appeared.
     pub fn forward(&mut self, txq: &mut Virtqueue, idle: bool) -> bool {
@@ -110,10 +157,12 @@ impl Dev {
             let id = first.port;
             let (mut batch, rest): (VecDeque<_>, VecDeque<_>) = self.fwd.drain(..).partition(|f| f.port == id);
             self.fwd = rest;
-            let ready = net.port(id).and_then(|port| self.with_port(&port, |s, q, features, pair| {
+            let waited = batch.len();
+            let ready = net.port(id).and_then(|port| self.with_port(&port, |s, q, features, pair, turn| {
                 let mut bytes = 0;
                 while let Some(f) = batch.front() {
                     if s.deliver(q, features, &f.segs).is_none() {
+                        turn.take(s.port.id, s.now);
                         if idle {
                             s.stats.fwd_waits += 1;
                             pair.wait(&s.waker);
@@ -134,22 +183,29 @@ impl Dev {
                     }
                 }
                 q.signal();
+                if batch.is_empty() && turn.end(s.port.id) {
+                    pair.inbox.rouse();
+                }
             }));
             if ready.is_none() {
                 self.stats.fwd_dropped += batch.len() as u64;
                 done.extend(batch.drain(..).map(|f| Used::from(f.head)));
             }
-            if !batch.is_empty() {
-                let now = self.now;
-                batch.retain(|f| {
-                    let keep = now.saturating_duration_since(f.since) < FORWARD_WAIT;
-                    if !keep {
-                        self.stats.fwd_dropped += 1;
-                        done.push(f.head.into());
-                    }
-                    keep
-                });
+            if batch.is_empty() {
+                self.full.remove(&id);
+                continue;
+            }
+            let now = self.now;
+            let since = self.full.entry(id).or_insert(now);
+            if batch.len() < waited {
+                *since = now;
+            }
+            if now.saturating_duration_since(*since) < FORWARD_WAIT {
                 waiting.extend(batch);
+            } else {
+                // It has stopped. Until it goes on, others need not wait too.
+                self.stats.fwd_dropped += batch.len() as u64;
+                done.extend(batch.drain(..).map(|f| Used::from(f.head)));
             }
         }
         self.fwd = waiting;

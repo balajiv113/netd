@@ -65,7 +65,10 @@ impl Dev {
         }
         let port = self.port.clone();
         let mut side = port.pairs[self.pair].rx.lock().unwrap();
+        let side = &mut *side;
         let rxq = &mut Virtqueue::new(rx, txq.mem, &mut side.signalled);
+        rxq.leave = side.turn.leave(port.id, self.now, rxq.st.size);
+        self.leaves = rxq.leave > 0;
         if rxq.ready() {
             self.requeue_starved();
         }

@@ -15,11 +15,13 @@ pub struct Virtqueue<'a> {
     signalled: &'a mut Option<u16>,
     /// Available index at which the last packet ran out of buffers.
     dry: Option<u16>,
+    /// How many RX buffers are to be left for others.
+    pub leave: u16,
 }
 
 impl<'a> Virtqueue<'a> {
     pub fn new(vring: &'a Mutex<Vring>, mem: &'a Mem, signalled: &'a mut Option<u16>) -> Self {
-        Virtqueue { st: vring.lock().unwrap(), mem, ring: None, signalled, dry: None }
+        Virtqueue { st: vring.lock().unwrap(), mem, ring: None, signalled, dry: None, leave: 0 }
     }
 
     pub fn ready(&self) -> bool {
@@ -109,6 +111,13 @@ impl<'a> Virtqueue<'a> {
         let mut got = 0;
         while got < need {
             let s0 = segs.len();
+            if self.leave > 0
+                && let Some(end) = self.ring().map(|r| r.avail_idx())
+                && end.wrapping_sub(self.st.next_avail) <= self.leave
+            {
+                self.dry = Some(end);
+                break;
+            }
             let Some(head) = self.pop(true, segs) else {
                 self.dry = Some(self.st.next_avail);
                 break;

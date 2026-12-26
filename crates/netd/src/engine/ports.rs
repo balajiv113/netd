@@ -10,6 +10,7 @@
 //! A flow belongs to the worker listed in its port's `flows`. Packets that
 //! arrive on another queue are passed to that worker's inbox.
 
+use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
@@ -37,6 +38,47 @@ pub struct RxSide {
     pub features: Features,
     /// Used index when the guest was last considered for an interrupt.
     pub signalled: Option<u16>,
+    pub turn: Turn,
+}
+
+/// Whom new RX buffers are for when several want them. Without it, whoever is
+/// busiest gets all, and the packets of the others wait until they are dropped.
+#[derive(Default)]
+pub struct Turn {
+    of: Option<(PortId, Instant)>,
+    /// Somebody went without buffers for it.
+    waited: bool,
+}
+
+impl Turn {
+    /// Of a guest that does not come back for it.
+    const LASTS: Duration = Duration::from_millis(20);
+
+    fn is_free(&self, me: PortId, now: Instant) -> bool {
+        self.of.is_none_or(|(p, at)| p == me || now.saturating_duration_since(at) >= Self::LASTS)
+    }
+
+    /// How many of a queue's `size` buffers `me` has to leave: enough for a
+    /// packet of any size.
+    pub fn leave(&mut self, me: PortId, now: Instant, size: u16) -> u16 {
+        if self.is_free(me, now) {
+            return 0;
+        }
+        self.waited = true;
+        (size / 4).max(48).min(size / 2)
+    }
+
+    /// `me` found no buffers, and has the next turn unless someone else does.
+    pub fn take(&mut self, me: PortId, now: Instant) {
+        if self.is_free(me, now) {
+            self.of = Some((me, now));
+        }
+    }
+
+    /// `me` has got what it needs. Returns whether others wait for the rest.
+    pub fn end(&mut self, me: PortId) -> bool {
+        self.of.take_if(|(p, _)| *p == me).is_some() && std::mem::take(&mut self.waited)
+    }
 }
 
 /// Something for another worker of the same guest.
@@ -162,7 +204,7 @@ impl Inbox {
         }
     }
 
-    fn rouse(&self) {
+    pub fn rouse(&self) {
         fence(Ordering::SeqCst);
         if self.asleep.load(Ordering::SeqCst) && self.asleep.swap(false, Ordering::SeqCst)
             && let Some(w) = &*self.wake.lock().unwrap()
