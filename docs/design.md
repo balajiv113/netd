@@ -93,6 +93,10 @@ Frames are copied once more by the hypervisor, and need checksums.
 
 * Guests are tested with Linux and macOS 27. macOS guests cannot have netd's device, as Apple allows
   no custom devices in them: give them vz's own network card and `--net-dgram`.
+* Between two VMs their own kernels do all of TCP. With Linux 7.0 (Ubuntu 26.04's) a connection can
+  stop for good when both ends send as much as they can and run out of buffers: each ignores the
+  other's acknowledgements. Two such VMs do so without netd too, joined by a socket of QEMU's. With
+  7.1 and 7.3 it did not happen. Connections to the host and beyond are not affected.
 * Multicast does not get to the host or other VMs, so a macOS guest does not find `.local` names of the host.
 * The guests' IPv6 addresses are private ones, so guests prefer IPv4 for what has
   both. Reaching the internet over IPv6 takes a host that can.
