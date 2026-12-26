@@ -1,11 +1,9 @@
 //! Packets for other guests, and what the workers of one guest pass to each other.
 
 use super::*;
-use crate::engine::ports::Turn;
+use crate::engine::ports::{FORWARD_WAIT, Turn};
 use crate::protocol::cut::Cut;
 
-/// How long packets wait for another guest that takes none.
-pub const FORWARD_WAIT: Duration = Duration::from_millis(100);
 /// Bytes copied to another guest between updates of its RX ring.
 pub const FORWARD_BATCH: usize = 128 << 10;
 /// Smaller packets are copied for another worker: that costs less than getting

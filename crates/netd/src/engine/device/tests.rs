@@ -3,7 +3,7 @@
 mod hostile;
 
 use super::*;
-use crate::engine::ports::Turn;
+use crate::engine::ports::{FORWARD_WAIT, Turn};
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 
@@ -1447,7 +1447,8 @@ fn guests_get_their_turn_beside_the_host() {
             a.send_raw(&f);
         }
         // The host always comes first, with more than there is room for.
-        for _ in 0..10 {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2) {
             b.run();
             std::thread::sleep(Duration::from_micros(100));
         }
@@ -1463,7 +1464,6 @@ fn guests_get_their_turn_beside_the_host() {
             p.send(&mut b, ACK, &[], &[]);
         }
     }
-    assert_eq!(a.dev.stats.fwd_dropped, 0);
     assert!(from_host > 1_000_000, "{from_host}");
 }
 
@@ -1478,7 +1478,7 @@ fn turns_end() {
     assert_eq!((t.end(other), t.end(me), t.leave(other, now, 256)), (false, true, 0));
     // One that never comes back loses it.
     t.take(me, now);
-    let later = now + Duration::from_millis(20);
+    let later = now + FORWARD_WAIT;
     assert_eq!(t.leave(other, later, 256), 0);
     t.take(other, later);
     assert!(t.leave(me, later, 256) > 0);

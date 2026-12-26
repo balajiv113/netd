@@ -41,6 +41,9 @@ pub struct RxSide {
     pub turn: Turn,
 }
 
+/// How long packets wait for another guest that takes none.
+pub const FORWARD_WAIT: Duration = Duration::from_millis(100);
+
 /// Whom new RX buffers are for when several want them. Without it, whoever is
 /// busiest gets all, and the packets of the others wait until they are dropped.
 #[derive(Default)]
@@ -51,8 +54,8 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Of a guest that does not come back for it.
-    const LASTS: Duration = Duration::from_millis(20);
+    /// At most: packets do not wait for longer.
+    const LASTS: Duration = FORWARD_WAIT;
 
     fn is_free(&self, me: PortId, now: Instant) -> bool {
         self.of.is_none_or(|(p, at)| p == me || now.saturating_duration_since(at) >= Self::LASTS)
