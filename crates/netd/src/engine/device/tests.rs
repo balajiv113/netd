@@ -1740,7 +1740,7 @@ fn only_what_was_lost_is_asked_for_again() {
         let t = &q.frame[ETH + IP4..];
         let hlen = q.tcp().0.hlen;
         let opts = t[TCP..hlen].to_vec();
-        let sacks: Vec<_> = opts.get(4..).unwrap_or(&[]).chunks(8).map(|b| (crate::protocol::be32(b, 0) - first.0, crate::protocol::be32(b, 4) - first.0)).collect();
+        let sacks: Vec<_> = opts.get(4..).unwrap_or(&[]).chunks(8).map(|b| (Seq(crate::protocol::be32(b, 0)) - first, Seq(crate::protocol::be32(b, 4)) - first)).collect();
         (q.tcp().0.ack - first, sacks)
     };
     let mut last = (0, vec![]);
