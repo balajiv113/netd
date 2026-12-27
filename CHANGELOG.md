@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+* Fixed: uploads to the host from a macOS VM, or any other behind a socket (`dgram`), could
+  slow to a crawl after a burst of lost packets. netd keeps what arrives after the gap now, and
+  asks only for what is missing (SACK).
+* Fixed: UDP datagrams above 1500 bytes did not get from a VM with the large MTU to one
+  behind a socket. They are split now.
+
 ## 0.1.0-alpha.4
 
 ```sh

@@ -111,15 +111,15 @@ impl Dev {
         }
         let behind = c.rcv_nxt - s.seq;
         if behind > 1 << 30 || c.guest_fin {
-            // Beyond a gap, or after the FIN. Either the guest dropped a packet
-            // itself, or that one is still on its way through another queue.
-            // Duplicate acknowledgments would make the guest slow down.
-            let kept = c.mixed && !c.guest_fin && {
+            // Beyond a gap, or after the FIN. Links that are sockets lose packets
+            // when they are full. With several queues, the missing one may still be
+            // on its way through another; saying so would make the guest slow down.
+            let kept = !c.guest_fin && {
                 let mut d = vec![0u8; len];
                 segs_read(segs, off, &mut d);
                 c.keep_ahead(s.seq, d, fin, now)
             };
-            if !kept {
+            if !(kept && c.mixed) {
                 c.need.ack = true;
             }
             return false;
@@ -158,6 +158,8 @@ impl Dev {
             c.guest_fin = true;
             c.need.ack = true;
         }
+        // More is missing; see above.
+        c.need.ack |= !c.mixed && !c.ahead.is_empty();
         held
     }
 }

@@ -219,7 +219,7 @@ impl Dev {
         if c.need.syn {
             let first = c.state == State::SynSent;
             let scale = (first || c.our_scale > 0).then_some(WSCALE);
-            let opts = tcp::syn_options(our_mss(&c.flow), scale);
+            let opts = tcp::syn_options(our_mss(&c.flow), scale, first || c.sack);
             let flags = if first { SYN } else { SYN | ACK };
             let seq = c.snd_una;
             if first {
@@ -274,7 +274,8 @@ impl Dev {
         let reopened = started && left < max / 2 && c.window() >= left + max / 4;
         if c.need.ack || c.need.probe || unacked >= self.ack_bytes.max(2 * c.mss) || (idle && unacked > 0) || reopened {
             let seq = if c.need.probe { c.snd_una - 1 } else { c.snd_nxt };
-            if !self.send_ctl(tok, rxq, seq, ACK, &[]) {
+            let opts = c.sack_options();
+            if !self.send_ctl(tok, rxq, seq, ACK, &opts) {
                 return Ok(false);
             }
             self.stats.rx_acks += 1;
@@ -305,7 +306,7 @@ impl Dev {
         let c = self.tcp.get_mut(&tok).unwrap();
         let (src, dst) = (c.flow.remote.ip, c.flow.guest.ip);
         let l4_len = TCP + opts.len() + o.payload;
-        let mut b = [0u8; HDRS - IP4 + IP6 + 16];
+        let mut b = [0u8; HDRS - IP4 + IP6 + 40];
         let hlen = hdrs(&c.flow) + opts.len();
         let mut v = VirtioHeader { buffers: o.bufs as u16, ..VirtioHeader::default() };
         if partial {

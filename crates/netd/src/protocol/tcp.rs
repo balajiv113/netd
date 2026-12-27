@@ -93,6 +93,8 @@ pub struct Header {
     pub wnd: u16,
     pub mss: Option<u16>,
     pub wscale: Option<u8>,
+    /// Whether the sender understands selective acknowledgments.
+    pub sack: bool,
 }
 
 impl Header {
@@ -129,6 +131,7 @@ impl Header {
                         match (kind, len) {
                             (2, 4) => s.mss = Some(be16(o, 2)),
                             (3, 3) => s.wscale = Some(o[2].min(14)),
+                            (4, 2) => s.sack = true,
                             _ => {}
                         }
                         o = &o[len..];
@@ -153,12 +156,33 @@ impl Header {
     }
 }
 
-/// SYN options: MSS and, if `wscale`, a window scale.
-pub fn syn_options(mss: u16, wscale: Option<u8>) -> Vec<u8> {
+/// SYN options: MSS, a window scale if `wscale`, and with `sack` that selective
+/// acknowledgments are understood.
+pub fn syn_options(mss: u16, wscale: Option<u8>, sack: bool) -> Vec<u8> {
     let mut o = vec![2, 4];
     o.extend_from_slice(&mss.to_be_bytes());
     if let Some(w) = wscale {
         o.extend_from_slice(&[1, 3, 3, w]);
+    }
+    if sack {
+        o.extend_from_slice(&[1, 1, 4, 2]);
+    }
+    o
+}
+
+/// At most this many ranges fit into an acknowledgment.
+pub const MAX_SACKS: usize = 4;
+
+/// Options that say what has arrived beyond a gap.
+pub fn sack_options(ranges: &[(Seq, Seq)]) -> Vec<u8> {
+    let ranges = &ranges[..ranges.len().min(MAX_SACKS)];
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut o = vec![1, 1, 5, 2 + 8 * ranges.len() as u8];
+    for (from, to) in ranges {
+        o.extend(from.0.to_be_bytes());
+        o.extend(to.0.to_be_bytes());
     }
     o
 }
@@ -185,9 +209,9 @@ mod tests {
     #[test]
     fn header_roundtrip_with_options() {
         let mut b = vec![0u8; TCP];
-        let h = Header { sport: 1, dport: 2, seq: Seq(3), ack: Seq(4), hlen: TCP + 8, flags: SYN | ACK, wnd: 5, mss: Some(1460), wscale: Some(7) };
+        let h = Header { sport: 1, dport: 2, seq: Seq(3), ack: Seq(4), hlen: TCP + 12, flags: SYN | ACK, wnd: 5, mss: Some(1460), wscale: Some(7), sack: true };
         h.write(&mut b);
-        b.extend(syn_options(1460, Some(7)));
+        b.extend(syn_options(1460, Some(7), true));
         assert_eq!(Header::parse(&b), Some(h));
         // A truncated or zero-length option ends parsing instead of looping.
         b[TCP + 1] = 0;

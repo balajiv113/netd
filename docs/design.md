@@ -22,6 +22,8 @@ payload moves between guest packet buffers and host sockets in one copy:
 * **Guest to host**: packets of up to 64 KiB are written to the socket straight
   from the guest's buffers. While the socket is full they stay in the TX ring,
   and the TCP window tells the guest to slow down.
+* A guest behind a socket can lose packets when that is full. netd keeps what arrives after
+  the gap and asks only for what is missing (SACK).
 * **Host to guest**: data is received into the guest's RX buffers with
   `MSG_PEEK` and leaves the socket's queue only when the guest has
   acknowledged it. The socket is the retransmission buffer, so nothing is

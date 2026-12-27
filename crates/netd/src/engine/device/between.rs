@@ -1,5 +1,8 @@
 //! Packets for other guests, and what the workers of one guest pass to each other.
 
+use std::ops::Range;
+
+use super::packets::SMALL_MTU;
 use super::*;
 use crate::engine::ports::{FORWARD_WAIT, Turn};
 use crate::protocol::cut::Cut;
@@ -62,6 +65,11 @@ impl Dev {
         if cut {
             return self.deliver_cut(q, merge, usize::from(h.gso_size), src);
         }
+        // As for what netd itself sends; see `push_ip`.
+        let small = !merge && !features.has(Features::GUEST_TSO4);
+        if small && len > VNET + ETH + SMALL_MTU && h.gso == VirtioHeader::GSO_NONE && Self::is_datagram(src) {
+            return self.deliver_split(q, &h, src);
+        }
         let start = q.st.next_avail;
         let (mut segs, mut chains) = (Vec::with_capacity(24), Vec::with_capacity(24));
         let got = q.take(len, merge, &mut segs, &mut chains);
@@ -110,11 +118,51 @@ impl Dev {
             self.stats.fwd_dropped += 1;
             return Some(false);
         };
-        let start = q.st.next_avail;
-        let mut used = Vec::with_capacity(cut.count());
-        for i in 0..cut.count() {
+        self.deliver_all(q, merge, cut.count(), src, |i| {
             let data = cut.data(i);
-            let head = cut.head(i, segs_sum(src, VNET + data.start, data.len()));
+            let data = VNET + data.start..VNET + data.end;
+            (cut.head(i, segs_sum(src, data.start, data.len())), data)
+        })
+    }
+
+    /// Whether a packet is of anything but TCP, which knows how much the
+    /// receiver takes.
+    fn is_datagram(src: &[Seg]) -> bool {
+        let mut b = [0u8; ETH + IP6 + 8];
+        segs_read(src, VNET, &mut b);
+        let p = &b[ETH..];
+        match ethernet::read(&b).1 {
+            EtherType::IP4 => p[0] == 0x45 && p[9] != Protocol::TCP.0,
+            EtherType::IP6 => p[6] != Protocol::TCP.0 && (p[6] != Protocol::FRAGMENT.0 || p[IP6] != Protocol::TCP.0),
+            _ => false,
+        }
+    }
+
+    /// Copies a datagram to a guest whose MTU may be the usual one, in pieces.
+    fn deliver_split(&mut self, q: &mut Virtqueue, h: &VirtioHeader, src: &[Seg]) -> Option<bool> {
+        let mut f = vec![0u8; segs_len(src) - VNET];
+        segs_read(src, VNET, &mut f);
+        if h.flags & VirtioHeader::NEEDS_CSUM != 0 {
+            let (from, at) = (usize::from(h.csum_start), usize::from(h.csum_offset));
+            if from + at + 2 > f.len() {
+                self.stats.fwd_dropped += 1;
+                return Some(false);
+            }
+            let sum = udp::never_zero(Sum::of(&f[from..]).checksum());
+            f[from + at..from + at + 2].copy_from_slice(&sum.to_be_bytes());
+        }
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let mut frames = fragments::split(f, SMALL_MTU, self.ip_id);
+        self.deliver_all(q, false, frames.len(), src, |i| (std::mem::take(&mut frames[i]), 0..0))
+    }
+
+    /// Copies `n` packets, each of its own bytes and some of `src`. All of
+    /// them have to fit, or they wait.
+    fn deliver_all(&mut self, q: &mut Virtqueue, merge: bool, n: usize, src: &[Seg], mut part: impl FnMut(usize) -> (Vec<u8>, Range<usize>)) -> Option<bool> {
+        let start = q.st.next_avail;
+        let mut used = Vec::with_capacity(n);
+        for i in 0..n {
+            let (head, data) = part(i);
             let len = VNET + head.len() + data.len();
             let (mut segs, mut chains) = (Vec::new(), Vec::new());
             if q.take(len, merge, &mut segs, &mut chains) < len {
@@ -128,7 +176,7 @@ impl Dev {
             segs_write(&segs, 0, &VirtioHeader { buffers: chains.len() as u16, ..Default::default() }.bytes());
             segs_write(&segs, VNET, &head);
             let mut at = VNET + head.len();
-            segs_range(src, VNET + data.start, data.len(), |p, n| {
+            segs_range(src, data.start, data.len(), |p, n| {
                 // SAFETY: segs_range stays inside mapped guest memory of the sender.
                 segs_write(&segs, at, unsafe { std::slice::from_raw_parts(p, n) });
                 at += n;
@@ -136,8 +184,8 @@ impl Dev {
             used.extend(fill(&chains, len));
         }
         q.publish(&used);
-        self.stats.fwd_pkts += cut.count() as u64;
-        self.stats.fwd_bytes += len as u64;
+        self.stats.fwd_pkts += n as u64;
+        self.stats.fwd_bytes += segs_len(src) as u64;
         Some(true)
     }
 

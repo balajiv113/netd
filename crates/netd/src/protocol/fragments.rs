@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::ethernet::{self, EtherType, Macs};
 use super::ip::{self, Protocol};
-use super::{ETH, IP4, IP6, be16, udp};
+use super::{ETH, IP4, IP6, be16, be32, udp};
 
 /// How long to wait for the rest of a packet.
 const WAIT: Duration = Duration::from_secs(10);
@@ -111,19 +111,32 @@ impl Pieces {
     }
 }
 
-/// Splits a frame with an IP packet, as made by `ip::write`, into those of packets
-/// of up to `mtu` bytes.
+/// Splits a frame with an IP packet into those of packets of up to `mtu` bytes. It may be
+/// a piece already, but have no options.
 pub fn split(frame: Vec<u8>, mtu: usize, id: u32) -> Vec<Vec<u8>> {
     if frame.len() - ETH <= mtu {
         return vec![frame];
     }
     let v4 = ethernet::read(&frame).1 == EtherType::IP4;
     let (hlen, extra) = if v4 { (IP4, 0) } else { (IP6, 8) };
-    let (head, data) = frame.split_at(ETH + hlen);
+    let (head, mut data) = frame.split_at(ETH + hlen);
+    // Where it is in the whole, whether others follow, and what they have in common.
+    let (mut base, mut rest, mut id, mut proto) = (0, false, id, head[ETH + 6]);
+    if v4 {
+        let at = be16(head, ETH + 6);
+        (base, rest) = (at << 3, at & 0x2000 != 0);
+        if base > 0 || rest {
+            id = u32::from(be16(head, ETH + 4));
+        }
+    } else if proto == Protocol::FRAGMENT.0 && data.len() > 8 {
+        let at = be16(data, 2);
+        (base, rest, id, proto) = (at & !7, at & 1 != 0, be32(data, 4), data[0]);
+        data = &data[8..];
+    }
     let step = (mtu - hlen - extra) & !7;
     let mut frames = Vec::with_capacity(data.len().div_ceil(step));
     for (i, part) in data.chunks(step).enumerate() {
-        let (off, more) = ((i * step) as u16, (i + 1) * step < data.len());
+        let (off, more) = (base.wrapping_add((i * step) as u16), rest || (i + 1) * step < data.len());
         let mut f = Vec::with_capacity(head.len() + extra + part.len());
         f.extend(head);
         let at = &mut f[ETH..];
@@ -134,7 +147,7 @@ pub fn split(frame: Vec<u8>, mtu: usize, id: u32) -> Vec<Vec<u8>> {
             ip::fill_checksum4(at);
         } else {
             at[4..6].copy_from_slice(&((8 + part.len()) as u16).to_be_bytes());
-            let proto = std::mem::replace(&mut at[6], Protocol::FRAGMENT.0);
+            at[6] = Protocol::FRAGMENT.0;
             f.extend([proto, 0]);
             f.extend((off | u16::from(more)).to_be_bytes());
             f.extend(id.to_be_bytes());
@@ -208,6 +221,18 @@ mod tests {
                     assert_eq!(whole(&last.0, &again[ETH + ip::len(&last.0.src)..], MACS), None);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pieces_are_split_further() {
+        for six in [false, true] {
+            let f = datagram(six, 9000);
+            let parts: Vec<_> = split(f.clone(), 4000, 7).into_iter().flat_map(|p| split(p, 1500, 8)).collect();
+            let mut all = Pieces::default();
+            let mut got = parts.iter().map(|f| piece(f)).filter_map(|(p, d)| Some((p, all.add(&p, d, Instant::now())?)));
+            let (p, data) = got.next().unwrap();
+            assert!(whole(&p, &data, MACS).unwrap() == f);
         }
     }
 

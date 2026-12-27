@@ -226,7 +226,7 @@ impl Peer {
     }
 
     fn connect(&mut self, g: &mut Guest, mss: u16) {
-        let opts = tcp::syn_options(mss, self.scale.then_some(7));
+        let opts = tcp::syn_options(mss, self.scale.then_some(7), true);
         self.send(g, SYN, &opts, &[]);
         let s = g.until(|g| g.recv().iter().filter(|p| p.ip().proto == Protocol::TCP).map(|p| p.tcp().0).find(|s| s.dport == self.sport));
         if s.flags.has(RST) {
@@ -863,7 +863,7 @@ fn forwards_reach_the_guest() {
     assert_eq!((syn.flags, syn.dport), (SYN, 80));
     let mut p = Peer::new(80, syn.sport);
     p.ack = syn.seq + 1;
-    p.send(&mut g, SYN | ACK, &tcp::syn_options(OUR_MSS, Some(7)), &[]);
+    p.send(&mut g, SYN | ACK, &tcp::syn_options(OUR_MSS, Some(7), true), &[]);
     g.until(|g| {
         p.receive(g, || false);
         (p.data == b"hello").then_some(())
@@ -1245,7 +1245,7 @@ fn garbage(to: IpAddr, hlen: usize, at_dst: usize, dst: &[u8]) {
     let good = {
         let mut p = Peer::new(9, port);
         p.dst.ip = to;
-        p.send(&mut g, SYN, &tcp::syn_options(1460, Some(7)), &[]);
+        p.send(&mut g, SYN, &tcp::syn_options(1460, Some(7), true), &[]);
         let at = TX_BUFS + VNET as u64;
         let mut f = vec![0; ETH + hlen + TCP + 8];
         g.mem.read_slice(&mut f, at);
@@ -1725,6 +1725,71 @@ fn overtaken_packets_are_waited_for() {
 }
 
 #[test]
+fn only_what_was_lost_is_asked_for_again() {
+    let (mut a, _) = pair(ALL);
+    let (mut p, mut s) = connected(&mut a, OUR_MSS);
+    let data = pattern(100_000);
+    let first = p.seq;
+    // Every third packet is lost, and the end comes last.
+    let parts: Vec<_> = data.chunks(10_000).enumerate().collect();
+    let send = |a: &mut Guest, p: &mut Peer, (i, d): (usize, &[u8])| {
+        p.seq = first + 10_000 * i as u32;
+        p.send(a, ACK, &[], d);
+        a.run();
+        let q = a.recv().pop().unwrap();
+        let t = &q.frame[ETH + IP4..];
+        let hlen = q.tcp().0.hlen;
+        let opts = t[TCP..hlen].to_vec();
+        let sacks: Vec<_> = opts.get(4..).unwrap_or(&[]).chunks(8).map(|b| (crate::protocol::be32(b, 0) - first.0, crate::protocol::be32(b, 4) - first.0)).collect();
+        (q.tcp().0.ack - first, sacks)
+    };
+    let mut last = (0, vec![]);
+    for &d in parts.iter().filter(|(i, _)| i % 3 != 1) {
+        last = send(&mut a, &mut p, d);
+    }
+    assert_eq!(last, (10_000, vec![(80_000, 100_000), (20_000, 40_000), (50_000, 70_000)]));
+    assert_eq!(send(&mut a, &mut p, parts[4]), (10_000, vec![(20_000, 70_000), (80_000, 100_000)]));
+    assert_eq!(send(&mut a, &mut p, parts[1]), (70_000, vec![(80_000, 100_000)]));
+    assert_eq!(send(&mut a, &mut p, parts[7]), (100_000, vec![]));
+    let mut got = vec![0; data.len()];
+    s.read_exact(&mut got).unwrap();
+    assert!(got == data);
+}
+
+#[test]
+fn large_datagrams_are_split_for_guests_without_offloads() {
+    let (mut a, mut b) = pair(Features(ALL.0 & !(Features::GUEST_CSUM.0 | Features::GUEST_TSO4.0 | Features::GUEST_TSO6.0 | Features::MERGE.0)));
+    let macs = Macs { to: PEER_MAC, from: GUEST_MAC };
+    let data = pattern(9000);
+    let f = udp::frame(macs, Endpoint::new(GUEST, 5), Endpoint::new(PEER_IP, 6), &data);
+    // Whole with an open checksum, and in pieces that are still too large.
+    let mut open = f.clone();
+    let l4 = ETH + IP4;
+    let sum = Sum::pseudo(GUEST, PEER_IP, Protocol::UDP, f.len() - l4).fold();
+    open[l4 + 6..l4 + 8].copy_from_slice(&sum.to_be_bytes());
+    let id = a.avail[Queue::Tx as usize] % QSIZE;
+    a.send_raw(&open);
+    let h = VirtioHeader { flags: VirtioHeader::NEEDS_CSUM, csum_start: l4 as u16, csum_offset: 6, ..Default::default() };
+    a.mem.write_slice(&h.bytes(), TX_BUFS + u64::from(id) * TX_SLOT);
+    for p in fragments::split(f.clone(), 4000, 9) {
+        a.send_raw(&p);
+    }
+    a.run();
+    let mut pieces = fragments::Pieces::default();
+    let mut whole = Vec::new();
+    for q in b.recv() {
+        let q = &q.frame;
+        assert!(q.len() <= ETH + 1500);
+        let p = fragments::parse(ethernet::read(q).1, &q[ETH..]).unwrap();
+        if let Some(d) = pieces.add(&p, q[ETH + p.at..][..p.len].to_vec(), Instant::now()) {
+            whole.push(fragments::whole(&p, &d, macs).unwrap());
+        }
+    }
+    assert!(whole == [f.clone(), f]);
+    assert_eq!((a.dev.held, a.dev.stats.fwd_dropped), (0, 0));
+}
+
+#[test]
 fn busy_downloads_are_spread() {
     let (mut a, _b) = two_queues(vec![]);
     let mut c: Vec<_> = (0..2)
@@ -1799,7 +1864,7 @@ fn echo_over_link(link: vm::socket::Carrier, send: impl Fn(&[u8]), recv: impl Fn
     std::thread::scope(|s| {
         s.spawn(|| w.run());
         let served = s.spawn(|| link.run(&w, &AtomicBool::new(false)));
-        send(&frame(seq, Seq(0), SYN, &tcp::syn_options(OUR_MSS, Some(7)), &[]));
+        send(&frame(seq, Seq(0), SYN, &tcp::syn_options(OUR_MSS, Some(7), true), &[]));
         let (syn, _) = parse(recv());
         assert_eq!(syn.flags, SYN | ACK);
         (seq, ack) = (seq + 1, syn.seq + 1);

@@ -8,6 +8,8 @@ pub const DISCARD_BYTES: usize = 128 << 10;
 /// How long packets on one queue may be overtaken by those on another before
 /// the guest is told of a gap.
 pub const GAP_WAIT: Duration = Duration::from_millis(2);
+/// Packets kept meanwhile: enough for a whole window of the usual size.
+const MAX_AHEAD: usize = 4096;
 /// With IPv4.
 pub const OUR_MSS: u16 = MTU - (IP4 + TCP) as u16;
 pub const WSCALE: u8 = 7;
@@ -169,8 +171,13 @@ pub struct Tcp {
     /// each other.
     pub mixed: bool,
     /// Data that has overtaken other data, in order.
-    pub ahead: Vec<Ahead>,
+    pub ahead: VecDeque<Ahead>,
     pub ahead_since: Instant,
+    /// Bytes of it, and the packet that came last.
+    ahead_len: usize,
+    ahead_last: Seq,
+    /// The guest understands selective acknowledgments.
+    pub sack: bool,
     /// snd_max and rcv_nxt at the last look at the load.
     pub seen: (Seq, Seq),
     /// Was moving much data then.
@@ -235,8 +242,11 @@ impl Tcp {
             tries: 0,
             foreign: 0,
             mixed: false,
-            ahead: Vec::new(),
+            ahead: VecDeque::new(),
             ahead_since: now,
+            ahead_len: 0,
+            ahead_last: Seq(0),
+            sack: false,
             seen: (iss, Seq(0)),
             busy: false,
             settled_at: now,
@@ -253,6 +263,7 @@ impl Tcp {
         self.seen.1 = self.rcv_nxt;
         self.mss = usize::from(s.mss.unwrap_or(536).clamp(88, our_mss(&self.flow)));
         self.snd_wnd = u32::from(s.wnd);
+        self.sack = s.sack;
         if let Some(w) = s.wscale {
             self.scale = w;
             self.our_scale = WSCALE;
@@ -509,18 +520,20 @@ impl Tcp {
         self.txq.push_back(Piece::copied(data));
     }
 
-    /// Keeps a packet that has overtaken others. Returns false if the guest
-    /// should be told that something is missing.
+    /// Keeps a packet from beyond a gap: one before it was lost, or is still on
+    /// its way through another queue. Returns false once that takes too long.
     pub fn keep_ahead(&mut self, seq: Seq, data: Vec<u8>, fin: bool, now: Instant) -> bool {
         let dist = |s: Seq| s - self.rcv_nxt;
-        if dist(seq) > self.widest || self.ahead.iter().map(|a| a.data.len()).sum::<usize>() + data.len() > self.widest as usize {
+        if dist(seq) > self.widest || self.ahead_len + data.len() > self.widest as usize || self.ahead.len() >= MAX_AHEAD {
             return false;
         }
+        self.ahead_last = seq;
         if self.ahead.is_empty() {
             self.ahead_since = now;
         }
         let at = self.ahead.partition_point(|a| dist(a.seq) < dist(seq));
         if self.ahead.get(at).is_none_or(|a| a.seq != seq) {
+            self.ahead_len += data.len();
             self.ahead.insert(at, Ahead { seq, data, fin });
         }
         now.saturating_duration_since(self.ahead_since) < GAP_WAIT
@@ -528,14 +541,15 @@ impl Tcp {
 
     /// Takes in what has become the next data; returns true for a FIN.
     pub fn catch_up(&mut self, now: Instant) -> bool {
-        while let Some(&Ahead { seq, ref data, fin }) = self.ahead.first() {
+        while let Some(&Ahead { seq, ref data, fin }) = self.ahead.front() {
             let old = self.rcv_nxt - seq;
             if old > 1 << 30 {
                 self.ahead_since = now;
                 return false;
             }
             let (old, len) = (old as usize, data.len());
-            let mut d = self.ahead.remove(0).data;
+            let mut d = self.ahead.pop_front().expect("just seen").data;
+            self.ahead_len -= len;
             if old < len {
                 d.drain(..old);
                 self.rcv_nxt += d.len() as u32;
@@ -544,10 +558,37 @@ impl Tcp {
             }
             if fin && old <= len {
                 self.ahead.clear();
+                self.ahead_len = 0;
                 return true;
             }
         }
         false
+    }
+
+    /// Tells the guest what has arrived beyond a gap, so that it only repeats
+    /// what has not. The range with the latest packet goes first.
+    pub fn sack_options(&self) -> Vec<u8> {
+        if !self.sack || self.ahead.is_empty() {
+            return Vec::new();
+        }
+        let dist = |s: Seq| s - self.rcv_nxt;
+        let mut ranges: Vec<(Seq, Seq)> = Vec::new();
+        for a in &self.ahead {
+            let end = a.seq + a.data.len() as u32;
+            match ranges.last_mut() {
+                Some(r) if dist(a.seq) <= dist(r.1) => {
+                    if dist(end) > dist(r.1) {
+                        r.1 = end;
+                    }
+                }
+                _ => ranges.push((a.seq, end)),
+            }
+        }
+        ranges.retain(|r| r.0 != r.1);
+        if let Some(i) = ranges.iter().position(|r| dist(r.0) <= dist(self.ahead_last) && dist(self.ahead_last) < dist(r.1)) {
+            ranges[..=i].rotate_right(1);
+        }
+        tcp::sack_options(&ranges)
     }
 
     /// Resets the host side as well when the socket is closed.
@@ -573,7 +614,7 @@ mod tests {
     }
 
     fn ack(ack: u32, wnd: u16) -> tcp::Header {
-        tcp::Header { sport: 40000, dport: 80, seq: Seq(499), ack: Seq(ack), hlen: 20, flags: ACK, wnd, mss: None, wscale: None }
+        tcp::Header { sport: 40000, dport: 80, seq: Seq(499), ack: Seq(ack), hlen: 20, flags: ACK, wnd, mss: None, wscale: None, sack: false }
     }
 
     /// As if `n` bytes had been sent.
@@ -664,6 +705,7 @@ mod tests {
     #[test]
     fn overtaken_data_is_put_in_order() {
         let (mut t, now) = (open(), Instant::now());
+        t.sack = true;
         assert!(t.keep_ahead(Seq(520), vec![3; 10], true, now));
         assert!(t.keep_ahead(Seq(510), vec![2; 10], false, now));
         assert!(!t.keep_ahead(Seq(510), vec![2; 10], false, now + GAP_WAIT), "waits no longer");

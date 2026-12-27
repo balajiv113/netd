@@ -87,7 +87,7 @@ fn samples(port: u16) -> Vec<Vec<u8>> {
     let mut all = vec![ethernet::arp_request(GUEST_MAC, GUEST, HOST)];
     for (src, dst) in [(IpAddr::V4(GUEST), IpAddr::V4(HOST)), (GUEST6.into(), NET6.gateway.into())] {
         for flags in [SYN, ACK, ACK | PSH, FIN | ACK, RST, SYN | ACK] {
-            let opts = tcp::syn_options(OUR_MSS, Some(7));
+            let opts = tcp::syn_options(OUR_MSS, Some(7), true);
             let mut f = vec![1u8; ETH + ip::len(&dst) + TCP + opts.len() + 100];
             let at = ip::write(&mut f, macs, src, dst, Protocol::TCP, TCP + opts.len() + 100);
             tcp::Header { sport: 700, dport: port, seq: Seq(1), ack: Seq(1), hlen: TCP + opts.len(), flags, wnd: 100, ..Default::default() }.write(&mut f[at..]);

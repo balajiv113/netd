@@ -12,9 +12,11 @@
 //!   MSG_PEEK and only taken off the socket's queue once the guest has
 //!   acknowledged it, so the socket doubles as the retransmission buffer.
 //!
-//! The virtio link neither reorders nor corrupts packets, so the TCP side
-//! needs no congestion control or reassembly; the guest can still drop
-//! packets when it is short of memory, which go-back-N recovers from.
+//! The link never corrupts packets, so the TCP side needs no congestion control.
+//! A guest can drop packets when it is short of memory, which go-back-N recovers
+//! from. Those of a guest behind a socket get lost when that is full, and those
+//! from several queues overtake each other: what comes after a gap is kept, and
+//! the guest told to repeat only the rest.
 //!
 //! Each queue pair of a guest has a worker thread, and each connection belongs
 //! to one of them. It moves to another when the guest's data keeps arriving
