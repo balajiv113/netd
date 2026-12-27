@@ -1,6 +1,10 @@
 # Changes
 
-## Unreleased
+## 0.1.0-alpha.4
+
+```sh
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.4
+```
 
 * Fixed: netd dropped packets of a VM that sent faster than another one received. That
   VM waits now, as it does with a full network card.
@@ -10,7 +14,7 @@
   were dropped if they came from a VM with offloads. They are cut to size now.
 * Known: connections between VMs with Linux 7.0 can stop for good when both ends send as
   much as they can. It is a bug of that kernel, on any network; 7.1 does not have it. See
-  [the limits](docs/design.md#limits).
+  [the limits](https://github.com/balajiv113/netd/blob/main/docs/design.md#limits).
 
 ## 0.1.0-alpha.3
 

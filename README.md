@@ -40,7 +40,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 ### Go library
 
 ```sh
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.3   # brings netd along, nothing else to install
+go get github.com/balajiv113/netd/go@v0.1.0-alpha.4   # brings netd along, nothing else to install
 ```
 
 ```go
@@ -98,8 +98,8 @@ Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about t
 
 ```sh
 # Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
-curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.3/netd-0.1.0-alpha.3-macos-arm64.tar.gz | tar xz
-sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.3-macos-arm64/netd /usr/local/bin/
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.4/netd-0.1.0-alpha.4-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.4-macos-arm64/netd /usr/local/bin/
 ```
 
 ```sh
