@@ -8,6 +8,9 @@ curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-alpha.4/netd
 sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-alpha.4-macos-arm64/netd /usr/local/bin/
 ```
 
+The programs for macOS are not notarized. If you download them with a browser instead of `curl`, macOS
+refuses to start netd until `xattr -d com.apple.quarantine netd`.
+
 Or build it with [Rust](https://rustup.rs):
 
 ```sh

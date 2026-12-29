@@ -12,11 +12,20 @@ connections.
 | vz, Apple's NAT | 92.7 | 70.9 | 32.6 | 29.2 | 58 | 3448 |
 | vz, gvproxy, MTU 65520 | 23.3 | 23.4 | 9.5 | 11.2 | 110 | 46 |
 | vz, gvproxy (default MTU) | 3.9 | 4.0 | 1.6 | 1.4 | 108 | 45 |
+| **vz's own network card, netd** `--net-dgram`, MTU 65535 | **26.5** | **31.3** | **19.0** | **20.4** | **76** | **4486** |
 | **QEMU, netd** | **34.4** | **24.8** | **23.6** | **19.7** | **72** | **4736** |
 | QEMU, gvproxy, MTU 65520 | 16.8 | 16.6 | 3.5 | 3.7 | 99 | 45 |
 | QEMU, gvproxy (default MTU) | 3.4 | 3.4 | 3.0 | 2.5 | 99 | 45 |
 | QEMU, slirp (default) | 2.9 | 2.9 | 8.0 | 13.9 | 72 | 2501 |
 | _host's loopback, no VM_ | _109.3_ | _84.1_ | _116.3_ | _81.7_ | _18_ | _12711_ |
+
+With netd and vz's own network card (`--net-dgram`), as macOS guests need it:
+
+| | MTU | up, 1 | up, 4 | down, 1 | down, 4 |
+|---|---|---|---|---|---|
+| macOS 27 guest, Go with vz | 65535 | 24 | 25 | 21 | 23 |
+| macOS 27 guest, vfkit 0.6.4 | 1500 | 6.5 | 5.8 | 7.7 | 6.7 |
+| Linux guest, vfkit 0.6.4 | 1500 | 10 | 9.4 | 13 | 11 |
 
 | VM to VM, 1 connection | |
 |---|---|

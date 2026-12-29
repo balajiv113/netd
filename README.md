@@ -21,7 +21,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 
 ## Highlights
 
-* **Hosts:** macOS on Apple silicon and Intel, and Linux.
+* **Hosts:** macOS 13 or later on Apple silicon and Intel, and Linux.
 * **Hypervisors:** vz on macOS 27, QEMU 7.2 or later on macOS and Linux, and any other that connects to a
   Unix socket, such as vfkit. Guests run Linux or macOS.
 * **Shared memory** for Linux VMs with QEMU on Linux and with vz, so that packets need no extra copy. macOS VMs
