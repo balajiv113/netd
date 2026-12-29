@@ -4,8 +4,8 @@
 
 ```sh
 # Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
-curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-beta.1/netd-0.1.0-beta.1-macos-arm64.tar.gz | tar xz
-sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-beta.1-macos-arm64/netd /usr/local/bin/
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-beta.2/netd-0.1.0-beta.2-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-beta.2-macos-arm64/netd /usr/local/bin/
 ```
 
 The programs for macOS are not notarized. If you download them with a browser instead of `curl`, macOS
@@ -49,5 +49,5 @@ the speed, as macOS keeps such programs on its slow cores.
 | `netd rule set 'allow host:8080' 'deny 10.0.0.0/8'` | what VMs may reach; [with `--vm web`](network.md#rules-what-vms-may-reach) one of them |
 | `netd info` | the network's addresses |
 
-`netd info --help` lists all commands, and `netd --help` the options of the network. Programs
+**[All options and commands](options.md)**, with their defaults. `netd --help` has the short form. Programs
 in other languages can send the same commands as JSON: [controlling netd](control.md).

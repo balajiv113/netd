@@ -1,5 +1,18 @@
 # Changes
 
+## 0.1.0-beta.2
+
+```sh
+go get github.com/balajiv113/netd/go@v0.1.0-beta.2
+```
+
+* New: [all options and commands](https://github.com/balajiv113/netd/blob/main/docs/options.md) with their defaults, on
+  one page.
+* New: the [documentation of the Go package](https://pkg.go.dev/github.com/balajiv113/netd/go) has every field with its
+  default and the matching option, how rules work, and examples.
+
+The network itself is that of 0.1.0-beta.1, with the same known limits.
+
 ## 0.1.0-beta.1
 
 ```sh

@@ -1,5 +1,7 @@
 # The Go library
 
+**[All functions, options and examples are on pkg.go.dev](https://pkg.go.dev/github.com/balajiv113/netd/go).** This page is the short form.
+
 Needs Go 1.26. The netd program is part of it, so there is nothing else to install.
 
 | `n.AddVM(netd.VM{Hypervisor: ...})` | returns | which goes to |

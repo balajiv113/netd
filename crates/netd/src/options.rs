@@ -196,6 +196,31 @@ mod tests {
         }
     }
 
+    /// The page has every option and command, and nothing that does not exist.
+    #[test]
+    fn the_docs_have_all_options() {
+        let docs = include_str!("../../../docs/options.md");
+        let options = |s: &str| {
+            let mut all: Vec<_> = s
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                // Not the lines of tables, nor an option of vfkit.
+                .filter(|w| w.starts_with("--") && w.len() > 2 && !w.starts_with("---") && *w != "--device")
+                .map(String::from)
+                .collect();
+            all.extend(["--help".into(), "--version".into()]);
+            all.sort();
+            all.dedup();
+            all
+        };
+        assert_eq!(options(&format!("{USAGE} {}", crate::cli::USAGE)), options(docs));
+        for c in ["info", "vm list", "vm add", "vm exec", "vm remove", "forward add", "forward list", "forward remove"]
+            .into_iter()
+            .chain(["dns add", "dns list", "dns remove", "rule set", "rule list", "wait", "connect", "call"])
+        {
+            assert!(docs.contains(&format!("`netd {c}")), "{c}");
+        }
+    }
+
     #[test]
     fn forwards_name_a_port_and_maybe_a_guest() {
         let p = |s| parse_forward(s).unwrap();

@@ -27,7 +27,8 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 * **Shared memory** for Linux VMs with QEMU on Linux and with vz, so that packets need no extra copy. macOS VMs
   use a socket, as Apple allows them no other device.
 * **Many VMs in one network,** with different hypervisors, talking to each other directly.
-* **IPv4 and IPv6** for every VM, over DHCP, DHCPv6 and router advertisements. A VM that comes back gets the same address.
+* **IPv4 and IPv6** for every VM, over DHCP, DHCPv6 and router advertisements. A VM that comes back gets the same
+  address while netd runs, and with `--leases` also after that.
 * **TCP, UDP and ping** to other VMs, the host and the internet.
 * **Port forwards** from the host to a VM, TCP and UDP, over IPv4 and IPv6, added and removed while VMs run.
 * **DNS** as on the host. VMs reach each other by name, `ping web`, and the host as `host.internal`.
@@ -40,7 +41,7 @@ Unix socket. netd uses ordinary sockets of the host, which is why it needs no ro
 ### Go library
 
 ```sh
-go get github.com/balajiv113/netd/go@v0.1.0-beta.1   # brings netd along, nothing else to install
+go get github.com/balajiv113/netd/go@v0.1.0-beta.2   # brings netd along, nothing else to install
 ```
 
 ```go
@@ -51,6 +52,9 @@ n, err := netd.Spawn(netd.Options{                              // all options a
 	Subnet:   "10.10.0.0/24",                                   // default 192.168.5.0/24
 	Subnet6:  "fd00:10:10::/64",                                // default fd6e:6574:6400::/64, or "none"
 	Resolver: netip.MustParseAddrPort("1.1.1.1:53"),            // default: as the host itself does
+	Leases:   "/var/tmp/vms.json",                              // default: addresses are kept while netd runs
+	Rules:    []string{"deny 10.0.0.0/8"},                      // default: VMs reach all that the host does
+	MTU:      65520,                                            // the default
 	Control:  "/tmp/netd.sock",                                 // for Connect and the netd command
 })
 defer n.Close()
@@ -92,20 +96,22 @@ err = n.RemoveName("db.internal")
 err = n.RemoveVM("web")
 ```
 
-Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about the library](docs/go.md)
+Complete program for vz: [`go/example/vz`](go/example/vz/main.go). [More about the library](docs/go.md) ·
+[All functions and options, on pkg.go.dev](https://pkg.go.dev/github.com/balajiv113/netd/go)
 
 ### Command line
 
 ```sh
 # Mac with Apple silicon. Others: macos-intel, linux-x86_64, linux-arm64.
-curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-beta.1/netd-0.1.0-beta.1-macos-arm64.tar.gz | tar xz
-sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-beta.1-macos-arm64/netd /usr/local/bin/
+curl -L https://github.com/balajiv113/netd/releases/download/v0.1.0-beta.2/netd-0.1.0-beta.2-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin && sudo cp netd-0.1.0-beta.2-macos-arm64/netd /usr/local/bin/
 ```
 
 ```sh
 # The network. The other commands find it by $NETD_CONTROL.
 export NETD_CONTROL=/tmp/netd.sock
-netd --control $NETD_CONTROL --subnet 10.10.0.0/24 --subnet6 fd00:10:10::/64 --dns 1.1.1.1:53 &
+netd --control $NETD_CONTROL --subnet 10.10.0.0/24 --subnet6 fd00:10:10::/64 --dns 1.1.1.1:53 \
+  --leases /var/tmp/vms.json &                                # default: addresses are kept while netd runs
 
 # A VM with QEMU on macOS: add your own arguments in place of the dots.
 netd vm exec web --mac 52:54:00:00:00:01 -- qemu-system-aarch64 -m 2048 ... \
@@ -148,7 +154,8 @@ netd dns remove db.internal
 netd vm remove web
 ```
 
-[More about the commands](docs/command.md)
+[More about the commands](docs/command.md) ·
+[All options and commands](docs/options.md)
 
 ### Setup, step by step
 

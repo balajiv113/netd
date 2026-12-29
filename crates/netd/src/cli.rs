@@ -36,10 +36,12 @@ with the control socket of a running netd, by default $NETD_CONTROL:
   rule list [--vm VM]
   rule set [RULE]... [--vm VM]          replace what VMs may open beyond their network, such as 'allow host:8080'
                                         'deny 10.0.0.0/8'; see --rule. Those of one VM go before those for all
-  wait [VM:]PORT [--timeout SECONDS]    wait until a VM accepts connections
-  connect [VM:]PORT                     connect standard input and output to a port of a VM
+  wait [VM:]PORT [--timeout SECONDS]    wait until a VM accepts connections, by default for 60 seconds
+  connect [VM:]PORT [--timeout SECONDS] connect standard input and output to a port of a VM
                                         (ssh -o ProxyCommand='netd connect vm1:22' user@vm1)
-  call JSON                             send a request, and print the answer";
+  call JSON                             send a request, and print the answer
+
+All in detail: https://github.com/balajiv113/netd/blob/main/docs/options.md";
 
 const COMMANDS: [&str; 8] = ["info", "vm", "forward", "dns", "rule", "wait", "connect", "call"];
 
