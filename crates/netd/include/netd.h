@@ -51,6 +51,9 @@ void netd_vz_device_config(const uint8_t mac[_Nonnull 6], uint8_t config[_Nonnul
 // on its queue before the guest starts, as in
 // customVirtioConfiguration:didCreateDevice:. Everything else happens by itself,
 // reconnecting to netd included. Returns false if that is not possible.
+//
+// The queue has to come from dispatch_queue_create in C: netd changes its priority,
+// and a DispatchQueue made in Swift ends the program then.
 _Bool netd_vz_device_attach(void *_Nonnull device, const char *_Nonnull path);
 
 // Changes when a function named netd_vz_ does.

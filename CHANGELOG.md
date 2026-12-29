@@ -9,6 +9,8 @@
   behind a socket. They are split now.
 * New: `--mtu`, and `MTU` in Go's `Options`, for network cards that need packets of 1500 bytes, like
   krunkit's without offloading. The default stays 65520.
+* Fixed: the name of a VM did not lead to its IPv6 address if that was set by hand without duplicate
+  address detection, as in Apple's `container`, or after a restart of netd. netd asks the VM for it now.
 
 ## 0.1.0-alpha.4
 

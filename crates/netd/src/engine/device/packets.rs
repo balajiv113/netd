@@ -47,6 +47,17 @@ impl Dev {
         }
     }
 
+    /// Asks the guest for its IPv6 address, unless that is known. The answer
+    /// comes from there.
+    pub fn ask_address(&mut self) {
+        if let Some(n) = &self.net6
+            && self.port.guest6.lock().unwrap().is_none()
+        {
+            let f = icmp::ping_all(OUR_MAC, n.gateway);
+            self.push_frame(f);
+        }
+    }
+
     pub fn push_frame(&mut self, f: Vec<u8>) {
         if self.frames.len() < MAX_FRAMES {
             self.frames.push_back(f);
@@ -199,6 +210,11 @@ impl Dev {
                     && let Some(ip) = p.get(8..24).and_then(|t| <[u8; 16]>::try_from(t).ok())
                 {
                     self.uses6(ip.into());
+                    // One that was given its address by hand may never ask
+                    // about that, only about the one of the link.
+                    if Ipv6Addr::from(ip).is_unicast_link_local() {
+                        self.ask_address();
+                    }
                 }
                 if let Some(r) = icmp::neighbor_advert(&p, (macs.to, src), OUR_MAC, |ip| self.is_us(ip.into())) {
                     self.push_frame(r);

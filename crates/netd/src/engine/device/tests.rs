@@ -1074,6 +1074,44 @@ fn guests_learn_of_ipv6() {
     assert!(ask(&mut g, local, &[133, 0, 0, 0, 0, 0, 0, 0]).is_none());
 }
 
+/// Linux does not ask about an address that is set without duplicate address
+/// detection, as Apple's container does.
+#[test]
+fn an_ipv6_address_set_by_hand_is_asked_for() {
+    let mut g = Guest::new(ALL, vec![]);
+    let local: Ipv6Addr = "fe80::5054:ff:fe01:203".parse().unwrap();
+    let probe = |g: &mut Guest| {
+        let who = [&[135, 0, 0, 0, 0, 0, 0, 0][..], &local.octets()].concat();
+        g.send_raw(&icmp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Ipv6Addr::UNSPECIFIED.into(), "ff02::1:ff01:203".parse().unwrap(), &who));
+        g.run();
+        g.recv().pop().map(|p| p.frame)
+    };
+    let answer = |g: &mut Guest, from: Ipv6Addr| {
+        g.send_raw(&icmp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, from.into(), NET6.gateway.into(), &[129, 0, 0, 0, 0, 0, 0, 0]));
+        g.run();
+        assert!(g.recv().is_empty());
+        *g.dev.port.guest6.lock().unwrap()
+    };
+    assert_eq!(probe(&mut g), Some(icmp::ping_all(OUR_MAC, NET6.gateway)));
+    // It may have none yet.
+    assert_eq!(answer(&mut g, local), None);
+    assert!(probe(&mut g).is_some());
+    let own = Ipv6Addr::from(u128::from(NET6.prefix) | 0x1234);
+    assert_eq!(answer(&mut g, own), Some(own));
+    assert_eq!(probe(&mut g), None);
+    // A new netd does not know it, and the guest says nothing.
+    let greeting = |g: &mut Guest| {
+        g.dev.announce_at = Some(Instant::now());
+        g.run();
+        g.recv().iter().map(|p| p.frame[ETH + IP6]).collect::<Vec<_>>()
+    };
+    assert_eq!(greeting(&mut g), [134]);
+    *g.dev.port.guest6.lock().unwrap() = None;
+    assert_eq!(greeting(&mut g), [134, 128]);
+    g.dev.net6 = None;
+    assert_eq!(probe(&mut g), None);
+}
+
 /// Options of a DHCPv6 message.
 fn options6(m: &[u8]) -> HashMap<u16, Vec<u8>> {
     let (mut o, mut all) = (&m[4..], HashMap::new());

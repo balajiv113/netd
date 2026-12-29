@@ -417,6 +417,8 @@ impl Dev {
             }
             if self.announce_at.is_some_and(|t| t <= self.now) {
                 self.announce();
+                // A guest that netd has come back to has no reason to show it.
+                self.ask_address();
                 self.announce_at = Some(self.now + ANNOUNCE);
             }
             self.receive();
