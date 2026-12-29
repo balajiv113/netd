@@ -96,7 +96,7 @@ pub const MAX_PAIRS: usize = 8;
 /// virtio-net, Ethernet, IPv4 and TCP headers in front of the payload; `hdrs`
 /// has them for either IP.
 const HDRS: usize = VNET + ETH + IP4 + TCP;
-/// Offered over DHCP. With 64 KiB segments either way the MTU does not limit
+/// The largest one, and the default. With 64 KiB segments either way the MTU does not limit
 /// throughput much, but a large one lets the guest's congestion window, which
 /// counts segments, open at once.
 pub const MTU: u16 = 65520;
@@ -121,6 +121,8 @@ pub struct Config {
     pub aliases: Vec<IpAddr>,
     /// Whether these lead to the host's loopback, or nowhere.
     pub loopback: bool,
+    /// Offered over DHCP.
+    pub mtu: u16,
     pub busy_poll: Duration,
 }
 

@@ -177,13 +177,16 @@ pub struct Options {
     /// A file that keeps the addresses of guests that have a fixed MAC address:
     /// a JSON object of IP and MAC addresses.
     pub leases: Option<PathBuf>,
+    /// The largest packet that guests are told to use over DHCP. A large one is
+    /// faster, but some network cards only take 1500 bytes.
+    pub mtu: u16,
     /// How long active connections are polled before a thread sleeps.
     pub busy_poll: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { subnet: Subnet::default(), subnet6: Some(Subnet6::default()), resolver: None, aliases: vec![], host_access: true, rules: vec![], leases: None, busy_poll: Duration::from_micros(50) }
+        Options { subnet: Subnet::default(), subnet6: Some(Subnet6::default()), resolver: None, aliases: vec![], host_access: true, rules: vec![], leases: None, mtu: engine::MTU, busy_poll: Duration::from_micros(50) }
     }
 }
 
@@ -277,6 +280,7 @@ pub struct Network(Arc<Inner>);
 struct Inner {
     subnet: Subnet,
     subnet6: Option<Subnet6>,
+    mtu: u16,
     /// Addresses that no guest gets.
     aliases: Vec<IpAddr>,
     leases: Option<PathBuf>,
@@ -370,6 +374,10 @@ fn failed(vm: &str, port: u16, e: &io::Error) -> String {
 
 impl Network {
     pub fn start(o: Options) -> Result<Self, String> {
+        // IPv6 does not work with less.
+        if !(1280..=engine::MTU).contains(&o.mtu) {
+            return Err(format!("bad MTU {}: it is 1280 to {}", o.mtu, engine::MTU));
+        }
         let gateway = o.subnet.gateway();
         let mut aliases = o.aliases;
         aliases.push(gateway.into());
@@ -394,10 +402,11 @@ impl Network {
             names: names.clone(),
             aliases: aliases.clone(),
             loopback: o.host_access,
+            mtu: o.mtu,
             busy_poll: o.busy_poll,
         });
         switch.set_rules(o.rules);
-        Ok(Network(Arc::new(Inner { subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, _resolver: resolver, guests: Mutex::new(guests) })))
+        Ok(Network(Arc::new(Inner { mtu: o.mtu, subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, _resolver: resolver, guests: Mutex::new(guests) })))
     }
 
     pub fn info(&self) -> Info {
@@ -411,7 +420,7 @@ impl Network {
             subnet6: self.0.subnet6.map(|s| s.to_string()),
             gateway6: self.0.subnet6.map(|s| s.gateway()),
             dns6: self.0.subnet6.map(|s| s.dns()),
-            mtu: engine::MTU,
+            mtu: self.0.mtu,
             cpu_flags: cpu::qemu_flags().map(Into::into),
         }
     }

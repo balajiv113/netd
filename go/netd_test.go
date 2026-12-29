@@ -189,6 +189,11 @@ func TestBadOptionsAreExplained(t *testing.T) {
 	fails(t, err, "only /8 to /27")
 	_, err = Spawn(Options{Subnet6: "fd00::/48", Program: os.Getenv("NETD")})
 	fails(t, err, "bad subnet fd00::/48")
+	_, err = Spawn(Options{MTU: 1000, Program: os.Getenv("NETD")})
+	fails(t, err, "bad MTU 1000: it is 1280 to 65520")
+	if n := spawn(t, Options{MTU: 1500}); n.Info().MTU != 1500 {
+		t.Error(n.Info().MTU)
+	}
 	_, err = Spawn(Options{Resolver: netip.MustParseAddrPort("127.0.0.1:53"), Leases: "/", Program: os.Getenv("NETD")})
 	fails(t, err, "netd: /: ")
 }

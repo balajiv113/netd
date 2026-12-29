@@ -54,6 +54,10 @@ type Options struct {
 	// Leases is a file that keeps the addresses of VMs with a MAC address for
 	// the next time.
 	Leases string
+	// MTU is the largest packet that VMs are told to use, 1280 to 65520, by
+	// default 65520. Some network cards need 1500, like krunkit's without
+	// offloading.
+	MTU int
 	// Control is the path of a socket on which other programs can control the
 	// network too, with Connect or the netd command.
 	Control string
@@ -94,6 +98,9 @@ func (o Options) Args() []string {
 	}
 	if o.Leases != "" {
 		a = append(a, "--leases", o.Leases)
+	}
+	if o.MTU != 0 {
+		a = append(a, "--mtu", strconv.Itoa(o.MTU))
 	}
 	if o.Control != "" {
 		a = append(a, "--control", o.Control)

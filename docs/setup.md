@@ -180,7 +180,10 @@ netd vm add web --path /tmp/web.sock --link dgram
 |---|---|---|
 | vfkit, macOS | `dgram` | `--device virtio-net,unixSocketPath=/tmp/web.sock` |
 | `VZFileHandleNetworkDeviceAttachment` | `dgram` | connect to it, with `maximumTransmissionUnit` 65535 |
+| krunkit, macOS | `dgram` | `--device virtio-net,type=unixgram,path=/tmp/web.sock,mac=...,offloading=on,vfkitMagic=on` |
 | QEMU without shared memory | `stream` | `-netdev stream,id=n0,addr.type=unix,addr.path=/tmp/web.sock` |
+
+krunkit without `offloading=on` needs `netd --mtu 1500`: its network stops at the first larger packet.
 
 vfkit always uses an MTU of 1500, which limits its speed. Your own program can use 65535:
 

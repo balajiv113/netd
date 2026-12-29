@@ -7,6 +7,8 @@
   asks only for what is missing (SACK).
 * Fixed: UDP datagrams above 1500 bytes did not get from a VM with the large MTU to one
   behind a socket. They are split now.
+* New: `--mtu`, and `MTU` in Go's `Options`, for network cards that need packets of 1500 bytes, like
+  krunkit's without offloading. The default stays 65520.
 
 ## 0.1.0-alpha.4
 

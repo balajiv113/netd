@@ -232,7 +232,7 @@ impl Dev {
         Ok(Dev {
             stats: Stats::default(),
             stats_at: std::env::var_os("NETD_STATS").map(|_| Instant::now()),
-            lease: Lease { guest: port.ip, gateway: cfg.gateway, dns: cfg.dns, prefix: cfg.prefix, mtu: MTU },
+            lease: Lease { guest: port.ip, gateway: cfg.gateway, dns: cfg.dns, prefix: cfg.prefix, mtu: cfg.mtu },
             net6: cfg.net6,
             announce_at: cfg.net6.filter(|_| pair == 0).map(|_| Instant::now()),
             resolver: cfg.resolver,

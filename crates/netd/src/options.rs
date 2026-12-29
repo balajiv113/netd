@@ -38,6 +38,8 @@ pub const USAGE: &str = "usage: netd [run] [options]
   --subnet6 CIDR|none      their IPv6 network, of 64 bits (default fd6e:6574:6400::/64); guests get addresses
                            from router advertisements
   --leases FILE            keep the IP addresses of guests that are added with a MAC address in FILE
+  --mtu BYTES              largest packet that guests are told to use, 1280 to 65520 (default 65520).
+                           Some network cards need 1500, like that of krunkit without offloading
   --dns-name NAME=IP       answer DNS queries for NAME (repeatable)
   --host-access on|off     whether guests reach servers on the host's loopback (default on)
   --rule RULE              what guests may open beyond their own network: 'deny 10.0.0.0/8', 'allow host:8080/tcp',
@@ -54,6 +56,7 @@ pub struct Config {
     subnet: Option<Subnet>,
     subnet6: Option<Option<Subnet6>>,
     leases: Option<String>,
+    mtu: Option<u16>,
     names: Vec<(String, IpAddr)>,
     no_host_access: bool,
     rules: Vec<Rule>,
@@ -101,6 +104,7 @@ pub fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Resu
             "--subnet" => c.subnet = Some(v.parse()?),
             "--subnet6" => c.subnet6 = Some(if v == "none" { None } else { Some(v.parse()?) }),
             "--leases" => c.leases = Some(v),
+            "--mtu" => c.mtu = Some(parse(&v, "MTU")?),
             "--dns-name" => {
                 let (name, ip) = v.split_once('=').ok_or("--dns-name is NAME=IP")?;
                 c.names.push((name.into(), parse(ip, "address")?));
@@ -146,6 +150,7 @@ impl Config {
             host_access: !self.no_host_access,
             rules: self.rules.clone(),
             leases: self.leases.clone().map(Into::into),
+            mtu: self.mtu.unwrap_or(default.mtu),
             busy_poll: self.busy_poll.unwrap_or(default.busy_poll),
         })?;
         if let (false, Some(flags)) = (self.guests.is_empty(), cpu::qemu_flags()) {
