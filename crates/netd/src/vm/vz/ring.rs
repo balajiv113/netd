@@ -48,7 +48,15 @@ impl Ring {
     /// There has to be room for a queue at `at`, for as long as this is used.
     pub unsafe fn new(at: *mut u8, kick: OwnedFd) -> Self {
         let part = |n: u64| unsafe { at.add(n as usize) };
-        Ring { desc: at.cast(), avail: part(AVAIL_AT).cast(), used: part(USED_AT).cast(), next: 0, published: 0, seen: 0, kick }
+        Ring {
+            desc: at.cast(),
+            avail: part(AVAIL_AT).cast(),
+            used: part(USED_AT).cast(),
+            next: 0,
+            published: 0,
+            seen: 0,
+            kick,
+        }
     }
 
     fn avail(&self, i: usize) -> &AtomicU16 {

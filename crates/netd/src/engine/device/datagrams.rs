@@ -121,7 +121,12 @@ impl Dev {
             Sock::Ping(os::ping_socket(dst).ok()?, self.next_tok as u16)
         } else {
             let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
-            Sock::Udp(UdpSocket::bind(any).and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s)).inspect(os::large_datagrams).ok()?)
+            Sock::Udp(
+                UdpSocket::bind(any)
+                    .and_then(|s| s.connect(dst).and_then(|()| s.set_nonblocking(true)).map(|()| s))
+                    .inspect(os::large_datagrams)
+                    .ok()?,
+            )
         };
         self.add_udp(Udp { flow, mac: self.guest_mac, sock, used: self.now, foreign: 0 })
     }
@@ -149,7 +154,13 @@ impl Dev {
             }
             let tok = self.peers.get(&(f.id, addr)).copied().or_else(|| {
                 let flow = self.flow_from_outside(Proto::Udp, f.to, self.pair)?;
-                self.add_udp(Udp { flow, mac, sock: Sock::Peer { forward: Arc::downgrade(f), id: f.id, addr }, used: self.now, foreign: 0 })
+                self.add_udp(Udp {
+                    flow,
+                    mac,
+                    sock: Sock::Peer { forward: Arc::downgrade(f), id: f.id, addr },
+                    used: self.now,
+                    foreign: 0,
+                })
             });
             if let Some(u) = tok.and_then(|t| self.udp.get_mut(&t)) {
                 (u.used, u.mac) = (self.now, mac);

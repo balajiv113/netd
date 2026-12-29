@@ -221,11 +221,23 @@ impl Carrier {
                 let mut len = size_of_val(&from) as libc::socklen_t;
                 let n = retry(|| {
                     len = size_of_val(&from) as _;
-                    unsafe { libc::recvfrom(s.as_raw_fd(), b.as_mut_ptr().cast(), 4, libc::MSG_PEEK, (&raw mut from).cast(), &mut len) }
+                    unsafe {
+                        libc::recvfrom(
+                            s.as_raw_fd(),
+                            b.as_mut_ptr().cast(),
+                            4,
+                            libc::MSG_PEEK,
+                            (&raw mut from).cast(),
+                            &mut len,
+                        )
+                    }
                 })?;
                 if unsafe { libc::connect(s.as_raw_fd(), (&raw const from).cast(), len) } < 0 {
                     let e = io::Error::last_os_error();
-                    return Err(io::Error::new(e.kind(), format!("cannot answer the hypervisor, its socket needs a name: {e}")));
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("cannot answer the hypervisor, its socket needs a name: {e}"),
+                    ));
                 }
                 if b[..n] == *VFKIT_MAGIC {
                     s.recv(&mut b)?;
@@ -317,8 +329,11 @@ impl Carrier {
             return Ok(());
         }
         let mut lens: Vec<[u8; 4]> = frames.iter().map(|f| (f.iov_len as u32).to_be_bytes()).collect();
-        let mut iov: Vec<_> =
-            lens.iter_mut().zip(frames).flat_map(|(l, f)| [libc::iovec { iov_base: l.as_mut_ptr().cast(), iov_len: 4 }, *f]).collect();
+        let mut iov: Vec<_> = lens
+            .iter_mut()
+            .zip(frames)
+            .flat_map(|(l, f)| [libc::iovec { iov_base: l.as_mut_ptr().cast(), iov_len: 4 }, *f])
+            .collect();
         let mut rest = &mut iov[..];
         while !rest.is_empty() {
             match retry(|| unsafe { libc::writev(self.fd(), rest.as_ptr(), rest.len() as i32) }) {
@@ -372,14 +387,28 @@ impl Carrier {
             w.lock().vring(Queue::Rx).interrupt();
             let sent = sender.join().expect("link thread");
             match if first { r } else { sent } {
-                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected) => Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    Ok(())
+                }
                 r => r,
             }
         })
     }
 
     /// Hypervisor to engine.
-    fn pump_tx(&self, q: &mut Driver, kick: &OwnedFd, call: &OwnedFd, quit: &AtomicBool, stopped: &AtomicBool) -> io::Result<()> {
+    fn pump_tx(
+        &self,
+        q: &mut Driver,
+        kick: &OwnedFd,
+        call: &OwnedFd,
+        quit: &AtomicBool,
+        stopped: &AtomicBool,
+    ) -> io::Result<()> {
         // The buffer used last first: it is still in the cache.
         let mut free: Vec<u16> = (0..SIZE).collect();
         let mut ahead = None;

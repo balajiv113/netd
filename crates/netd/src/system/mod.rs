@@ -1,7 +1,12 @@
 //! What netd needs from the operating system beyond `std`: waiting for many
 //! sockets, waking a thread that does, and a few socket calls.
 
-#[cfg(all(target_os = "linux", target_env = "musl", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "musl",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod clock;
 pub mod cpu;
 #[cfg(target_os = "macos")]
@@ -33,7 +38,9 @@ pub fn readable<const N: usize>(fds: &[RawFd; N], until: Option<Instant>) -> [bo
     let mut p = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
     loop {
         // Rounded up, so that it does not end early.
-        let ms = until.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
+        let ms = until.map_or(-1, |t| {
+            t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+        });
         match cvt(unsafe { libc::poll(p.as_mut_ptr(), N as libc::nfds_t, ms) }) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             _ => return p.map(|p| p.revents != 0),
@@ -51,8 +58,16 @@ pub fn is_our_address(ip: IpAddr) -> bool {
     while let Some(i) = unsafe { at.as_ref() } {
         // SAFETY: an address is as long as its family says.
         found |= unsafe { i.ifa_addr.as_ref() }.is_some_and(|a| match i32::from(a.sa_family) {
-            libc::AF_INET => ip == IpAddr::from(unsafe { i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned() }.sin_addr.s_addr.to_ne_bytes()),
-            libc::AF_INET6 => ip == IpAddr::from(unsafe { i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() }.sin6_addr.s6_addr),
+            libc::AF_INET => {
+                ip == IpAddr::from(
+                    unsafe { i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned() }.sin_addr.s_addr.to_ne_bytes(),
+                )
+            }
+            libc::AF_INET6 => {
+                ip == IpAddr::from(
+                    unsafe { i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() }.sin6_addr.s6_addr,
+                )
+            }
             _ => false,
         });
         at = i.ifa_next;
@@ -136,14 +151,28 @@ impl Poller {
 
     fn change(&self, changes: &[libc::kevent]) -> io::Result<()> {
         cvt(unsafe {
-            libc::kevent(self.0.as_raw_fd(), changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null())
+            libc::kevent(
+                self.0.as_raw_fd(),
+                changes.as_ptr(),
+                changes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
         })
         .map(drop)
     }
 
     pub fn add(&self, fd: RawFd, watch: Watch, tok: u64) -> io::Result<()> {
         let edge = if watch == Watch::Read { 0 } else { libc::EV_CLEAR };
-        let ev = |filter| libc::kevent { ident: fd as usize, filter, flags: libc::EV_ADD | edge, fflags: 0, data: 0, udata: tok as *mut _ };
+        let ev = |filter| libc::kevent {
+            ident: fd as usize,
+            filter,
+            flags: libc::EV_ADD | edge,
+            fflags: 0,
+            data: 0,
+            udata: tok as *mut _,
+        };
         if watch == Watch::BothEdge {
             self.change(&[ev(libc::EVFILT_READ), ev(libc::EVFILT_WRITE)])
         } else {
@@ -153,7 +182,14 @@ impl Poller {
 
     pub fn remove(&self, fd: RawFd) {
         for filter in [libc::EVFILT_READ, libc::EVFILT_WRITE] {
-            let ev = libc::kevent { ident: fd as usize, filter, flags: libc::EV_DELETE, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+            let ev = libc::kevent {
+                ident: fd as usize,
+                filter,
+                flags: libc::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
             let _ = self.change(&[ev]); // fails if it was not watched for that
         }
     }
@@ -164,7 +200,8 @@ impl Poller {
         let mut evs: [libc::kevent; MAX_EVENTS] = unsafe { std::mem::zeroed() };
         let ts = timeout.map(|t| libc::timespec { tv_sec: t.as_secs() as _, tv_nsec: t.subsec_nanos() as _ });
         let ts = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
-        let n = unsafe { libc::kevent(self.0.as_raw_fd(), std::ptr::null(), 0, evs.as_mut_ptr(), MAX_EVENTS as i32, ts) };
+        let n =
+            unsafe { libc::kevent(self.0.as_raw_fd(), std::ptr::null(), 0, evs.as_mut_ptr(), MAX_EVENTS as i32, ts) };
         out.extend(evs[..n.max(0) as usize].iter().map(|e| {
             let eof = e.flags & libc::EV_EOF != 0;
             let writable = e.filter == libc::EVFILT_WRITE;
@@ -396,7 +433,9 @@ pub fn linger_reset(fd: RawFd) {
 pub fn so_error(fd: RawFd) -> i32 {
     let mut e: libc::c_int = 0;
     let mut l = size_of::<libc::c_int>() as libc::socklen_t;
-    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut libc::c_int).cast(), &mut l) } < 0 {
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut libc::c_int).cast(), &mut l) }
+        < 0
+    {
         return errno();
     }
     e
@@ -414,7 +453,8 @@ pub fn large_datagrams(s: &UdpSocket) {
 /// A socket for pings to one address, which needs no privileges where the
 /// system allows it: macOS, and Linux within net.ipv4.ping_group_range.
 pub fn ping_socket(dst: SocketAddr) -> io::Result<UdpSocket> {
-    let (dom, proto) = if dst.is_ipv4() { (libc::AF_INET, libc::IPPROTO_ICMP) } else { (libc::AF_INET6, libc::IPPROTO_ICMPV6) };
+    let (dom, proto) =
+        if dst.is_ipv4() { (libc::AF_INET, libc::IPPROTO_ICMP) } else { (libc::AF_INET6, libc::IPPROTO_ICMPV6) };
     let fd = owned(unsafe { libc::socket(dom, libc::SOCK_DGRAM, proto) })?;
     cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
     set_nonblocking(fd.as_raw_fd())?;
@@ -485,7 +525,8 @@ pub fn connect_nb(dst: SocketAddr) -> io::Result<(OwnedFd, bool)> {
 /// Sets where MSG_PEEK reads from (TCP: Linux 6.9). Unsupported elsewhere.
 pub fn set_peek_off(fd: RawFd, off: i32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    return cvt(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_PEEK_OFF, (&off as *const i32).cast(), 4) }).map(drop);
+    return cvt(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_PEEK_OFF, (&off as *const i32).cast(), 4) })
+        .map(drop);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (fd, off);

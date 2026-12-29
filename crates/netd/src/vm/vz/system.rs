@@ -32,7 +32,14 @@ unsafe extern "C" {
 
     static mach_task_self_: u32;
     static bootstrap_port: u32;
-    fn mach_make_memory_entry_64(task: u32, size: *mut u64, offset: u64, permission: i32, entry: *mut u32, parent: u32) -> i32;
+    fn mach_make_memory_entry_64(
+        task: u32,
+        size: *mut u64,
+        offset: u64,
+        permission: i32,
+        entry: *mut u32,
+        parent: u32,
+    ) -> i32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn mach_msg_send(msg: *mut u32) -> i32;
     fn mach_error_string(e: i32) -> *const c_char;
@@ -184,7 +191,9 @@ pub(super) fn send_memory(at: *mut u8, size: u64, service: &CStr) -> Result<(), 
 
 /// Shared memory of netd.
 pub(super) fn map(fd: &OwnedFd, size: usize) -> Option<*mut u8> {
-    let p = unsafe { libc::mmap(null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
+    let p = unsafe {
+        libc::mmap(null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0)
+    };
     (p != libc::MAP_FAILED).then_some(p.cast())
 }
 

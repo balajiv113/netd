@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::engine::{Proto, Rule};
 use crate::engine::{self, Attached, Listener, Names, Source, Switch, To};
+pub use crate::engine::{Proto, Rule};
 pub use crate::protocol::ethernet::Mac;
 use crate::protocol::ip::Net6;
 use crate::system::cpu;
@@ -186,7 +186,17 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { subnet: Subnet::default(), subnet6: Some(Subnet6::default()), resolver: None, aliases: vec![], host_access: true, rules: vec![], leases: None, mtu: engine::MTU, busy_poll: Duration::from_micros(50) }
+        Options {
+            subnet: Subnet::default(),
+            subnet6: Some(Subnet6::default()),
+            resolver: None,
+            aliases: vec![],
+            host_access: true,
+            rules: vec![],
+            leases: None,
+            mtu: engine::MTU,
+            busy_poll: Duration::from_micros(50),
+        }
     }
 }
 
@@ -353,13 +363,17 @@ impl Guests {
                 _ => Ok(ip),
             };
         }
-        let known = new.mac.and_then(|m| self.reserved.iter().find(|(ip, r)| **r == m && subnet.allows(**ip) && !used(**ip)));
+        let known =
+            new.mac.and_then(|m| self.reserved.iter().find(|(ip, r)| **r == m && subnet.allows(**ip) && !used(**ip)));
         if let Some((ip, _)) = known {
             return Ok(*ip);
         }
         let mut free = subnet.guests().filter(|&ip| !used(ip));
         // One of a guest that is away only if there is no other.
-        free.clone().find(|ip| !self.reserved.contains_key(ip)).or_else(|| free.next()).ok_or_else(|| format!("no address is left in {subnet}"))
+        free.clone()
+            .find(|ip| !self.reserved.contains_key(ip))
+            .or_else(|| free.next())
+            .ok_or_else(|| format!("no address is left in {subnet}"))
     }
 }
 
@@ -391,7 +405,9 @@ impl Network {
             };
             guests.reserved = serde_json::from_slice(&read).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let names = Arc::new(Names::new([Some(gateway.into()), o.subnet6.map(|s| s.gateway().into())].into_iter().flatten().collect()));
+        let names = Arc::new(Names::new(
+            [Some(gateway.into()), o.subnet6.map(|s| s.gateway().into())].into_iter().flatten().collect(),
+        ));
         let resolver = engine::Resolver::new(o.resolver).map_err(|e| format!("the DNS server for guests: {e}"))?;
         let switch = Switch::new(engine::Config {
             gateway,
@@ -406,7 +422,17 @@ impl Network {
             busy_poll: o.busy_poll,
         });
         switch.set_rules(o.rules);
-        Ok(Network(Arc::new(Inner { mtu: o.mtu, subnet: o.subnet, subnet6: o.subnet6, aliases, leases: o.leases, switch, names, _resolver: resolver, guests: Mutex::new(guests) })))
+        Ok(Network(Arc::new(Inner {
+            mtu: o.mtu,
+            subnet: o.subnet,
+            subnet6: o.subnet6,
+            aliases,
+            leases: o.leases,
+            switch,
+            names,
+            _resolver: resolver,
+            guests: Mutex::new(guests),
+        })))
     }
 
     pub fn info(&self) -> Info {
@@ -431,7 +457,9 @@ impl Network {
             return Err(format!("{} is only supported on macOS", new.link));
         }
         let source = match (new.path.clone(), new.socket.take()) {
-            (Some(p), None) if (1..=103).contains(&p.len()) && !p.contains('\0') => Source::Path { path: p, once: new.once },
+            (Some(p), None) if (1..=103).contains(&p.len()) && !p.contains('\0') => {
+                Source::Path { path: p, once: new.once }
+            }
             (Some(p), None) => return Err(format!("the name of a socket has to have 1 to 103 bytes: {p:?}")),
             (None, Some(s)) => Source::Socket(s),
             _ => return Err("a VM needs either a path or a socket".into()),
@@ -443,7 +471,10 @@ impl Network {
             new.name = (1..).map(|i| format!("vm{i}")).find(|n| !taken(n)).unwrap();
         }
         // It appears in lists, and in VM:PORT.
-        if new.name.len() > 255 || new.name.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':') || new.name.parse::<Ipv4Addr>().is_ok() {
+        if new.name.len() > 255
+            || new.name.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':')
+            || new.name.parse::<Ipv4Addr>().is_ok()
+        {
             return Err(format!("bad name for a VM: {:?}", new.name));
         }
         if guests.list.iter().any(|g| g.name == new.name) {
@@ -473,7 +504,16 @@ impl Network {
         })?;
         guests.last = id;
         let lease6 = self.0.subnet6.map(|s| s.net().guest(u32::from(ip) - self.0.subnet.start));
-        let entry = Entry { id, name: new.name, ip, lease6, mac: new.mac, link: new.link, path: new.path, served: Arc::new(served) };
+        let entry = Entry {
+            id,
+            name: new.name,
+            ip,
+            lease6,
+            mac: new.mac,
+            link: new.link,
+            path: new.path,
+            served: Arc::new(served),
+        };
         let vm = entry.vm();
         guests.list.push(entry);
         guests.tell(&self.0.names);
@@ -557,12 +597,23 @@ impl Network {
     /// Ends that; connections that were made stay.
     pub fn unforward(&self, proto: Proto, host: SocketAddr) -> Result<(), String> {
         let guests = self.0.guests.lock().unwrap();
-        if guests.list.iter().any(|g| g.served.forwards.remove(proto, host)) { Ok(()) } else { Err(format!("{host} is not forwarded")) }
+        if guests.list.iter().any(|g| g.served.forwards.remove(proto, host)) {
+            Ok(())
+        } else {
+            Err(format!("{host} is not forwarded"))
+        }
     }
 
     pub fn forwards(&self) -> Vec<Forward> {
         let guests = self.0.guests.lock().unwrap();
-        let of = |g: &Entry| g.served.forwards.list().into_iter().map(|((proto, host), To { port, ip6, .. })| Forward { proto, host, vm: g.name.clone(), port, ip6 }).collect::<Vec<_>>();
+        let of = |g: &Entry| {
+            g.served
+                .forwards
+                .list()
+                .into_iter()
+                .map(|((proto, host), To { port, ip6, .. })| Forward { proto, host, vm: g.name.clone(), port, ip6 })
+                .collect::<Vec<_>>()
+        };
         guests.list.iter().flat_map(of).collect()
     }
 
@@ -625,7 +676,11 @@ impl Network {
     pub fn add_name(&self, name: &str, ip: IpAddr) -> Result<(), String> {
         let name = plain(name);
         let rest = name.strip_prefix("*.").unwrap_or(&name);
-        if name.len() > 253 || rest.split('.').any(|l| l.is_empty() || l.len() > 63) || !rest.is_ascii() || rest.contains('*') {
+        if name.len() > 253
+            || rest.split('.').any(|l| l.is_empty() || l.len() > 63)
+            || !rest.is_ascii()
+            || rest.contains('*')
+        {
             return Err(format!("bad host name {name:?}"));
         }
         self.0.names.add(name, ip);

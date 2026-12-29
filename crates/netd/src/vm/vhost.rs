@@ -61,7 +61,24 @@ enum Request {
 impl Request {
     const ALL: [Self; 16] = {
         use Request::*;
-        [GetFeatures, SetFeatures, SetOwner, ResetOwner, SetMemTable, SetVringNum, SetVringAddr, SetVringBase, GetVringBase, SetVringKick, SetVringCall, SetVringErr, GetProtocolFeatures, SetProtocolFeatures, GetQueueNum, SetVringEnable]
+        [
+            GetFeatures,
+            SetFeatures,
+            SetOwner,
+            ResetOwner,
+            SetMemTable,
+            SetVringNum,
+            SetVringAddr,
+            SetVringBase,
+            GetVringBase,
+            SetVringKick,
+            SetVringCall,
+            SetVringErr,
+            GetProtocolFeatures,
+            SetProtocolFeatures,
+            GetQueueNum,
+            SetVringEnable,
+        ]
     };
 
     fn new(n: u32) -> io::Result<Self> {
@@ -182,7 +199,13 @@ impl<'a> Session<'a> {
                 let mut shares = Vec::new();
                 for (i, fd) in std::mem::take(&mut m.fds).into_iter().enumerate() {
                     let at = 8 + 32 * i;
-                    shares.push(Share { start: m.u64(at)?, len: m.u64(at + 8)?, user: m.u64(at + 16)?, offset: m.u64(at + 24)?, fd });
+                    shares.push(Share {
+                        start: m.u64(at)?,
+                        len: m.u64(at + 8)?,
+                        user: m.u64(at + 16)?,
+                        offset: m.u64(at + 24)?,
+                        fd,
+                    });
                 }
                 self.mem = Arc::new(Mem::new(shares)?);
                 self.workers.iter().for_each(|w| w.lock().set_memory(self.mem.clone()));
@@ -196,7 +219,10 @@ impl<'a> Session<'a> {
             }
             Request::SetVringAddr => {
                 let (w, q) = self.worker(m.u32(0)?)?;
-                let addr = |at| m.u64(at).and_then(|a| self.mem.guest_addr(a).ok_or_else(|| invalid("queue is not in guest memory")));
+                let addr = |at| {
+                    m.u64(at)
+                        .and_then(|a| self.mem.guest_addr(a).ok_or_else(|| invalid("queue is not in guest memory")))
+                };
                 let (desc, used, avail) = (addr(8)?, addr(16)?, addr(24)?);
                 let dev = w.lock();
                 let mut v = dev.vring(q);
@@ -267,7 +293,8 @@ mod tests {
     }
 
     fn send_raw(s: &UnixStream, request: u32, flags: u32, body: &[u8], fds: &[RawFd]) {
-        let mut m = [request.to_le_bytes(), (VERSION | flags).to_le_bytes(), (body.len() as u32).to_le_bytes()].concat();
+        let mut m =
+            [request.to_le_bytes(), (VERSION | flags).to_le_bytes(), (body.len() as u32).to_le_bytes()].concat();
         m.extend(body);
         let mut iov = libc::iovec { iov_base: m.as_mut_ptr().cast(), iov_len: m.len() };
         let mut ctl = [0u64; 8];
@@ -319,9 +346,24 @@ mod tests {
         mem.set_len(1 << 20).unwrap();
 
         let gateway = Ipv4Addr::new(192, 168, 5, 2);
-        let cfg = Config { gateway, prefix: 24, names: Arc::default(), loopback: true, mtu: crate::engine::MTU, dns: Ipv4Addr::new(192, 168, 5, 3), resolver: "127.0.0.1:53".parse().unwrap(), aliases: vec![], net6: None, busy_poll: Duration::ZERO };
+        let cfg = Config {
+            gateway,
+            prefix: 24,
+            names: Arc::default(),
+            loopback: true,
+            mtu: crate::engine::MTU,
+            dns: Ipv4Addr::new(192, 168, 5, 3),
+            resolver: "127.0.0.1:53".parse().unwrap(),
+            aliases: vec![],
+            net6: None,
+            busy_poll: Duration::ZERO,
+        };
         let net = Net::new([Ipv4Addr::new(192, 168, 5, 15)]);
-        let workers: Vec<_> = (0..MAX_PAIRS).map(|p| Worker::new(Dev::new(&cfg, net.clone(), net.port(PortId::FIRST).unwrap(), p, Arc::default()).unwrap())).collect();
+        let workers: Vec<_> = (0..MAX_PAIRS)
+            .map(|p| {
+                Worker::new(Dev::new(&cfg, net.clone(), net.port(PortId::FIRST).unwrap(), p, Arc::default()).unwrap())
+            })
+            .collect();
         let (s, theirs) = UnixStream::pair().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         // Queue q: descriptors, avail and used rings, one buffer.
@@ -349,21 +391,30 @@ mod tests {
             // An ARP request in the TX queue, an empty buffer in the RX queue.
             let mut arp = vec![0u8; VNET];
             arp.extend([0xff; 6]);
-            arp.extend([2, 0, 0, 0, 0, 1, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1, 2, 0, 0, 0, 0, 1, 192, 168, 5, 15, 0, 0, 0, 0, 0, 0]);
+            arp.extend([
+                2, 0, 0, 0, 0, 1, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1, 2, 0, 0, 0, 0, 1, 192, 168, 5, 15, 0, 0, 0, 0, 0, 0,
+            ]);
             arp.extend(gateway.octets());
             arp.resize(VNET + 60, 0);
             mem.write_all_at(&arp, ring(1) + 0x9000).unwrap();
             let mut kicks = Vec::new();
             let mut calls = Vec::new();
             for (q, len, write) in [(0u64, 2048u32, 2u16), (1, arp.len() as u32, 0)] {
-                let desc = [&(ring(q) + 0x9000).to_le_bytes()[..], &len.to_le_bytes(), &write.to_le_bytes(), &[0; 2]].concat();
+                let desc =
+                    [&(ring(q) + 0x9000).to_le_bytes()[..], &len.to_le_bytes(), &write.to_le_bytes(), &[0; 2]].concat();
                 mem.write_all_at(&desc, ring(q)).unwrap();
                 mem.write_all_at(&[0, 0, 1, 0, 0, 0], ring(q) + 0x4000).unwrap();
                 let i = q as u32;
                 send(&s, Request::SetVringNum, 0, &pair(i, 256), &[]);
                 send(&s, Request::SetVringBase, 0, &pair(i, 0), &[]);
                 let at = USER + ring(q);
-                send(&s, Request::SetVringAddr, 0, &[pair(i, 0), quads(&[at, at + 0x8000, at + 0x4000, 0])].concat(), &[]);
+                send(
+                    &s,
+                    Request::SetVringAddr,
+                    0,
+                    &[pair(i, 0), quads(&[at, at + 0x8000, at + 0x4000, 0])].concat(),
+                    &[],
+                );
                 let (call, theirs) = std::io::pipe().unwrap();
                 send(&s, Request::SetVringCall, 0, &quads(&[q]), &[theirs.as_raw_fd()]);
                 calls.push(call);

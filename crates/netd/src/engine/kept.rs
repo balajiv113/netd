@@ -164,7 +164,14 @@ mod tests {
         let (mut k, mut spare, mut room) = (Kept::default(), Spare::default(), vec![]);
         let (mut sent, mut acked) = (0, 0);
         // More room than data, as after a short read.
-        for (more, n, ack) in [(0, 150_000, 0), (9, 1, 65_535), (70_000, 65_535, 1), (0, 100_000, 0), (5, 0, 131_072), (0, 84_464, 100_001)] {
+        for (more, n, ack) in [
+            (0, 150_000, 0),
+            (9, 1, 65_535),
+            (70_000, 65_535, 1),
+            (0, 100_000, 0),
+            (5, 0, 131_072),
+            (0, 84_464, 100_001),
+        ] {
             k.room(n + more, &mut room, &mut spare);
             assert_eq!(room.iter().map(|v| v.iov_len).sum::<usize>(), n + more);
             let mut left = &data[sent..sent + n];
@@ -178,7 +185,9 @@ mod tests {
             k.drop_first(ack, &mut spare);
             acked += ack;
             assert_eq!(k.len(), sent - acked);
-            for (at, len, part) in [(0, 999, 100), (1, 9_999, 4_096), (65_535, 5_000, 3_000), (65_536, 999, 999), (65_537, 70_000, 4_064)] {
+            for (at, len, part) in
+                [(0, 999, 100), (1, 9_999, 4_096), (65_535, 5_000, 3_000), (65_536, 999, 999), (65_537, 70_000, 4_064)]
+            {
                 if at + len <= k.len() {
                     let mut out = vec![0; len];
                     unsafe { k.copy(at, &iov(&mut out, part)) };

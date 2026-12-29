@@ -53,7 +53,8 @@ impl FromStr for Link {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        serde_json::from_value(s.into()).map_err(|_| format!("unknown link {s}: there are vhost-user, stream, dgram and vz"))
+        serde_json::from_value(s.into())
+            .map_err(|_| format!("unknown link {s}: there are vhost-user, stream, dgram and vz"))
     }
 }
 

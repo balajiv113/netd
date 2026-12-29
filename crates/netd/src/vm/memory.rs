@@ -42,7 +42,11 @@ impl Mem {
         let mut m = Mem(Vec::new());
         for s in shares {
             let bad = || io::Error::new(io::ErrorKind::InvalidData, "memory region");
-            let end = s.offset.checked_add(s.len).filter(|_| s.len > 0 && s.start.checked_add(s.len).is_some()).ok_or_else(bad)?;
+            let end = s
+                .offset
+                .checked_add(s.len)
+                .filter(|_| s.len > 0 && s.start.checked_add(s.len).is_some())
+                .ok_or_else(bad)?;
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(s.fd.as_raw_fd(), &mut st) } < 0 {
                 return Err(io::Error::last_os_error());
@@ -147,7 +151,13 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         f.write_all(&[0; 100_000]).unwrap();
         let g = f.try_clone().unwrap();
-        let share = |start, len, offset: u64| Share { start, len, user: offset.wrapping_add(0x7000_0000), offset, fd: g.try_clone().unwrap().into() };
+        let share = |start, len, offset: u64| Share {
+            start,
+            len,
+            user: offset.wrapping_add(0x7000_0000),
+            offset,
+            fd: g.try_clone().unwrap().into(),
+        };
         let m = Mem::new(vec![share(0, 1000, 0), share(1 << 32, 99_000, 1000)]).unwrap();
         m.write_slice(b"hello", (1 << 32) + 5);
         f.seek(io::SeekFrom::Start(1005)).unwrap();

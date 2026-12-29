@@ -38,7 +38,9 @@ fn die(m: &str) -> ! {
 fn run(mut args: impl Iterator<Item = String>) -> ! {
     let (path, dashes, cmd) = (args.next(), args.next(), args.collect::<Vec<_>>());
     match path {
-        Some(path) if dashes.as_deref() == Some("--") && !cmd.is_empty() => fail(vm::socket::run(&path, &cmd).to_string()),
+        Some(path) if dashes.as_deref() == Some("--") && !cmd.is_empty() => {
+            fail(vm::socket::run(&path, &cmd).to_string())
+        }
         _ => die("--run wants PATH -- COMMAND"),
     }
 }
@@ -63,7 +65,9 @@ pub fn main() {
     let cfg = options::parse_args(args.into_iter().skip(own), false).unwrap_or_else(|e| die(&e));
     system::block_sigpipe();
     // Before anything else can get that number.
-    let control = cfg.control_fd.map(|fd| system::inherited_socket(fd).unwrap_or_else(|e| fail(format!("--control-fd {fd}: {e}"))));
+    let control = cfg
+        .control_fd
+        .map(|fd| system::inherited_socket(fd).unwrap_or_else(|e| fail(format!("--control-fd {fd}: {e}"))));
     let net = cfg.start().unwrap_or_else(|e| fail(e));
     if let Some(s) = control {
         control::follow(&net, s).unwrap_or_else(|e| fail(e.to_string()));

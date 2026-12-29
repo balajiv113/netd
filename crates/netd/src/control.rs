@@ -54,7 +54,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rules: Vec<Rule>,
     },
-    VmRemove { vm: String },
+    VmRemove {
+        vm: String,
+    },
     /// All `Vm`s.
     VmList {},
     /// The result is the `Forward`, with the port that `host` got.
@@ -72,8 +74,13 @@ pub enum Request {
         host: SocketAddr,
     },
     ForwardList {},
-    DnsAdd { name: String, ip: IpAddr },
-    DnsRemove { name: String },
+    DnsAdd {
+        name: String,
+        ip: IpAddr,
+    },
+    DnsRemove {
+        name: String,
+    },
     /// An object of names and addresses.
     DnsList {},
     /// Without `vm` they are for all; those of a guest go first.
@@ -117,7 +124,9 @@ pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Op
             spawn(move || serve(&net, &ours)).map_err(|e| e.to_string())?;
             Ok((Value::Null, Some(theirs.into())))
         }
-        Request::VmAdd { name, mac, ip, link, path, once, rules } => value(net.add_vm(NewVm { name, mac, ip, link, path, once, rules, socket: fd })?),
+        Request::VmAdd { name, mac, ip, link, path, once, rules } => {
+            value(net.add_vm(NewVm { name, mac, ip, link, path, once, rules, socket: fd })?)
+        }
         Request::VmRemove { vm } => value(net.remove_vm(&vm)?),
         Request::VmList {} => value(net.vms()),
         Request::ForwardAdd { proto, host, vm, port } => {
@@ -131,8 +140,12 @@ pub fn call(net: &Network, r: Request, fd: Option<OwnedFd>) -> Result<(Value, Op
         Request::DnsList {} => value(net.names()),
         Request::RulesSet { vm, rules } => value(net.set_rules(vm.as_deref(), rules)?),
         Request::RulesList { vm } => value(net.rules(vm.as_deref())?),
-        Request::Dial { vm, port, timeout_ms } => Ok((Value::Null, Some(net.dial(&vm, port, Duration::from_millis(timeout_ms))?.into()))),
-        Request::WaitPort { vm, port, timeout_ms } => value(net.wait_port(&vm, port, Duration::from_millis(timeout_ms))?),
+        Request::Dial { vm, port, timeout_ms } => {
+            Ok((Value::Null, Some(net.dial(&vm, port, Duration::from_millis(timeout_ms))?.into())))
+        }
+        Request::WaitPort { vm, port, timeout_ms } => {
+            value(net.wait_port(&vm, port, Duration::from_millis(timeout_ms))?)
+        }
     }
 }
 
@@ -276,7 +289,8 @@ impl Client {
     /// The same as text; a line each.
     pub fn call_text(&mut self, request: &str, fd: Option<BorrowedFd<'_>>) -> Result<String, String> {
         let io = |e: io::Error| format!("netd's control socket: {e}");
-        os::send_with_fds(&self.s, format!("{}\n", request.replace('\n', " ")).as_bytes(), fd.as_slice()).map_err(io)?;
+        os::send_with_fds(&self.s, format!("{}\n", request.replace('\n', " ")).as_bytes(), fd.as_slice())
+            .map_err(io)?;
         self.lines.next(&self.s).map_err(io)?.ok_or_else(|| "netd has closed its control socket".into())
     }
 }

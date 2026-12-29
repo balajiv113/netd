@@ -74,7 +74,9 @@ impl Rule {
     fn fits(&self, d: &Dest, ours: &impl Fn(IpAddr) -> bool) -> bool {
         let port = match (self.ports, d.port) {
             (None, _) => true,
-            (Some((first, last)), Some((proto, port))) => (first..=last).contains(&port) && self.proto.is_none_or(|p| p == proto),
+            (Some((first, last)), Some((proto, port))) => {
+                (first..=last).contains(&port) && self.proto.is_none_or(|p| p == proto)
+            }
             _ => false,
         };
         port && match self.to {
@@ -84,7 +86,9 @@ impl Rule {
             Place::Host => d.kind == Kind::Host || d.kind == Kind::Other && ours(d.ip),
             // A range that happens to have the guests' network in it is not
             // meant to take their DNS away.
-            Place::Range(start, prefix) => (d.kind == Kind::Other || prefix == width(&start)) && contains(start, prefix, d.ip),
+            Place::Range(start, prefix) => {
+                (d.kind == Kind::Other || prefix == width(&start)) && contains(start, prefix, d.ip)
+            }
         }
     }
 }
@@ -214,7 +218,18 @@ mod tests {
 
     #[test]
     fn rules_are_text() {
-        for good in ["deny all", "allow host", "deny dns:53/udp", "allow 10.0.0.0/8", "deny 0.0.0.0/0", "allow 1.2.3.4:443/tcp", "deny fd00::/8", "allow [2001:db8::1]:80-90", "deny ::/0", "allow all:443"] {
+        for good in [
+            "deny all",
+            "allow host",
+            "deny dns:53/udp",
+            "allow 10.0.0.0/8",
+            "deny 0.0.0.0/0",
+            "allow 1.2.3.4:443/tcp",
+            "deny fd00::/8",
+            "allow [2001:db8::1]:80-90",
+            "deny ::/0",
+            "allow all:443",
+        ] {
             assert_eq!(good.parse::<Rule>().unwrap().to_string(), good);
         }
         assert_eq!("allow  [fd00::/8]".parse::<Rule>().unwrap().to_string(), "allow fd00::/8");

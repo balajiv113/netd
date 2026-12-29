@@ -54,7 +54,9 @@ impl Resolver {
         let (udp, tcp) = sockets()?;
         let addr = udp.local_addr()?;
         let (open, closed) = UnixStream::pair()?;
-        std::thread::Builder::new().name("netd-dns".into()).spawn(move || run(&Arc::new(host), &Arc::new(udp), &tcp, &closed))?;
+        std::thread::Builder::new()
+            .name("netd-dns".into())
+            .spawn(move || run(&Arc::new(host), &Arc::new(udp), &tcp, &closed))?;
         Ok(Resolver { addr, _open: Some(open) })
     }
 }
@@ -345,7 +347,11 @@ mod tests {
     fn answers_as_the_host_does() {
         let file = |name: &str| std::env::temp_dir().join(format!("netd-{name}-{}", std::process::id()));
         let (hosts, conf) = (file("hosts"), file("resolv"));
-        std::fs::write(&hosts, "127.0.0.1 localhost\n10.1.1.1  Db.internal db # old.internal\n10.1.1.2 db.internal\nfd00::1 six\n").unwrap();
+        std::fs::write(
+            &hosts,
+            "127.0.0.1 localhost\n10.1.1.1  Db.internal db # old.internal\n10.1.1.2 db.internal\nfd00::1 six\n",
+        )
+        .unwrap();
         std::fs::write(&conf, "").unwrap();
         // Two nameservers with one port, which only differ in the address family.
         let good = nameserver("127.0.0.1:0".parse().unwrap(), Some([9, 9, 9, 9]));

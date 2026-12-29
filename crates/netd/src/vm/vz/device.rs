@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use super::framework::Framework;
 use super::guest::{Broken, Rx, Tx, can_search};
+use super::layout::{self, MAGIC, is_ours};
 use super::memory::{Ram, Shared};
 use super::packets::{Buffers, Held};
 use super::system::{self, Dispatch, Lock, Watch};
-use super::layout::{self, MAGIC, is_ours};
 use crate::system as os;
 use crate::vm::virtio::{Features, Queue};
 
@@ -176,7 +176,9 @@ impl Device {
         if c.up.is_none() || c.link.is_some() {
             return;
         }
-        let Ok(s) = c.path.to_str().map_err(drop).and_then(|p| UnixStream::connect(p).map_err(drop)) else { return self.retry() };
+        let Ok(s) = c.path.to_str().map_err(drop).and_then(|p| UnixStream::connect(p).map_err(drop)) else {
+            return self.retry();
+        };
         os::no_sigpipe(&s);
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         c.session += 1;
@@ -318,7 +320,9 @@ impl Inner {
         let (known, size, slots) = (Features(word(1)), word(2), word(3) as u32);
         let service = CStr::from_bytes_until_nul(&hello[32..]);
         // Memory, kicks for the guest's packets and for buffers, and what netd notifies.
-        let (Ok(service), Ok([memory, tx, rx, call]), true) = (service, <[OwnedFd; 4]>::try_from(fds), n == hello.len() && hello[..8] == *MAGIC) else {
+        let (Ok(service), Ok([memory, tx, rx, call]), true) =
+            (service, <[OwnedFd; 4]>::try_from(fds), n == hello.len() && hello[..8] == *MAGIC)
+        else {
             return Err("netd did not answer as expected".into());
         };
         let features = up.features.only(layout::NET);
@@ -452,8 +456,7 @@ impl Inner {
         let mut any = self.transmit(sleep)?;
         any |= self.receive()?;
         if sleep && let Some(s) = &mut self.shared {
-            if let (Rx::Found(q), Some(ram)) = (&mut self.rx, s.ram)
-            {
+            if let (Rx::Found(q), Some(ram)) = (&mut self.rx, s.ram) {
                 any |= q.lend(s, ram)?;
             }
             // Other guests' threads fill buffers too. Without buffers, the guest

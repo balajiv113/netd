@@ -159,7 +159,9 @@ impl Switch {
         // One descriptor per guest connection.
         os::raise_file_limit();
         if !os::probe_peek_off() {
-            eprintln!("netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers take an extra copy");
+            eprintln!(
+                "netd: this system has no SO_PEEK_OFF for TCP (Linux 6.9 has): host-to-guest transfers take an extra copy"
+            );
         }
         Arc::new(Switch { cfg, net: Net::new([]) })
     }
@@ -175,7 +177,14 @@ impl Switch {
 
     /// Serves a guest until it is detached, or until the socket that it came
     /// with ends; `gone` is called then.
-    pub fn attach(self: &Arc<Self>, link: Link, source: Source, ip: Ipv4Addr, rules: Vec<Rule>, gone: impl FnOnce() + Send + 'static) -> io::Result<Attached> {
+    pub fn attach(
+        self: &Arc<Self>,
+        link: Link,
+        source: Source,
+        ip: Ipv4Addr,
+        rules: Vec<Rule>,
+        gone: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Attached> {
         let once = !matches!(source, Source::Path { once: false, .. });
         let mut first = Some(match source {
             Source::Path { path, .. } => (Place::bind(&path, link)?, Some(path)),
@@ -186,7 +195,8 @@ impl Switch {
         let forwards = Arc::new(Forwards::default());
         let port = self.net.add(ip, rules);
         let (end, ended) = std::sync::mpsc::channel();
-        let g = Attached { port: port.clone(), forwards: forwards.clone(), stop: stop.clone(), ended: Mutex::new(ended) };
+        let g =
+            Attached { port: port.clone(), forwards: forwards.clone(), stop: stop.clone(), ended: Mutex::new(ended) };
         let sw = self.clone();
         let id = port.id;
         let serve = move || {
@@ -270,7 +280,14 @@ pub fn remove_socket(path: &str) {
     }
 }
 
-pub fn serve_once(sw: &Switch, link: Link, place: Place, port: &Arc<Port>, forwards: Arc<Forwards>, stop: &Stop) -> io::Result<()> {
+pub fn serve_once(
+    sw: &Switch,
+    link: Link,
+    place: Place,
+    port: &Arc<Port>,
+    forwards: Arc<Forwards>,
+    stop: &Stop,
+) -> io::Result<()> {
     // Sockets carry a single queue.
     let pairs = if link == Link::VhostUser { MAX_PAIRS } else { 1 };
     let workers = (0..pairs)
@@ -314,7 +331,9 @@ pub fn serve_once(sw: &Switch, link: Link, place: Place, port: &Arc<Port>, forwa
         }
     };
     let ended = std::thread::scope(|s| {
-        let threads = workers.iter().try_for_each(|w| std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run()).map(drop));
+        let threads = workers.iter().try_for_each(|w| {
+            std::thread::Builder::new().name("netd-worker".into()).spawn_scoped(s, || w.run()).map(drop)
+        });
         let ended = threads.and_then(|()| run());
         workers.iter().for_each(Worker::stop);
         ended

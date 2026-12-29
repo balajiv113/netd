@@ -66,7 +66,9 @@ use crate::protocol::ethernet::{self, EtherType, Mac, Macs};
 use crate::protocol::ip::{self, Endpoint, Net6, Protocol};
 use crate::protocol::tcp::{self, ACK, FIN, Flags, PSH, RST, SYN, Seq};
 use crate::protocol::{ETH, IP4, IP6, TCP, UDP, be16, dns, fragments, icmp, udp};
-use crate::system::{self as os, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error};
+use crate::system::{
+    self as os, Event, Poller, Waker, Watch, connect_nb, errno, linger_reset, set_nodelay, set_peek_off, so_error,
+};
 use crate::vm::memory::Mem;
 use crate::vm::ring::{Chain, Head, Popped, Ring, Used, Vring};
 use crate::vm::seg::{Seg, segs_copy, segs_iov, segs_len, segs_range, segs_read, segs_sum, segs_write};

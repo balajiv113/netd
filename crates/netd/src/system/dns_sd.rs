@@ -12,7 +12,16 @@ type Ref = *mut c_void;
 type Callback = unsafe extern "C" fn(Ref, u32, u32, i32, *const c_char, u16, u16, u16, *const c_void, u32, *mut c_void);
 
 unsafe extern "C" {
-    fn DNSServiceQueryRecord(r: *mut Ref, flags: u32, interface: u32, name: *const c_char, kind: u16, class: u16, f: Callback, context: *mut c_void) -> i32;
+    fn DNSServiceQueryRecord(
+        r: *mut Ref,
+        flags: u32,
+        interface: u32,
+        name: *const c_char,
+        kind: u16,
+        class: u16,
+        f: Callback,
+        context: *mut c_void,
+    ) -> i32;
     fn DNSServiceRefSockFD(r: Ref) -> RawFd;
     fn DNSServiceProcessResult(r: Ref) -> i32;
     fn DNSServiceRefDeallocate(r: Ref);
@@ -58,7 +67,9 @@ pub fn query(name: &str, kind: u16, until: Instant) -> Result<Vec<Record>, Faile
     // SAFETY: `context` outlives `service`, and `answer` only runs within
     // DNSServiceProcessResult, while nothing here borrows it.
     unsafe {
-        if DNSServiceQueryRecord(&mut r, RETURN_INTERMEDIATES, 0, name.as_ptr(), kind, INTERNET, answer, context.cast()) != 0 {
+        if DNSServiceQueryRecord(&mut r, RETURN_INTERMEDIATES, 0, name.as_ptr(), kind, INTERNET, answer, context.cast())
+            != 0
+        {
             return Err(Failed::Error);
         }
         let service = Service(r);
@@ -77,7 +88,19 @@ pub fn query(name: &str, kind: u16, until: Instant) -> Result<Vec<Record>, Faile
 /// # Safety
 /// Called by the system with the context of `query` and what `dns_sd.h` says.
 #[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn answer(_: Ref, flags: u32, _: u32, error: i32, name: *const c_char, kind: u16, _: u16, len: u16, data: *const c_void, ttl: u32, context: *mut c_void) {
+unsafe extern "C" fn answer(
+    _: Ref,
+    flags: u32,
+    _: u32,
+    error: i32,
+    name: *const c_char,
+    kind: u16,
+    _: u16,
+    len: u16,
+    data: *const c_void,
+    ttl: u32,
+    context: *mut c_void,
+) {
     let asked = unsafe { &mut *context.cast::<Asked>() };
     match error {
         0 if flags & ADD != 0 => {
@@ -95,7 +118,10 @@ unsafe extern "C" fn answer(_: Ref, flags: u32, _: u32, error: i32, name: *const
         _ => asked.done = Some(Err(Failed::Error)),
     }
     // An alias alone is not the end.
-    if flags & MORE_COMING == 0 && asked.done.is_none() && asked.records.iter().any(|r| r.kind == asked.kind || asked.kind == ANY) {
+    if flags & MORE_COMING == 0
+        && asked.done.is_none()
+        && asked.records.iter().any(|r| r.kind == asked.kind || asked.kind == ANY)
+    {
         asked.done = Some(Ok(()));
     }
 }

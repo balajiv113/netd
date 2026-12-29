@@ -98,13 +98,23 @@ impl Header {
 
     pub fn parse(b: &[u8; VNET]) -> Self {
         let word = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-        Header { flags: b[0], gso: b[1], hdr_len: word(2), gso_size: word(4), csum_start: word(6), csum_offset: word(8), buffers: word(10) }
+        Header {
+            flags: b[0],
+            gso: b[1],
+            hdr_len: word(2),
+            gso_size: word(4),
+            csum_start: word(6),
+            csum_offset: word(8),
+            buffers: word(10),
+        }
     }
 
     pub fn bytes(&self) -> [u8; VNET] {
         let mut b = [0; VNET];
         (b[0], b[1]) = (self.flags, self.gso);
-        for (i, w) in [self.hdr_len, self.gso_size, self.csum_start, self.csum_offset, self.buffers].into_iter().enumerate() {
+        for (i, w) in
+            [self.hdr_len, self.gso_size, self.csum_start, self.csum_offset, self.buffers].into_iter().enumerate()
+        {
             b[2 * i + 2..2 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
         b
@@ -132,7 +142,8 @@ mod tests {
 
     #[test]
     fn header_roundtrip() {
-        let h = Header { flags: 1, gso: 4, hdr_len: 74, gso_size: 1440, csum_start: 54, csum_offset: 16, buffers: 0x0102 };
+        let h =
+            Header { flags: 1, gso: 4, hdr_len: 74, gso_size: 1440, csum_start: 54, csum_offset: 16, buffers: 0x0102 };
         assert_eq!(Header::parse(&h.bytes()), h);
         assert_eq!(h.bytes()[10..], [2, 1]);
     }

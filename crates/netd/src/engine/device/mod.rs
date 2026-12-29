@@ -6,18 +6,18 @@
 use super::*;
 
 mod between;
+mod datagrams;
 mod open;
 mod packets;
 mod receive;
 mod send;
 #[cfg(test)]
 mod tests;
-mod datagrams;
 
 use between::*;
-use send::*;
 pub use datagrams::Udp;
 use datagrams::*;
+use send::*;
 
 /// With such guests: host payload read before there are buffers for it, at
 /// most and with one call. With a pumped card: passes with work at hand for
@@ -347,7 +347,9 @@ impl Dev {
         }
         let mem = self.mem.clone().unwrap_or_default();
         let mut v = self.vring(queue);
-        let ring = v.ring(&mem).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "vhost-user: queue is not in guest memory"))?;
+        let ring = v
+            .ring(&mem)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "vhost-user: queue is not in guest memory"))?;
         v.next_used = ring.used_idx();
         v.ready = true;
         Ok(())
@@ -469,20 +471,54 @@ impl Dev {
             return;
         }
         if self.stats.wakeups > 1 {
-            eprintln!("netd: stats {}/{} {:?} tcp={} udp={}", self.port.ip, self.pair, self.stats, self.tcp.len(), self.udp.len());
+            eprintln!(
+                "netd: stats {}/{} {:?} tcp={} udp={}",
+                self.port.ip,
+                self.pair,
+                self.stats,
+                self.tcp.len(),
+                self.udp.len()
+            );
         }
         if self.stats_conns {
             for c in self.tcp.values().filter(|c| c.snd_una != c.snd_max || c.readable || c.txq_bytes > 0) {
                 eprintln!(
                     "netd: conn {:?} {:?} inflight={}/{} wnd={} max={} reserve={} rto={:?} waited={:?} readable={} eof={} hup={} refused={} recover={:?} burst={} mixed={} queued={} discard={} need={:?} mss={} txq={} writable={} writing={}",
-                    c.flow, c.state, c.inflight(), (c.snd_max - c.snd_una), c.snd_wnd, c.max_wnd, c.reserve, c.rto,
-                    self.now.saturating_duration_since(c.sent_at), c.readable, c.eof, c.hup, c.refused, c.recover.map(|r| r - c.snd_una),
-                    c.burst, c.mixed, c.queued, c.discard, c.need, c.mss, c.txq_bytes, c.writable, c.writing
+                    c.flow,
+                    c.state,
+                    c.inflight(),
+                    (c.snd_max - c.snd_una),
+                    c.snd_wnd,
+                    c.max_wnd,
+                    c.reserve,
+                    c.rto,
+                    self.now.saturating_duration_since(c.sent_at),
+                    c.readable,
+                    c.eof,
+                    c.hup,
+                    c.refused,
+                    c.recover.map(|r| r - c.snd_una),
+                    c.burst,
+                    c.mixed,
+                    c.queued,
+                    c.discard,
+                    c.need,
+                    c.mss,
+                    c.txq_bytes,
+                    c.writable,
+                    c.writing
                 );
             }
             let v = self.vring(Queue::Rx);
             let avail = self.mem.as_ref().and_then(|m| v.ring(m)).map(|r| r.avail_idx());
-            eprintln!("netd: queue {} rx next={} avail={avail:?} starved={} work={} tick={:?}", self.pair, v.next_avail, self.starved.len(), self.work.len(), self.tick);
+            eprintln!(
+                "netd: queue {} rx next={} avail={avail:?} starved={} work={} tick={:?}",
+                self.pair,
+                v.next_avail,
+                self.starved.len(),
+                self.work.len(),
+                self.tick
+            );
         }
         self.stats = Stats::default();
         self.stats_at = Some(Instant::now());
@@ -567,7 +603,12 @@ impl Dev {
         if self.tick.is_some_and(|t| t.0 == FAST_TICK) {
             return;
         }
-        let outstanding = |c: &Tcp| c.snd_una != c.snd_max || c.state == State::SynSent || (c.snd_wnd == 0 && (c.readable || c.unsent() > 0)) || c.holds();
+        let outstanding = |c: &Tcp| {
+            c.snd_una != c.snd_max
+                || c.state == State::SynSent
+                || (c.snd_wnd == 0 && (c.readable || c.unsent() > 0))
+                || c.holds()
+        };
         let left = self.leaves && !(self.starved.is_empty() && self.frames.is_empty());
         let want = if left || !self.fwd.is_empty() || self.tcp.values().any(outstanding) {
             Some(FAST_TICK)
@@ -612,7 +653,9 @@ impl Dev {
         self.me().load.store(load, Ordering::Relaxed);
         let Some(tok) = candidate else { return };
         let others = self.port.pairs.iter().enumerate().filter(|(i, p)| *i != self.pair && p.active());
-        let Some((to, l)) = others.map(|(i, p)| (i, p.load.load(Ordering::Relaxed))).min_by_key(|x| x.1) else { return };
+        let Some((to, l)) = others.map(|(i, p)| (i, p.load.load(Ordering::Relaxed))).min_by_key(|x| x.1) else {
+            return;
+        };
         if l + 2 <= load {
             self.port.pairs[to].load.fetch_add(1, Ordering::Relaxed);
             self.me().load.fetch_sub(1, Ordering::Relaxed);
@@ -664,7 +707,12 @@ impl Dev {
         for tok in dead {
             self.abort(tok, true);
         }
-        let idle: Vec<UdpId> = self.udp.iter().filter(|(_, u)| now.saturating_duration_since(u.used) > UDP_IDLE).map(|(&t, _)| t).collect();
+        let idle: Vec<UdpId> = self
+            .udp
+            .iter()
+            .filter(|(_, u)| now.saturating_duration_since(u.used) > UDP_IDLE)
+            .map(|(&t, _)| t)
+            .collect();
         for tok in idle {
             self.close_udp(tok);
         }

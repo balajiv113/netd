@@ -209,7 +209,18 @@ mod tests {
     #[test]
     fn header_roundtrip_with_options() {
         let mut b = vec![0u8; TCP];
-        let h = Header { sport: 1, dport: 2, seq: Seq(3), ack: Seq(4), hlen: TCP + 12, flags: SYN | ACK, wnd: 5, mss: Some(1460), wscale: Some(7), sack: true };
+        let h = Header {
+            sport: 1,
+            dport: 2,
+            seq: Seq(3),
+            ack: Seq(4),
+            hlen: TCP + 12,
+            flags: SYN | ACK,
+            wnd: 5,
+            mss: Some(1460),
+            wscale: Some(7),
+            sack: true,
+        };
         h.write(&mut b);
         b.extend(syn_options(1460, Some(7), true));
         assert_eq!(Header::parse(&b), Some(h));

@@ -16,7 +16,10 @@ impl Dev {
 
     /// Whether an address is one of ours, for ARP and pings.
     fn is_us(&self, ip: IpAddr) -> bool {
-        ip == self.lease.gateway || self.is_dns(ip) || self.net6.is_some_and(|n| ip == n.gateway || ip == Net6::ROUTER) || self.aliases.contains(&ip)
+        ip == self.lease.gateway
+            || self.is_dns(ip)
+            || self.net6.is_some_and(|n| ip == n.gateway || ip == Net6::ROUTER)
+            || self.aliases.contains(&ip)
     }
 
     /// The guest's address from DHCPv6.
@@ -32,7 +35,8 @@ impl Dev {
         if self.is_us(ip.into()) {
             return;
         }
-        let rank = |ip: Ipv6Addr| if Some(ip) == self.lease6() { 2 } else { u8::from(ip == net.made_up(self.guest_mac)) };
+        let rank =
+            |ip: Ipv6Addr| if Some(ip) == self.lease6() { 2 } else { u8::from(ip == net.made_up(self.guest_mac)) };
         let mut known = self.port.guest6.lock().unwrap();
         if known.is_none_or(|k| rank(ip) >= rank(k)) {
             *known = Some(ip);
@@ -99,7 +103,10 @@ impl Dev {
         if src != self.guest_mac {
             if src.is_group() || !self.net.learn(src, self.port.id) {
                 if !std::mem::replace(&mut self.mac_warned, true) {
-                    eprintln!("netd: guest {}: dropping packets from MAC address {src}, which is in use elsewhere", self.port.ip);
+                    eprintln!(
+                        "netd: guest {}: dropping packets from MAC address {src}, which is in use elsewhere",
+                        self.port.ip
+                    );
                 }
                 return false;
             }

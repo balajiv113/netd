@@ -37,7 +37,15 @@ pub fn parse(kind: EtherType, b: &[u8]) -> Option<Piece> {
             // The same layout as with IPv6: offset, reserved bits, more.
             let f = be16(b, 6);
             let field = (f & 0x1fff) << 3 | f >> 13 & 1;
-            (ip(12), ip(16), Protocol(b[9]), u32::from(be16(b, 4)), field, usize::from(b[0] & 15) * 4, usize::from(be16(b, 2)))
+            (
+                ip(12),
+                ip(16),
+                Protocol(b[9]),
+                u32::from(be16(b, 4)),
+                field,
+                usize::from(b[0] & 15) * 4,
+                usize::from(be16(b, 2)),
+            )
         }
         EtherType::IP6 if b.len() >= IP6 + 8 && b[0] >> 4 == 6 && b[6] == Protocol::FRAGMENT.0 => {
             // A whole packet is looked at like any other, so one that is a piece
@@ -58,7 +66,16 @@ pub fn parse(kind: EtherType, b: &[u8]) -> Option<Piece> {
     let len = end.checked_sub(at)?;
     let max = if src.is_ipv4() { 0xffff - IP4 } else { 0xffff };
     // Only the last one may have any length.
-    (len > 0 && off + len <= max && (!more || len % 8 == 0)).then_some(Piece { src, dst, proto, id, off, at, len, more })
+    (len > 0 && off + len <= max && (!more || len % 8 == 0)).then_some(Piece {
+        src,
+        dst,
+        proto,
+        id,
+        off,
+        at,
+        len,
+        more,
+    })
 }
 
 struct Whole {
@@ -91,7 +108,8 @@ impl Pieces {
         if w.pieces.get(next).is_some_and(|x| x.0 == p.off && x.1 == data) {
             return None; // once more
         }
-        let overlaps = next > 0 && w.pieces[next - 1].0 + w.pieces[next - 1].1.len() > p.off || w.pieces.get(next).is_some_and(|x| x.0 < end);
+        let overlaps = next > 0 && w.pieces[next - 1].0 + w.pieces[next - 1].1.len() > p.off
+            || w.pieces.get(next).is_some_and(|x| x.0 < end);
         let last = w.pieces.last().map_or(0, |x| x.0 + x.1.len());
         let beyond = w.len.is_some_and(|l| end > l || !p.more && end != l) || !p.more && last > end;
         if overlaps || beyond || w.pieces.len() >= MAX_PIECES {
@@ -230,7 +248,8 @@ mod tests {
             let f = datagram(six, 9000);
             let parts: Vec<_> = split(f.clone(), 4000, 7).into_iter().flat_map(|p| split(p, 1500, 8)).collect();
             let mut all = Pieces::default();
-            let mut got = parts.iter().map(|f| piece(f)).filter_map(|(p, d)| Some((p, all.add(&p, d, Instant::now())?)));
+            let mut got =
+                parts.iter().map(|f| piece(f)).filter_map(|(p, d)| Some((p, all.add(&p, d, Instant::now())?)));
             let (p, data) = got.next().unwrap();
             assert!(whole(&p, &data, MACS).unwrap() == f);
         }

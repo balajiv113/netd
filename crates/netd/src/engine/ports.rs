@@ -10,11 +10,11 @@
 //! A flow belongs to the worker listed in its port's `flows`. Packets that
 //! arrive on another queue are passed to that worker's inbox.
 
-use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use super::{Flow, MAX_PAIRS, OUR_MAC, Proto, Rule, Tcp, UNKNOWN, Udp};
 use crate::protocol::ethernet::Mac;
@@ -87,7 +87,10 @@ impl Turn {
 /// Something for another worker of the same guest.
 pub enum Msg {
     /// A packet, virtio-net header included, that arrived on queue pair `from`.
-    Packet { from: usize, data: Data },
+    Packet {
+        from: usize,
+        data: Data,
+    },
     /// Flows that move there for good.
     Tcp(Box<Tcp>),
     Udp(Udp),
@@ -141,7 +144,13 @@ pub struct Inbox {
 
 impl Inbox {
     fn new() -> Self {
-        Inbox { msgs: Mutex::default(), back: Mutex::default(), pending: AtomicBool::new(false), asleep: AtomicBool::new(true), wake: Mutex::default() }
+        Inbox {
+            msgs: Mutex::default(),
+            back: Mutex::default(),
+            pending: AtomicBool::new(false),
+            asleep: AtomicBool::new(true),
+            wake: Mutex::default(),
+        }
     }
 
     /// Starts over for a new worker, which is woken through `wake`.
@@ -209,7 +218,8 @@ impl Inbox {
 
     pub fn rouse(&self) {
         fence(Ordering::SeqCst);
-        if self.asleep.load(Ordering::SeqCst) && self.asleep.swap(false, Ordering::SeqCst)
+        if self.asleep.load(Ordering::SeqCst)
+            && self.asleep.swap(false, Ordering::SeqCst)
             && let Some(w) = &*self.wake.lock().unwrap()
         {
             w.wake();
@@ -302,8 +312,23 @@ pub struct Port {
 
 impl Port {
     fn new(id: PortId, ip: Ipv4Addr) -> Self {
-        let pair = |_| Pair { rx: Mutex::default(), waiters: Mutex::default(), waiting: AtomicBool::new(false), inbox: Inbox::new(), load: AtomicUsize::new(0) };
-        Port { id, ip, pairs: (0..MAX_PAIRS).map(pair).collect(), guest: Mutex::new((UNKNOWN, ip)), guest6: Mutex::default(), flows: Mutex::default(), pieces: Mutex::default(), rules: RwLock::default() }
+        let pair = |_| Pair {
+            rx: Mutex::default(),
+            waiters: Mutex::default(),
+            waiting: AtomicBool::new(false),
+            inbox: Inbox::new(),
+            load: AtomicUsize::new(0),
+        };
+        Port {
+            id,
+            ip,
+            pairs: (0..MAX_PAIRS).map(pair).collect(),
+            guest: Mutex::new((UNKNOWN, ip)),
+            guest6: Mutex::default(),
+            flows: Mutex::default(),
+            pieces: Mutex::default(),
+            rules: RwLock::default(),
+        }
     }
 
     /// Who is in charge of a flow; with `claim`, `pair` is from now on if
@@ -377,7 +402,12 @@ pub struct Net {
 
 impl Net {
     pub fn new(ips: impl IntoIterator<Item = Ipv4Addr>) -> Arc<Self> {
-        let net = Arc::new(Net { ports: RwLock::default(), last: AtomicUsize::new(0), macs: RwLock::default(), rules: RwLock::default() });
+        let net = Arc::new(Net {
+            ports: RwLock::default(),
+            last: AtomicUsize::new(0),
+            macs: RwLock::default(),
+            rules: RwLock::default(),
+        });
         ips.into_iter().for_each(|ip| drop(net.add(ip, vec![])));
         net
     }

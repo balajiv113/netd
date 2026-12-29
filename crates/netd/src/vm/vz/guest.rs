@@ -181,7 +181,8 @@ impl Checking {
                 ring,
                 peek: self.second,
                 armed: false,
-                packets: [const { Packet { at: Place { slot: 0, wrap: false }, n: 0, id: 0, done: false, element: None } }; SIZE],
+                packets: [const { Packet { at: Place { slot: 0, wrap: false }, n: 0, id: 0, done: false, element: None } };
+                    SIZE],
                 waiting: VecDeque::with_capacity(SIZE),
                 named: 0,
                 batch: Vec::with_capacity(SIZE),
@@ -240,7 +241,11 @@ impl Transmit {
                 self.peek.step(self.ring.size);
                 good = good
                     && parts(ram, d).is_some_and(|mut parts| {
-                        parts.all(|q| q.flags & WRITE == 0 && ram.host(q.addr, q.len).is_some() && list.push(q.addr, q.len).is_ok())
+                        parts.all(|q| {
+                            q.flags & WRITE == 0
+                                && ram.host(q.addr, q.len).is_some()
+                                && list.push(q.addr, q.len).is_ok()
+                        })
                     });
                 if !more {
                     break;
@@ -455,7 +460,14 @@ impl Rx {
         fw.give_back(e);
         let second = Place { slot: 1 % size, wrap: size > 1 };
         Some(candidates.marked("receive").map_or(Rx::NotFound, |ring| {
-            Rx::Found(Box::new(Receive { ring, at: second, peek: second, lent: 0, fed: false, was: [Packed { addr: 0, len: 0, id: 0, flags: 0 }; SIZE] }))
+            Rx::Found(Box::new(Receive {
+                ring,
+                at: second,
+                peek: second,
+                lent: 0,
+                fed: false,
+                was: [Packed { addr: 0, len: 0, id: 0, flags: 0 }; SIZE],
+            }))
         }))
     }
 }

@@ -66,7 +66,14 @@ mod tests {
     #[test]
     fn tokens_come_back() {
         for n in [0, 1, WAKE - 1] {
-            for t in [Token::Tcp(TcpId(n)), Token::Udp(UdpId(n)), Token::Listener(ForwardId(n)), Token::Kick(Queue::Rx), Token::Kick(Queue::Tx), Token::Wake] {
+            for t in [
+                Token::Tcp(TcpId(n)),
+                Token::Udp(UdpId(n)),
+                Token::Listener(ForwardId(n)),
+                Token::Kick(Queue::Rx),
+                Token::Kick(Queue::Tx),
+                Token::Wake,
+            ] {
                 assert_eq!(Token::from(u64::from(t)), t);
             }
         }

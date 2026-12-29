@@ -39,6 +39,7 @@ jobs:
         timeout-minutes: 8
         run: |
           for f in $(git ls-files '*.sh'); do bash -n "$f"; done
+          cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test -q
           cargo build --release -q

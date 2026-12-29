@@ -80,7 +80,8 @@ impl Guest {
             gateway: HOST,
             prefix: 24,
             names: Arc::default(),
-            loopback: true, mtu: MTU,
+            loopback: true,
+            mtu: MTU,
             dns: Ipv4Addr::new(192, 168, 5, 3),
             resolver: "127.0.0.1:53".parse().unwrap(),
             net6: Some(NET6),
@@ -209,7 +210,17 @@ struct Peer {
 impl Peer {
     fn new(sport: u16, port: u16) -> Self {
         // Close to wrapping, to cover sequence arithmetic.
-        Peer { sport, dst: Endpoint::new(HOST, port), seq: Seq(u32::MAX - 5000), ack: Seq(0), wnd: 0x4000, data: vec![], fin: false, reset: false, scale: true }
+        Peer {
+            sport,
+            dst: Endpoint::new(HOST, port),
+            seq: Seq(u32::MAX - 5000),
+            ack: Seq(0),
+            wnd: 0x4000,
+            data: vec![],
+            fin: false,
+            reset: false,
+            scale: true,
+        }
     }
 
     fn send(&mut self, g: &mut Guest, flags: Flags, opts: &[u8], data: &[u8]) {
@@ -218,7 +229,17 @@ impl Peer {
         let src = if self.dst.ip.is_ipv4() { GUEST.into() } else { GUEST6.into() };
         let at = ip::write(&mut f, Macs { to: OUR_MAC, from: GUEST_MAC }, src, self.dst.ip, Protocol::TCP, l4);
         let t = &mut f[at..];
-        tcp::Header { sport: self.sport, dport: self.dst.port, seq: self.seq, ack: self.ack, hlen: TCP + opts.len(), flags, wnd: self.wnd, ..Default::default() }.write(t);
+        tcp::Header {
+            sport: self.sport,
+            dport: self.dst.port,
+            seq: self.seq,
+            ack: self.ack,
+            hlen: TCP + opts.len(),
+            flags,
+            wnd: self.wnd,
+            ..Default::default()
+        }
+        .write(t);
         t[TCP..TCP + opts.len()].copy_from_slice(opts);
         t[TCP + opts.len()..].copy_from_slice(data);
         g.send_raw(&f);
@@ -228,7 +249,9 @@ impl Peer {
     fn connect(&mut self, g: &mut Guest, mss: u16) {
         let opts = tcp::syn_options(mss, self.scale.then_some(7), true);
         self.send(g, SYN, &opts, &[]);
-        let s = g.until(|g| g.recv().iter().filter(|p| p.ip().proto == Protocol::TCP).map(|p| p.tcp().0).find(|s| s.dport == self.sport));
+        let s = g.until(|g| {
+            g.recv().iter().filter(|p| p.ip().proto == Protocol::TCP).map(|p| p.tcp().0).find(|s| s.dport == self.sport)
+        });
         if s.flags.has(RST) {
             self.reset = true;
             assert_eq!(s.ack, self.seq);
@@ -436,7 +459,14 @@ fn download(features: Features, peek_off: bool, mss: u16, lose_every: usize) {
     }
 }
 
-fn download_to(connected: fn(&mut Guest, u16) -> (Peer, TcpStream), features: Features, peek_off: bool, bounce: bool, mss: u16, lose_every: usize) {
+fn download_to(
+    connected: fn(&mut Guest, u16) -> (Peer, TcpStream),
+    features: Features,
+    peek_off: bool,
+    bounce: bool,
+    mss: u16,
+    lose_every: usize,
+) {
     let mut g = Guest::new(features, vec![]);
     g.dev.peek_off &= peek_off;
     g.dev.bounce = bounce;
@@ -798,7 +828,9 @@ fn refuses_closed_ports_and_host_loopback() {
     p.dst.ip = Ipv4Addr::UNSPECIFIED.into();
     p.connect(&mut g, 1460);
     assert!(p.reset);
-    for (i, ip) in ["::1", "::", "::ffff:127.0.0.1", "::127.0.0.1", "fe80::1", "ff02::1", "fd6e:6574:6400::99"].iter().enumerate() {
+    for (i, ip) in
+        ["::1", "::", "::ffff:127.0.0.1", "::127.0.0.1", "fe80::1", "ff02::1", "fd6e:6574:6400::99"].iter().enumerate()
+    {
         p = Peer::new(10 + i as u16, port);
         p.dst.ip = ip.parse().unwrap();
         p.connect(&mut g, 1460);
@@ -921,7 +953,12 @@ fn udp_round_trip_and_expiry() {
     let mut g = Guest::new(ALL, vec![]);
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = s.local_addr().unwrap().port();
-    let f = udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST, 5000), Endpoint::new(HOST, port), b"ping");
+    let f = udp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        Endpoint::new(GUEST, 5000),
+        Endpoint::new(HOST, port),
+        b"ping",
+    );
     g.send_raw(&f);
     g.run();
     let mut b = [0; 16];
@@ -929,7 +966,15 @@ fn udp_round_trip_and_expiry() {
     assert_eq!(&b[..n], b"ping");
     s.send_to(b"pong", from).unwrap();
     let r = g.until(|g| g.recv().pop());
-    assert_eq!(r.frame, udp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, Endpoint::new(HOST, port), Endpoint::new(GUEST, 5000), b"pong"));
+    assert_eq!(
+        r.frame,
+        udp::frame(
+            Macs { to: GUEST_MAC, from: OUR_MAC },
+            Endpoint::new(HOST, port),
+            Endpoint::new(GUEST, 5000),
+            b"pong"
+        )
+    );
     g.dev.now += UDP_IDLE + Duration::from_secs(1);
     g.dev.on_tick();
     assert!(g.dev.udp.is_empty() && g.dev.udp_flows.is_empty());
@@ -940,14 +985,27 @@ fn udp_over_ipv6() {
     let mut g = Guest::new(ALL, vec![]);
     let s = UdpSocket::bind("[::1]:0").unwrap();
     let port = s.local_addr().unwrap().port();
-    g.send_raw(&udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST6, 5000), Endpoint::new(NET6.gateway, port), b"ping"));
+    g.send_raw(&udp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        Endpoint::new(GUEST6, 5000),
+        Endpoint::new(NET6.gateway, port),
+        b"ping",
+    ));
     g.run();
     let mut b = [0; 16];
     let (n, from) = s.recv_from(&mut b).unwrap();
     assert_eq!(&b[..n], b"ping");
     s.send_to(b"pong", from).unwrap();
     let r = g.until(|g| g.recv().pop());
-    assert_eq!(r.frame, udp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, Endpoint::new(NET6.gateway, port), Endpoint::new(GUEST6, 5000), b"pong"));
+    assert_eq!(
+        r.frame,
+        udp::frame(
+            Macs { to: GUEST_MAC, from: OUR_MAC },
+            Endpoint::new(NET6.gateway, port),
+            Endpoint::new(GUEST6, 5000),
+            b"pong"
+        )
+    );
 }
 
 /// Datagrams that exceed the MTU of the guest, whose pieces come through two
@@ -962,9 +1020,15 @@ fn large_datagrams_travel_in_pieces() {
             os::large_datagrams(&s);
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let port = s.local_addr().unwrap().port();
-            let (guest, host): (IpAddr, IpAddr) = if six { (GUEST6.into(), NET6.gateway.into()) } else { (GUEST.into(), HOST.into()) };
+            let (guest, host): (IpAddr, IpAddr) =
+                if six { (GUEST6.into(), NET6.gateway.into()) } else { (GUEST.into(), HOST.into()) };
             let data = pattern(n);
-            let f = udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(guest, 5000), Endpoint::new(host, port), &data);
+            let f = udp::frame(
+                Macs { to: OUR_MAC, from: GUEST_MAC },
+                Endpoint::new(guest, 5000),
+                Endpoint::new(host, port),
+                &data,
+            );
             for (i, p) in fragments::split(f, 1500, 9).iter().enumerate() {
                 let g = if i % 3 == 1 { &mut b } else { &mut a };
                 g.send_raw(p);
@@ -974,13 +1038,20 @@ fn large_datagrams_travel_in_pieces() {
             let (len, from) = s.recv_from(&mut d).unwrap();
             assert!(d[..len] == data);
             s.send_to(&data, from).unwrap();
-            let want = udp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, Endpoint::new(host, port), Endpoint::new(guest, 5000), &data);
+            let want = udp::frame(
+                Macs { to: GUEST_MAC, from: OUR_MAC },
+                Endpoint::new(host, port),
+                Endpoint::new(guest, 5000),
+                &data,
+            );
             let mut pieces = fragments::Pieces::default();
             let got = a.until(|a| {
                 b.run();
                 a.recv().into_iter().chain(b.recv()).find_map(|p| {
                     assert!(p.frame.len() <= ETH + limit);
-                    let Some(h) = fragments::parse(ethernet::read(&p.frame).1, &p.frame[ETH..]) else { return Some(p.frame) };
+                    let Some(h) = fragments::parse(ethernet::read(&p.frame).1, &p.frame[ETH..]) else {
+                        return Some(p.frame);
+                    };
                     let d = pieces.add(&h, p.frame[ETH + h.at..][..h.len].to_vec(), Instant::now())?;
                     fragments::whole(&h, &d, Macs { to: GUEST_MAC, from: OUR_MAC })
                 })
@@ -1016,12 +1087,25 @@ fn udp_forwards_reach_the_guest_and_lead_back() {
             c.send(&[i as u8, round]).unwrap();
             let f = a.until(|a| a.recv().pop()).frame;
             let sport = be16(&f, ETH + IP4);
-            assert_eq!(f, udp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, Endpoint::new(HOST, sport), Endpoint::new(GUEST, 53), &[i as u8, round]));
+            assert_eq!(
+                f,
+                udp::frame(
+                    Macs { to: GUEST_MAC, from: OUR_MAC },
+                    Endpoint::new(HOST, sport),
+                    Endpoint::new(GUEST, 53),
+                    &[i as u8, round]
+                )
+            );
             if round == 0 {
                 ports.push(sport);
             }
             assert_eq!(ports[i], sport);
-            b.send_raw(&udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST, 53), Endpoint::new(HOST, sport), &[round, i as u8]));
+            b.send_raw(&udp::frame(
+                Macs { to: OUR_MAC, from: GUEST_MAC },
+                Endpoint::new(GUEST, 53),
+                Endpoint::new(HOST, sport),
+                &[round, i as u8],
+            ));
             b.run();
             a.run();
             let mut d = [0; 9];
@@ -1032,7 +1116,12 @@ fn udp_forwards_reach_the_guest_and_lead_back() {
     // The port is free at once, and what the guest still sends goes nowhere.
     assert!(!forwards.remove(Proto::Tcp, addr) && forwards.remove(Proto::Udp, addr));
     let again = UdpSocket::bind(addr).unwrap();
-    a.send_raw(&udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST, 53), Endpoint::new(HOST, ports[0]), b"late"));
+    a.send_raw(&udp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        Endpoint::new(GUEST, 53),
+        Endpoint::new(HOST, ports[0]),
+        b"late",
+    ));
     a.run();
     a.dev.now += UDP_IDLE + Duration::from_secs(1);
     a.dev.on_tick();
@@ -1082,12 +1171,22 @@ fn an_ipv6_address_set_by_hand_is_asked_for() {
     let local: Ipv6Addr = "fe80::5054:ff:fe01:203".parse().unwrap();
     let probe = |g: &mut Guest| {
         let who = [&[135, 0, 0, 0, 0, 0, 0, 0][..], &local.octets()].concat();
-        g.send_raw(&icmp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Ipv6Addr::UNSPECIFIED.into(), "ff02::1:ff01:203".parse().unwrap(), &who));
+        g.send_raw(&icmp::frame(
+            Macs { to: OUR_MAC, from: GUEST_MAC },
+            Ipv6Addr::UNSPECIFIED.into(),
+            "ff02::1:ff01:203".parse().unwrap(),
+            &who,
+        ));
         g.run();
         g.recv().pop().map(|p| p.frame)
     };
     let answer = |g: &mut Guest, from: Ipv6Addr| {
-        g.send_raw(&icmp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, from.into(), NET6.gateway.into(), &[129, 0, 0, 0, 0, 0, 0, 0]));
+        g.send_raw(&icmp::frame(
+            Macs { to: OUR_MAC, from: GUEST_MAC },
+            from.into(),
+            NET6.gateway.into(),
+            &[129, 0, 0, 0, 0, 0, 0, 0],
+        ));
         g.run();
         assert!(g.recv().is_empty());
         *g.dev.port.guest6.lock().unwrap()
@@ -1135,22 +1234,44 @@ fn guests_get_the_ipv6_address_with_their_digits() {
     let known = |g: &Guest| *g.dev.port.guest6.lock().unwrap();
     let option = |code: u16, v: &[u8]| [&code.to_be_bytes()[..], &(v.len() as u16).to_be_bytes(), v].concat();
     let client = option(1, b"client");
-    let ia = |ip: Option<Ipv6Addr>| option(3, &[&[0, 0, 0, 9][..], &[0; 8], &ip.map_or(vec![], |ip| option(5, &[&ip.octets()[..], &[0; 8]].concat()))].concat());
+    let ia = |ip: Option<Ipv6Addr>| {
+        option(
+            3,
+            &[&[0, 0, 0, 9][..], &[0; 8], &ip.map_or(vec![], |ip| option(5, &[&ip.octets()[..], &[0; 8]].concat()))]
+                .concat(),
+        )
+    };
     let ask = |g: &mut Guest, kind: u8, options: &[&[u8]]| {
         let m = [&[kind, 1, 2, 3][..], &options.concat()].concat();
-        let f = udp::frame(Macs { to: Mac([0x33, 0x33, 0, 1, 0, 2]), from: GUEST_MAC }, Endpoint::new(local, 546), Endpoint::new("ff02::1:2".parse::<Ipv6Addr>().unwrap(), 547), &m);
+        let f = udp::frame(
+            Macs { to: Mac([0x33, 0x33, 0, 1, 0, 2]), from: GUEST_MAC },
+            Endpoint::new(local, 546),
+            Endpoint::new("ff02::1:2".parse::<Ipv6Addr>().unwrap(), 547),
+            &m,
+        );
         assert!(dhcp::is_dhcp(&f));
         g.send_raw(&f);
         g.run();
         g.recv().pop().map(|p| {
-            assert_eq!(p.frame, udp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, Endpoint::new(Net6::ROUTER, 547), Endpoint::new(local, 546), &p.frame[ETH + IP6 + UDP..]));
+            assert_eq!(
+                p.frame,
+                udp::frame(
+                    Macs { to: GUEST_MAC, from: OUR_MAC },
+                    Endpoint::new(Net6::ROUTER, 547),
+                    Endpoint::new(local, 546),
+                    &p.frame[ETH + IP6 + UDP..]
+                )
+            );
             let m = p.frame[ETH + IP6 + UDP..].to_vec();
             assert_eq!(m[1..4], [1, 2, 3]);
             (m[0], options6(&m))
         })
     };
     let (kind, o) = ask(&mut g, 1, &[&client, &ia(None)]).unwrap();
-    assert_eq!((kind, &o[&1][..], &o[&3][..4], &o[&3][16..32], &o[&23][..]), (2, &b"client"[..], &[0, 0, 0, 9][..], &ip.octets()[..], &NET6.dns.octets()[..]));
+    assert_eq!(
+        (kind, &o[&1][..], &o[&3][..4], &o[&3][16..32], &o[&23][..]),
+        (2, &b"client"[..], &[0, 0, 0, 9][..], &ip.octets()[..], &NET6.dns.octets()[..])
+    );
     assert_eq!(known(&g), None);
     let us = option(2, &o[&2]);
     assert!(ask(&mut g, 3, &[&client, &option(2, b"other"), &ia(None)]).is_none());
@@ -1170,7 +1291,12 @@ fn guests_get_the_ipv6_address_with_their_digits() {
         ask(&mut g, 3, &[&whole[..n]]);
     }
     // The address stays the known one while the guest has others too.
-    g.send_raw(&icmp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, GUEST6.into(), NET6.gateway.into(), &[&[135, 0, 0, 0, 0, 0, 0, 0][..], &NET6.gateway.octets()].concat()));
+    g.send_raw(&icmp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        GUEST6.into(),
+        NET6.gateway.into(),
+        &[&[135, 0, 0, 0, 0, 0, 0, 0][..], &NET6.gateway.octets()].concat(),
+    ));
     g.run();
     assert_eq!(known(&g), Some(ip));
 }
@@ -1197,15 +1323,33 @@ fn forwards_reach_ipv6_addresses() {
     // and another temporary one.
     for ip in [Ipv6Addr::from(u128::from(GUEST6) ^ 77), GUEST6, Ipv6Addr::from(u128::from(GUEST6) ^ 78)] {
         let icmp = [&[135, 0, 0, 0, 0, 0, 0, 0][..], &ip.octets()].concat();
-        g.send_raw(&icmp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Ipv6Addr::UNSPECIFIED.into(), "ff02::1:ff01:203".parse().unwrap(), &icmp));
+        g.send_raw(&icmp::frame(
+            Macs { to: OUR_MAC, from: GUEST_MAC },
+            Ipv6Addr::UNSPECIFIED.into(),
+            "ff02::1:ff01:203".parse().unwrap(),
+            &icmp,
+        ));
         g.run();
     }
     assert_eq!(*g.dev.port.guest6.lock().unwrap(), Some(GUEST6));
     c.send(b"hi").unwrap();
     let f = g.until(|g| g.recv().pop()).frame;
     let sport = be16(&f, ETH + IP6);
-    assert_eq!(f, udp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, Endpoint::new(NET6.gateway, sport), Endpoint::new(GUEST6, 53), b"hi"));
-    g.send_raw(&udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST6, 53), Endpoint::new(NET6.gateway, sport), b"you"));
+    assert_eq!(
+        f,
+        udp::frame(
+            Macs { to: GUEST_MAC, from: OUR_MAC },
+            Endpoint::new(NET6.gateway, sport),
+            Endpoint::new(GUEST6, 53),
+            b"hi"
+        )
+    );
+    g.send_raw(&udp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        Endpoint::new(GUEST6, 53),
+        Endpoint::new(NET6.gateway, sport),
+        b"you",
+    ));
     g.run();
     let mut d = [0; 9];
     assert_eq!((c.recv(&mut d).unwrap(), &d[..3]), (3, &b"you"[..]));
@@ -1224,7 +1368,8 @@ fn forwards_reach_ipv6_addresses() {
     let refusal = |hdr: usize, s: &tcp::Header, from: IpAddr, to: IpAddr| {
         let mut b = vec![0u8; ETH + hdr + TCP];
         let at = ip::write(&mut b, Macs { to: OUR_MAC, from: GUEST_MAC }, from, to, Protocol::TCP, TCP);
-        tcp::Header { sport: s.dport, dport: s.sport, ack: s.seq + 1, flags: RST | ACK, ..Default::default() }.write(&mut b[at..]);
+        tcp::Header { sport: s.dport, dport: s.sport, ack: s.seq + 1, flags: RST | ACK, ..Default::default() }
+            .write(&mut b[at..]);
         b
     };
     g.send_raw(&refusal(IP4, &s, ip.dst.into(), ip.src.into()));
@@ -1249,14 +1394,18 @@ fn pings_are_answered_and_passed_on() {
         want[0] = reply;
         (g.recv().pop().map(|p| p.frame), icmp::frame(Macs { to: GUEST_MAC, from: OUR_MAC }, dst, src, &want))
     };
-    for (src, dst) in [(GUEST.into(), HOST.into()), (GUEST6.into(), NET6.gateway.into()), (GUEST6.into(), NET6.dns.into())] {
+    for (src, dst) in
+        [(GUEST.into(), HOST.into()), (GUEST6.into(), NET6.gateway.into()), (GUEST6.into(), NET6.dns.into())]
+    {
         let (got, want) = ping(src, dst);
         assert_eq!(got, Some(want));
     }
     // Any other address that answers: the one that this system would use to
     // reach the internet, if there is one and pings are allowed.
     let s = UdpSocket::bind("0.0.0.0:0").unwrap();
-    let Some(IpAddr::V4(own)) = s.connect("192.0.2.1:9").ok().and_then(|()| s.local_addr().ok()).map(|a| a.ip()) else { return };
+    let Some(IpAddr::V4(own)) = s.connect("192.0.2.1:9").ok().and_then(|()| s.local_addr().ok()).map(|a| a.ip()) else {
+        return;
+    };
     if os::ping_socket((own, 0).into()).is_err() {
         eprintln!("no pings on this system");
         return;
@@ -1265,7 +1414,12 @@ fn pings_are_answered_and_passed_on() {
     let got = got.unwrap_or_else(|| g.until(|g| g.recv().pop()).frame);
     assert_eq!(got, want);
     // UDP to port 0 is not a ping.
-    g.send_raw(&udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST, 0x1234), Endpoint::new(own, 0), b"x"));
+    g.send_raw(&udp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        Endpoint::new(GUEST, 0x1234),
+        Endpoint::new(own, 0),
+        b"x",
+    ));
     g.run();
     assert_eq!(g.dev.udp.len(), 1);
 }
@@ -1317,7 +1471,12 @@ fn pair(features: Features) -> (Guest, Guest) {
     a.run();
     // The peer announces itself.
     b.run();
-    b.send_raw(&udp::frame(Macs { to: Mac::BROADCAST, from: PEER_MAC }, Endpoint::new(PEER_IP, 1), Endpoint::new(Ipv4Addr::BROADCAST, 9), b"hi"));
+    b.send_raw(&udp::frame(
+        Macs { to: Mac::BROADCAST, from: PEER_MAC },
+        Endpoint::new(PEER_IP, 1),
+        Endpoint::new(Ipv4Addr::BROADCAST, 9),
+        b"hi",
+    ));
     b.run();
     let got = a.recv();
     assert_eq!((got.len(), got[0].frame.ends_with(b"hi")), (1, true));
@@ -1368,17 +1527,33 @@ fn checksums_are_completed_for_guests_without_offloads() {
 /// One without offloads gets large TCP packets in the size of its MTU.
 #[test]
 fn large_packets_are_cut_for_guests_without_offloads() {
-    let (mut a, mut b) = pair(Features(ALL.0 & !(Features::GUEST_CSUM.0 | Features::GUEST_TSO4.0 | Features::GUEST_TSO6.0)));
+    let (mut a, mut b) =
+        pair(Features(ALL.0 & !(Features::GUEST_CSUM.0 | Features::GUEST_TSO4.0 | Features::GUEST_TSO6.0)));
     let data = pattern(50_000);
     let l4 = ETH + IP4;
     let mut f = vec![0; l4 + TCP + data.len()];
-    ip::write(&mut f, Macs { to: PEER_MAC, from: GUEST_MAC }, GUEST.into(), PEER_IP.into(), Protocol::TCP, TCP + data.len());
-    tcp::Header { sport: 1, dport: 2, seq: Seq(5), ack: Seq(6), flags: ACK | PSH, wnd: 7, ..Default::default() }.write(&mut f[l4..]);
+    ip::write(
+        &mut f,
+        Macs { to: PEER_MAC, from: GUEST_MAC },
+        GUEST.into(),
+        PEER_IP.into(),
+        Protocol::TCP,
+        TCP + data.len(),
+    );
+    tcp::Header { sport: 1, dport: 2, seq: Seq(5), ack: Seq(6), flags: ACK | PSH, wnd: 7, ..Default::default() }
+        .write(&mut f[l4..]);
     f[l4 + TCP..].copy_from_slice(&data);
     let send = |a: &mut Guest, size: u16| {
         let id = a.avail[Queue::Tx as usize] % QSIZE;
         a.send_raw(&f);
-        let h = VirtioHeader { flags: VirtioHeader::NEEDS_CSUM, gso: VirtioHeader::GSO_TCP4, gso_size: size, csum_start: l4 as u16, csum_offset: 16, ..Default::default() };
+        let h = VirtioHeader {
+            flags: VirtioHeader::NEEDS_CSUM,
+            gso: VirtioHeader::GSO_TCP4,
+            gso_size: size,
+            csum_start: l4 as u16,
+            csum_offset: 16,
+            ..Default::default()
+        };
         a.mem.write_slice(&h.bytes(), TX_BUFS + u64::from(id) * TX_SLOT);
     };
     // More than the guest has buffers for at once.
@@ -1476,7 +1651,12 @@ fn guests_get_their_turn_beside_the_host() {
     let (mut b, mut a) = pair(ALL);
     let (mut p, mut s) = connected_with(&mut b, OUR_MSS, u16::MAX);
     std::thread::spawn(move || while s.write_all(&[7; 1 << 16]).is_ok() {});
-    let f = udp::frame(Macs { to: GUEST_MAC, from: PEER_MAC }, Endpoint::new(PEER_IP, 1), Endpoint::new(GUEST, 2), &pattern(60_000));
+    let f = udp::frame(
+        Macs { to: GUEST_MAC, from: PEER_MAC },
+        Endpoint::new(PEER_IP, 1),
+        Endpoint::new(GUEST, 2),
+        &pattern(60_000),
+    );
     let (mut from_a, mut from_host) = (0, 0);
     let end = Instant::now() + Duration::from_secs(10);
     while from_a < 50 {
@@ -1542,7 +1722,12 @@ fn guests_cannot_take_over_addresses() {
     b.recv();
     // The peer pretends to be the first guest, then to be the gateway.
     for mac in [GUEST_MAC, OUR_MAC] {
-        b.send_raw(&udp::frame(Macs { to: OUR_MAC, from: mac }, Endpoint::new(PEER_IP, 1), Endpoint::new(HOST, 9), b"x"));
+        b.send_raw(&udp::frame(
+            Macs { to: OUR_MAC, from: mac },
+            Endpoint::new(PEER_IP, 1),
+            Endpoint::new(HOST, 9),
+            b"x",
+        ));
         b.run();
     }
     assert!(b.dev.udp.is_empty());
@@ -1601,7 +1786,10 @@ fn connections_follow_the_data() {
     p.send(&mut a, FIN | ACK, &[], &[]);
     a.run();
     b.until(|b| b.dev.tcp.is_empty().then_some(()));
-    assert_eq!(a.dev.port.owner(&(Proto::Tcp, Flow { guest: Endpoint::new(GUEST, p.sport), remote: p.dst }), 0, false), None);
+    assert_eq!(
+        a.dev.port.owner(&(Proto::Tcp, Flow { guest: Endpoint::new(GUEST, p.sport), remote: p.dst }), 0, false),
+        None
+    );
 }
 
 #[test]
@@ -1705,7 +1893,12 @@ fn udp_keeps_its_socket_across_queues() {
     let (mut a, mut b) = two_queues(vec![]);
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = s.local_addr().unwrap().port();
-    let f = udp::frame(Macs { to: OUR_MAC, from: GUEST_MAC }, Endpoint::new(GUEST, 5000), Endpoint::new(HOST, port), b"ping");
+    let f = udp::frame(
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        Endpoint::new(GUEST, 5000),
+        Endpoint::new(HOST, port),
+        b"ping",
+    );
     a.send_raw(&f);
     a.run();
     let mut buf = [0; 16];
@@ -1778,7 +1971,12 @@ fn only_what_was_lost_is_asked_for_again() {
         let t = &q.frame[ETH + IP4..];
         let hlen = q.tcp().0.hlen;
         let opts = t[TCP..hlen].to_vec();
-        let sacks: Vec<_> = opts.get(4..).unwrap_or(&[]).chunks(8).map(|b| (Seq(crate::protocol::be32(b, 0)) - first, Seq(crate::protocol::be32(b, 4)) - first)).collect();
+        let sacks: Vec<_> = opts
+            .get(4..)
+            .unwrap_or(&[])
+            .chunks(8)
+            .map(|b| (Seq(crate::protocol::be32(b, 0)) - first, Seq(crate::protocol::be32(b, 4)) - first))
+            .collect();
         (q.tcp().0.ack - first, sacks)
     };
     let mut last = (0, vec![]);
@@ -1796,7 +1994,9 @@ fn only_what_was_lost_is_asked_for_again() {
 
 #[test]
 fn large_datagrams_are_split_for_guests_without_offloads() {
-    let (mut a, mut b) = pair(Features(ALL.0 & !(Features::GUEST_CSUM.0 | Features::GUEST_TSO4.0 | Features::GUEST_TSO6.0 | Features::MERGE.0)));
+    let (mut a, mut b) = pair(Features(
+        ALL.0 & !(Features::GUEST_CSUM.0 | Features::GUEST_TSO4.0 | Features::GUEST_TSO6.0 | Features::MERGE.0),
+    ));
     let macs = Macs { to: PEER_MAC, from: GUEST_MAC };
     let data = pattern(9000);
     let f = udp::frame(macs, Endpoint::new(GUEST, 5), Endpoint::new(PEER_IP, 6), &data);
@@ -1807,7 +2007,8 @@ fn large_datagrams_are_split_for_guests_without_offloads() {
     open[l4 + 6..l4 + 8].copy_from_slice(&sum.to_be_bytes());
     let id = a.avail[Queue::Tx as usize] % QSIZE;
     a.send_raw(&open);
-    let h = VirtioHeader { flags: VirtioHeader::NEEDS_CSUM, csum_start: l4 as u16, csum_offset: 6, ..Default::default() };
+    let h =
+        VirtioHeader { flags: VirtioHeader::NEEDS_CSUM, csum_start: l4 as u16, csum_offset: 6, ..Default::default() };
     a.mem.write_slice(&h.bytes(), TX_BUFS + u64::from(id) * TX_SLOT);
     for p in fragments::split(f.clone(), 4000, 9) {
         a.send_raw(&p);
@@ -1874,7 +2075,8 @@ fn echo_over_link(link: vm::socket::Carrier, send: impl Fn(&[u8]), recv: impl Fn
         prefix: 24,
         net6: None,
         names: Arc::default(),
-        loopback: true, mtu: MTU,
+        loopback: true,
+        mtu: MTU,
         dns: Ipv4Addr::new(192, 168, 5, 3),
         resolver: "127.0.0.1:53".parse().unwrap(),
         aliases: vec![IpAddr::V4(HOST)],
@@ -1889,7 +2091,17 @@ fn echo_over_link(link: vm::socket::Carrier, send: impl Fn(&[u8]), recv: impl Fn
         let mut f = vec![0u8; ETH + IP4 + l4];
         let at = ip::write(&mut f, Macs { to: OUR_MAC, from: GUEST_MAC }, GUEST.into(), HOST.into(), Protocol::TCP, l4);
         let t = &mut f[at..];
-        tcp::Header { sport: 5555, dport: port, seq, ack, hlen: TCP + opts.len(), flags, wnd: 0x4000, ..Default::default() }.write(t);
+        tcp::Header {
+            sport: 5555,
+            dport: port,
+            seq,
+            ack,
+            hlen: TCP + opts.len(),
+            flags,
+            wnd: 0x4000,
+            ..Default::default()
+        }
+        .write(t);
         t[TCP..TCP + opts.len()].copy_from_slice(opts);
         t[TCP + opts.len()..].copy_from_slice(data);
         f
@@ -1923,7 +2135,9 @@ fn echo_over_link(link: vm::socket::Carrier, send: impl Fn(&[u8]), recv: impl Fn
         for d in data.chunks(OUR_MSS.into()) {
             send(&frame(seq, ack, ACK | PSH, &[], d));
             seq += d.len() as u32;
-            while back.len() + 4 * usize::from(OUR_MSS) < (seq - Seq(1001)) as usize || seq - Seq(1001) == data.len() as u32 && back.len() < data.len() {
+            while back.len() + 4 * usize::from(OUR_MSS) < (seq - Seq(1001)) as usize
+                || seq - Seq(1001) == data.len() as u32 && back.len() < data.len()
+            {
                 let (s, d) = parse(recv());
                 if s.seq == ack && !d.is_empty() {
                     ack += d.len() as u32;
@@ -1960,7 +2174,9 @@ fn serves_a_guest_over_a_stream() {
         (&theirs).read_exact(&mut f).unwrap();
         f
     };
-    echo_over_link(vm::socket::Carrier::Stream(ours), send, recv, || theirs.shutdown(std::net::Shutdown::Both).unwrap());
+    echo_over_link(vm::socket::Carrier::Stream(ours), send, recv, || {
+        theirs.shutdown(std::net::Shutdown::Both).unwrap()
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -1973,7 +2189,9 @@ fn serves_a_guest_over_datagrams() {
     vm::socket::set_buffers(theirs.as_raw_fd());
     theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let to = a.clone();
-    let accept = std::thread::spawn(move || vm::socket::Carrier::accept(vm::socket::Listening::bind(to.to_str().unwrap(), true).unwrap()).unwrap());
+    let accept = std::thread::spawn(move || {
+        vm::socket::Carrier::accept(vm::socket::Listening::bind(to.to_str().unwrap(), true).unwrap()).unwrap()
+    });
     while theirs.connect(&a).is_err() {
         std::thread::yield_now();
     }
@@ -2016,7 +2234,10 @@ fn fixes_receive_buffers_for_local_peers_only() {
     assert_eq!(before, after);
     let (before, after) = size("127.0.0.1");
     // Linux reports twice what was asked for.
-    assert_eq!(after, if *super::RCVBUF > 0 { (if cfg!(target_os = "linux") { 2 } else { 1 }) * *super::RCVBUF } else { before });
+    assert_eq!(
+        after,
+        if *super::RCVBUF > 0 { (if cfg!(target_os = "linux") { 2 } else { 1 }) * *super::RCVBUF } else { before }
+    );
 }
 
 /// Large packets that come through another queue are not copied, and their

@@ -399,7 +399,13 @@ impl Tcp {
     }
 
     /// Writes the backlog to the host socket; collects finished descriptors.
-    pub fn flush(&mut self, batch: usize, iov: &mut Vec<libc::iovec>, done: &mut Vec<Used>, stats: &mut Stats) -> io::Result<()> {
+    pub fn flush(
+        &mut self,
+        batch: usize,
+        iov: &mut Vec<libc::iovec>,
+        done: &mut Vec<Used>,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
         if self.writing {
             return Ok(());
         }
@@ -431,7 +437,13 @@ impl Tcp {
     }
 
     /// Takes note of what a write of `want` bytes did.
-    pub fn written(&mut self, want: usize, res: Result<usize, i32>, done: &mut Vec<Used>, stats: &mut Stats) -> io::Result<()> {
+    pub fn written(
+        &mut self,
+        want: usize,
+        res: Result<usize, i32>,
+        done: &mut Vec<Used>,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
         let mut n = match res {
             Ok(n) => n,
             Err(libc::EINTR) => return Ok(()),
@@ -466,7 +478,14 @@ impl Tcp {
     }
 
     /// Takes acknowledged data off the socket and repairs its peek offset.
-    pub fn sync_socket(&mut self, now: bool, peek_off: bool, batch: usize, junk: &mut Vec<u8>, spare: &mut Spare) -> io::Result<()> {
+    pub fn sync_socket(
+        &mut self,
+        now: bool,
+        peek_off: bool,
+        batch: usize,
+        junk: &mut Vec<u8>,
+        spare: &mut Spare,
+    ) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
         if !peek_off {
             self.kept.drop_first(self.discard, spare);
@@ -475,7 +494,10 @@ impl Tcp {
             self.peek_fix = false;
             return Ok(());
         }
-        let due = now || self.peek_fix || self.discard >= batch || (batch == DISCARD_BYTES && self.discard_acks >= DISCARD_ACKS);
+        let due = now
+            || self.peek_fix
+            || self.discard >= batch
+            || (batch == DISCARD_BYTES && self.discard_acks >= DISCARD_ACKS);
         while due && self.discard > 0 {
             let n = os::discard(fd, self.discard, junk);
             match n {
@@ -524,7 +546,10 @@ impl Tcp {
     /// its way through another queue. Returns false once that takes too long.
     pub fn keep_ahead(&mut self, seq: Seq, data: Vec<u8>, fin: bool, now: Instant) -> bool {
         let dist = |s: Seq| s - self.rcv_nxt;
-        if dist(seq) > self.widest || self.ahead_len + data.len() > self.widest as usize || self.ahead.len() >= MAX_AHEAD {
+        if dist(seq) > self.widest
+            || self.ahead_len + data.len() > self.widest as usize
+            || self.ahead.len() >= MAX_AHEAD
+        {
             return false;
         }
         self.ahead_last = seq;
@@ -585,7 +610,9 @@ impl Tcp {
             }
         }
         ranges.retain(|r| r.0 != r.1);
-        if let Some(i) = ranges.iter().position(|r| dist(r.0) <= dist(self.ahead_last) && dist(self.ahead_last) < dist(r.1)) {
+        if let Some(i) =
+            ranges.iter().position(|r| dist(r.0) <= dist(self.ahead_last) && dist(self.ahead_last) < dist(r.1))
+        {
             ranges[..=i].rotate_right(1);
         }
         tcp::sack_options(&ranges)
@@ -604,7 +631,10 @@ mod tests {
     /// An open connection whose first byte to the guest has number 1000, and
     /// whose first one from the guest has 500.
     fn open() -> Tcp {
-        let flow = Flow { guest: Endpoint::new(Ipv4Addr::new(192, 168, 5, 15), 40000), remote: Endpoint::new(Ipv4Addr::LOCALHOST, 80) };
+        let flow = Flow {
+            guest: Endpoint::new(Ipv4Addr::new(192, 168, 5, 15), 40000),
+            remote: Endpoint::new(Ipv4Addr::LOCALHOST, 80),
+        };
         let fd = std::fs::File::open("/dev/null").unwrap().into();
         let mut t = Tcp::new(flow, UNKNOWN, fd, State::Open, Seq(1000), Instant::now());
         t.syn(&tcp::Header { wnd: 65535, ..ack(0, 0) });
@@ -614,7 +644,18 @@ mod tests {
     }
 
     fn ack(ack: u32, wnd: u16) -> tcp::Header {
-        tcp::Header { sport: 40000, dport: 80, seq: Seq(499), ack: Seq(ack), hlen: 20, flags: ACK, wnd, mss: None, wscale: None, sack: false }
+        tcp::Header {
+            sport: 40000,
+            dport: 80,
+            seq: Seq(499),
+            ack: Seq(ack),
+            hlen: 20,
+            flags: ACK,
+            wnd,
+            mss: None,
+            wscale: None,
+            sack: false,
+        }
     }
 
     /// As if `n` bytes had been sent.

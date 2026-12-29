@@ -39,11 +39,22 @@ mod mach {
         static bootstrap_port: Port;
         static mach_task_self_: Port;
         fn bootstrap_check_in(bp: Port, name: *const libc::c_char, port: *mut Port) -> i32;
-        fn mach_msg(msg: *mut Message, option: i32, send: u32, rcv: u32, name: Port, timeout: u32, notify: Port) -> i32;
+        fn mach_msg(msg: *mut Message, option: i32, send: u32, rcv: u32, name: Port, timeout: u32, notify: Port)
+        -> i32;
         fn mach_msg_destroy(msg: *mut Message);
         fn mach_port_mod_refs(task: Port, name: Port, right: i32, delta: i32) -> i32;
         fn mach_vm_map(
-            task: Port, addr: *mut u64, size: u64, mask: u64, flags: i32, object: Port, offset: u64, copy: i32, cur: i32, max: i32, inherit: u32,
+            task: Port,
+            addr: *mut u64,
+            size: u64,
+            mask: u64,
+            flags: i32,
+            object: Port,
+            offset: u64,
+            copy: i32,
+            cur: i32,
+            max: i32,
+            inherit: u32,
         ) -> i32;
     }
 
@@ -72,7 +83,8 @@ mod mach {
 
     impl Service {
         pub fn new() -> io::Result<Self> {
-            let name = format!("netd.vz.{}.{:08x}{:08x}{:08x}", std::process::id(), os::random(), os::random(), os::random());
+            let name =
+                format!("netd.vz.{}.{:08x}{:08x}{:08x}", std::process::id(), os::random(), os::random(), os::random());
             let c = std::ffi::CString::new(name.as_str()).unwrap();
             let mut port = 0;
             match unsafe { bootstrap_check_in(bootstrap_port, c.as_ptr(), &mut port) } {
@@ -93,7 +105,9 @@ mod mach {
             let good = m.bits >> 31 == 1 && m.descriptors == 1 && m.kind >> 24 == 0;
             let e = if good {
                 // VM_FLAGS_ANYWHERE, not copied, not inherited.
-                unsafe { mach_vm_map(mach_task_self_, &mut at, size as u64, 0, 1, m.port, 0, 0, READ_WRITE, READ_WRITE, 2) }
+                unsafe {
+                    mach_vm_map(mach_task_self_, &mut at, size as u64, 0, 1, m.port, 0, 0, READ_WRITE, READ_WRITE, 2)
+                }
             } else {
                 -1
             };

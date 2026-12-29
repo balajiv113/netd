@@ -3,7 +3,15 @@
 use super::*;
 
 impl Dev {
-    pub fn tcp_in(&mut self, flow: Flow, s: &tcp::Header, segs: &[Seg], mut off: usize, mut len: usize, head: Option<Head>) -> bool {
+    pub fn tcp_in(
+        &mut self,
+        flow: Flow,
+        s: &tcp::Header,
+        segs: &[Seg],
+        mut off: usize,
+        mut len: usize,
+        head: Option<Head>,
+    ) -> bool {
         let fin = s.flags.has(FIN);
         let opening = s.flags & (SYN | ACK | RST) == SYN;
         let found = match self.lookup(Proto::Tcp, flow, segs, opening, head, |s| s.tcp_flows.get(&flow).copied()) {
@@ -140,7 +148,9 @@ impl Dev {
         if len > 0 {
             let loan = if c.slow { None } else { self.loan.take() };
             if loan.is_some() || (head.is_some() && !c.slow) {
-                segs_range(segs, off, len, |ptr, len| c.txq.push_back(Piece { ptr, len, head: None, loan: None, own: None }));
+                segs_range(segs, off, len, |ptr, len| {
+                    c.txq.push_back(Piece { ptr, len, head: None, loan: None, own: None })
+                });
                 let last = c.txq.back_mut().unwrap();
                 held = head.is_some();
                 (last.head, last.loan) = (head, loan);

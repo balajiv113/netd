@@ -167,12 +167,16 @@ fn action(mut a: Args) -> Result<Action, String> {
         },
         "rule" => match a.word("list or set")?.as_str() {
             "list" => Request::RulesList { vm: a.option("vm") },
-            "set" => Request::RulesSet { vm: a.option("vm"), rules: a.words.drain(..).map(|r| r.parse()).collect::<Result<_, _>>()? },
+            "set" => Request::RulesSet {
+                vm: a.option("vm"),
+                rules: a.words.drain(..).map(|r| r.parse()).collect::<Result<_, _>>()?,
+            },
             w => return Err(format!("unknown command rule {w}")),
         },
         "wait" | "connect" => {
             let (vm, port) = target(&a.word("the VM's port")?)?;
-            let seconds: f64 = a.option("timeout").map_or(Ok(if c == "wait" { 60.0 } else { 10.0 }), |v| parse(&v, "timeout"))?;
+            let seconds: f64 =
+                a.option("timeout").map_or(Ok(if c == "wait" { 60.0 } else { 10.0 }), |v| parse(&v, "timeout"))?;
             let timeout_ms = (seconds * 1000.0) as u64;
             if c == "connect" {
                 a.end()?;
@@ -204,7 +208,8 @@ fn show(r: &Request, v: &Value) -> String {
     let line = |v: &Value, names: &[&str]| names.iter().map(|n| text(&v[*n])).collect::<Vec<_>>().join("\t") + "\n";
     let vm = |v: &Value| {
         let state = if v["connected"] == true { "connected" } else { "waiting" };
-        line(v, &["name", "ip", "mac", "link"]).trim_end().to_string() + &format!("\t{state}\t{}\t{}\n", text(&v["path"]), text(&v["ip6"]))
+        line(v, &["name", "ip", "mac", "link"]).trim_end().to_string()
+            + &format!("\t{state}\t{}\t{}\n", text(&v["path"]), text(&v["ip6"]))
     };
     let forward = |v: &Value| {
         let udp = if v["proto"] == "udp" { "/udp" } else { "" };
@@ -218,7 +223,9 @@ fn show(r: &Request, v: &Value) -> String {
         Request::ForwardList {} => list(&forward),
         Request::ForwardAdd { .. } => forward(v),
         Request::RulesList { .. } => list(&|r| text(r) + "\n"),
-        Request::Info {} | Request::DnsList {} => v.as_object().into_iter().flatten().map(|(k, v)| format!("{k}\t{}\n", text(v))).collect(),
+        Request::Info {} | Request::DnsList {} => {
+            v.as_object().into_iter().flatten().map(|(k, v)| format!("{k}\t{}\n", text(v))).collect()
+        }
         _ => String::new(),
     }
 }
@@ -236,7 +243,11 @@ fn exec(mut c: Client, mut r: Request, link: Link, cmd: &[String]) -> Result<(),
             (*path, *once) = (Some(p.clone()), true);
         }
         let vm = c.call(&r, None)?.0;
-        let e = format!("{}: {}", cmd[0], Command::new(&cmd[0]).args(cmd[1..].iter().map(|a| a.replace("{path}", &p))).exec());
+        let e = format!(
+            "{}: {}",
+            cmd[0],
+            Command::new(&cmd[0]).args(cmd[1..].iter().map(|a| a.replace("{path}", &p))).exec()
+        );
         let _ = c.call(&Request::VmRemove { vm: text(&vm["name"]) }, None);
         return Err(e);
     }
@@ -332,19 +343,42 @@ mod tests {
             request("vm add a --path /tmp/a --link stream --mac 2:0:0:0:0:1 --ip 192.168.5.20"),
             serde_json::json!({"cmd": "vm_add", "name": "a", "path": "/tmp/a", "link": "stream", "mac": "02:00:00:00:00:01", "ip": "192.168.5.20"})
         );
-        assert_eq!(request("forward add 127.0.0.1:0 a:80"), serde_json::json!({"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "a", "port": 80}));
-        assert_eq!(request("forward add [::1]:53/udp 53"), serde_json::json!({"cmd": "forward_add", "proto": "udp", "host": "[::1]:53", "vm": "", "port": 53}));
-        assert_eq!(request("forward add [::1]:0 [fd00::15]:80"), serde_json::json!({"cmd": "forward_add", "host": "[::1]:0", "vm": "fd00::15", "port": 80}));
-        assert_eq!(request("forward remove [::1]:53/udp"), serde_json::json!({"cmd": "forward_remove", "proto": "udp", "host": "[::1]:53"}));
-        assert_eq!(request("wait 22 --timeout 1.5"), serde_json::json!({"cmd": "wait_port", "vm": "", "port": 22, "timeout_ms": 1500}));
+        assert_eq!(
+            request("forward add 127.0.0.1:0 a:80"),
+            serde_json::json!({"cmd": "forward_add", "host": "127.0.0.1:0", "vm": "a", "port": 80})
+        );
+        assert_eq!(
+            request("forward add [::1]:53/udp 53"),
+            serde_json::json!({"cmd": "forward_add", "proto": "udp", "host": "[::1]:53", "vm": "", "port": 53})
+        );
+        assert_eq!(
+            request("forward add [::1]:0 [fd00::15]:80"),
+            serde_json::json!({"cmd": "forward_add", "host": "[::1]:0", "vm": "fd00::15", "port": 80})
+        );
+        assert_eq!(
+            request("forward remove [::1]:53/udp"),
+            serde_json::json!({"cmd": "forward_remove", "proto": "udp", "host": "[::1]:53"})
+        );
+        assert_eq!(
+            request("wait 22 --timeout 1.5"),
+            serde_json::json!({"cmd": "wait_port", "vm": "", "port": 22, "timeout_ms": 1500})
+        );
         let words = |w: &[&str]| match action(Args::parse(w.iter().map(|w| w.to_string())).unwrap()) {
             Ok(Action::Request(r)) => serde_json::to_value(r).unwrap(),
             _ => panic!("{w:?}"),
         };
-        assert_eq!(words(&["rule", "set", "allow dns", "deny all", "--vm", "a"]), serde_json::json!({"cmd": "rules_set", "vm": "a", "rules": ["allow dns", "deny all"]}));
+        assert_eq!(
+            words(&["rule", "set", "allow dns", "deny all", "--vm", "a"]),
+            serde_json::json!({"cmd": "rules_set", "vm": "a", "rules": ["allow dns", "deny all"]})
+        );
         assert_eq!(words(&["rule", "set"]), serde_json::json!({"cmd": "rules_set", "rules": []}));
-        assert_eq!(words(&["vm", "add", "a", "--path", "/a", "--rule", "allow dns", "--rule", "deny all"])["rules"], serde_json::json!(["allow dns", "deny all"]));
-        assert!(matches!(parsed("vm exec a -- qemu --x {fd}"), Ok(Action::Exec(_, _, c)) if c == ["qemu", "--x", "{fd}"]));
+        assert_eq!(
+            words(&["vm", "add", "a", "--path", "/a", "--rule", "allow dns", "--rule", "deny all"])["rules"],
+            serde_json::json!(["allow dns", "deny all"])
+        );
+        assert!(
+            matches!(parsed("vm exec a -- qemu --x {fd}"), Ok(Action::Exec(_, _, c)) if c == ["qemu", "--x", "{fd}"])
+        );
         for (bad, why) in [
             ("vm add a", "--path"),
             ("vm exec a", "COMMAND"),

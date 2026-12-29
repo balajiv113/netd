@@ -78,7 +78,15 @@ impl Shared {
         let at = system::map(memory, size).ok_or("cannot map netd's memory")?;
         // SAFETY: there is room for them, as was just checked.
         let ring = |q: Queue, kick| unsafe { Ring::new(at.add(RINGS[q as usize] as usize), kick) };
-        Ok(Shared { at, size, slots, rx: ring(Queue::Rx, rx), tx: ring(Queue::Tx, tx), free: Name::all().rev().collect(), ram: None })
+        Ok(Shared {
+            at,
+            size,
+            slots,
+            rx: ring(Queue::Rx, rx),
+            tx: ring(Queue::Tx, tx),
+            free: Name::all().rev().collect(),
+            ram: None,
+        })
     }
 
     /// Of a buffer for a packet to the guest.
@@ -89,7 +97,10 @@ impl Shared {
     /// Tells netd that it can fill that buffer.
     pub fn offer_slot(&mut self, n: u32) {
         if let Some(name) = Name::new(n) {
-            self.rx.offer(name, Desc { addr: SHARED + SLOTS + u64::from(n) * SLOT, len: SLOT as u32, flags: WRITE, next: 0 });
+            self.rx.offer(
+                name,
+                Desc { addr: SHARED + SLOTS + u64::from(n) * SLOT, len: SLOT as u32, flags: WRITE, next: 0 },
+            );
         }
     }
 
@@ -111,7 +122,10 @@ impl Shared {
     pub fn offer_list(&mut self, name: Name, l: List) {
         debug_assert!(l.n > 0);
         unsafe { (*l.at.add(l.n - 1)).flags = 0 };
-        self.tx.offer(name, Desc { addr: SHARED + l.off, len: (l.n * size_of::<Desc>()) as u32, flags: INDIRECT, next: 0 });
+        self.tx.offer(
+            name,
+            Desc { addr: SHARED + l.off, len: (l.n * size_of::<Desc>()) as u32, flags: INDIRECT, next: 0 },
+        );
     }
 
     /// Passes a copy of a packet to netd, and returns where that is.

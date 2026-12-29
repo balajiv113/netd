@@ -52,7 +52,8 @@ impl Random {
 }
 
 fn end() -> Instant {
-    Instant::now() + std::env::var("HOSTILE_SECS").map_or(Duration::from_millis(1500), |s| Duration::from_secs(s.parse().unwrap()))
+    Instant::now()
+        + std::env::var("HOSTILE_SECS").map_or(Duration::from_millis(1500), |s| Duration::from_secs(s.parse().unwrap()))
 }
 
 /// Lets a packet only go to `port` of this computer, wherever it was going, or
@@ -90,7 +91,17 @@ fn samples(port: u16) -> Vec<Vec<u8>> {
             let opts = tcp::syn_options(OUR_MSS, Some(7), true);
             let mut f = vec![1u8; ETH + ip::len(&dst) + TCP + opts.len() + 100];
             let at = ip::write(&mut f, macs, src, dst, Protocol::TCP, TCP + opts.len() + 100);
-            tcp::Header { sport: 700, dport: port, seq: Seq(1), ack: Seq(1), hlen: TCP + opts.len(), flags, wnd: 100, ..Default::default() }.write(&mut f[at..]);
+            tcp::Header {
+                sport: 700,
+                dport: port,
+                seq: Seq(1),
+                ack: Seq(1),
+                hlen: TCP + opts.len(),
+                flags,
+                wnd: 100,
+                ..Default::default()
+            }
+            .write(&mut f[at..]);
             f[at + TCP..at + TCP + opts.len()].copy_from_slice(&opts);
             all.push(f);
         }
@@ -147,7 +158,14 @@ fn pieces_within_pieces_are_not_unpacked() {
     // Each says that the next header is one like itself.
     let mut p = [44u8, 0, 0, 0, 0, 0, 0, 1].repeat(8000);
     let mut f = vec![0; ETH + IP6];
-    ip::write(&mut f, Macs { to: OUR_MAC, from: GUEST_MAC }, GUEST6.into(), NET6.gateway.into(), Protocol::FRAGMENT, p.len());
+    ip::write(
+        &mut f,
+        Macs { to: OUR_MAC, from: GUEST_MAC },
+        GUEST6.into(),
+        NET6.gateway.into(),
+        Protocol::FRAGMENT,
+        p.len(),
+    );
     f.append(&mut p);
     let t = Instant::now();
     g.send_raw(&f);
@@ -174,7 +192,9 @@ fn nonsense_in_the_queues_does_no_harm() {
                     match r.below(5) {
                         // An address: anywhere, at the end of the memory, or in the ring.
                         0 => g.mem.write_obj([r.next(), (64 << 20) - r.below(5000) as u64, d][r.below(3)], d),
-                        1 => g.mem.write_obj([r.next() as u32, u32::MAX, 0, 16 * r.below(40) as u32][r.below(4)], d + 8),
+                        1 => {
+                            g.mem.write_obj([r.next() as u32, u32::MAX, 0, 16 * r.below(40) as u32][r.below(4)], d + 8)
+                        }
                         2 => g.mem.write_obj(r.below(8) as u16, d + 12),
                         3 => g.mem.write_obj(r.number() % (QSIZE + 2), d + 14),
                         _ => g.mem.write_obj(r.number(), ring(q) + 0x4000 + 4 + 2 * r.below(usize::from(QSIZE)) as u64),

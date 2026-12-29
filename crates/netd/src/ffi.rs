@@ -51,7 +51,11 @@ fn c_string(s: &str) -> *mut libc::c_char {
 /// `request` must be a C string, `fd` negative or a descriptor that is given
 /// away, and `result_fd` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn netd_call(request: *const libc::c_char, fd: libc::c_int, result_fd: *mut libc::c_int) -> *mut libc::c_char {
+pub unsafe extern "C" fn netd_call(
+    request: *const libc::c_char,
+    fd: libc::c_int,
+    result_fd: *mut libc::c_int,
+) -> *mut libc::c_char {
     let mut fds = VecDeque::new();
     if fd >= 0 {
         // SAFETY: the caller gives it away.

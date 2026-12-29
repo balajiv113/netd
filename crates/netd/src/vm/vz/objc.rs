@@ -125,12 +125,16 @@ unsafe extern "C" fn writable(_: *mut c_void, e: Handle) -> usize {
 
 unsafe extern "C" fn read(_: *mut c_void, e: Handle, to: *mut u8, len: usize) -> bool {
     let _pool = Pool::new();
-    unsafe { send!(e.object(), c"readBytesIntoBuffer:exactLength:error:", to => *mut u8, len => usize, null_mut() => *mut Object; bool) }
+    unsafe {
+        send!(e.object(), c"readBytesIntoBuffer:exactLength:error:", to => *mut u8, len => usize, null_mut() => *mut Object; bool)
+    }
 }
 
 unsafe extern "C" fn write(_: *mut c_void, e: Handle, from: *const u8, len: usize) -> bool {
     let _pool = Pool::new();
-    unsafe { send!(e.object(), c"writeBuffer:exactLength:error:", from => *const u8, len => usize, null_mut() => *mut Object; bool) }
+    unsafe {
+        send!(e.object(), c"writeBuffer:exactLength:error:", from => *const u8, len => usize, null_mut() => *mut Object; bool)
+    }
 }
 
 unsafe extern "C" fn parts(_: *mut c_void, e: Handle, to: *mut Part, max: usize) -> usize {
@@ -239,7 +243,8 @@ pub(super) unsafe fn attach(device: Object, path: &CStr) -> bool {
         if wanted.is_null() || !send!(device, c"isKindOfClass:", wanted => Object; bool) {
             return false;
         }
-        let g = Box::into_raw(Box::new(Glue { device: None, of: null_mut(), queues: [Kept::NONE; 2], ram: Kept::NONE }));
+        let g =
+            Box::into_raw(Box::new(Glue { device: None, of: null_mut(), queues: [Kept::NONE; 2], ram: Kept::NONE }));
         objc_initWeak(&raw mut (*g).of, device);
         let queue = send!(device, c"deviceQueue"; Object);
         (*g).device = Some(Device::new(path, Framework::new(OPS, g.cast()), queue));

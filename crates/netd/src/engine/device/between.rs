@@ -34,7 +34,11 @@ impl Dev {
 
     /// Runs `f` on an RX queue of another port; None while it has none. Each
     /// worker keeps to one queue, so packets stay in order.
-    fn with_port<T>(&mut self, p: &Port, f: impl FnOnce(&mut Self, &mut Virtqueue, Features, &Pair, &mut Turn) -> T) -> Option<T> {
+    fn with_port<T>(
+        &mut self,
+        p: &Port,
+        f: impl FnOnce(&mut Self, &mut Virtqueue, Features, &Pair, &mut Turn) -> T,
+    ) -> Option<T> {
         for i in [self.pair, 0] {
             let pair = &p.pairs[i];
             let side = &mut *pair.rx.lock().unwrap();
@@ -85,7 +89,8 @@ impl Dev {
         let (from, at) = (VNET + usize::from(h.csum_start), usize::from(h.csum_offset));
         let complete = csum && h.gso == VirtioHeader::GSO_NONE && !features.has(Features::GUEST_CSUM);
         let gso = matches!(h.gso, VirtioHeader::GSO_NONE | VirtioHeader::GSO_TCP4 | VirtioHeader::GSO_TCP6);
-        let digestible = if complete { from + at + 2 <= len } else { gso && (!csum || features.has(Features::GUEST_CSUM)) };
+        let digestible =
+            if complete { from + at + 2 <= len } else { gso && (!csum || features.has(Features::GUEST_CSUM)) };
         if !fits || !digestible {
             q.st.next_avail = start;
             self.stats.fwd_dropped += 1;
@@ -158,7 +163,14 @@ impl Dev {
 
     /// Copies `n` packets, each of its own bytes and some of `src`. All of
     /// them have to fit, or they wait.
-    fn deliver_all(&mut self, q: &mut Virtqueue, merge: bool, n: usize, src: &[Seg], mut part: impl FnMut(usize) -> (Vec<u8>, Range<usize>)) -> Option<bool> {
+    fn deliver_all(
+        &mut self,
+        q: &mut Virtqueue,
+        merge: bool,
+        n: usize,
+        src: &[Seg],
+        mut part: impl FnMut(usize) -> (Vec<u8>, Range<usize>),
+    ) -> Option<bool> {
         let start = q.st.next_avail;
         let mut used = Vec::with_capacity(n);
         for i in 0..n {
@@ -204,35 +216,37 @@ impl Dev {
             let (mut batch, rest): (VecDeque<_>, VecDeque<_>) = self.fwd.drain(..).partition(|f| f.port == id);
             self.fwd = rest;
             let waited = batch.len();
-            let ready = net.port(id).and_then(|port| self.with_port(&port, |s, q, features, pair, turn| {
-                let mut bytes = 0;
-                while let Some(f) = batch.front() {
-                    if s.deliver(q, features, &f.segs).is_none() {
-                        turn.take(s.port.id, s.now);
-                        if idle {
-                            s.stats.fwd_waits += 1;
-                            pair.wait(&s.waker);
-                            more |= q.arm_dry();
+            let ready = net.port(id).and_then(|port| {
+                self.with_port(&port, |s, q, features, pair, turn| {
+                    let mut bytes = 0;
+                    while let Some(f) = batch.front() {
+                        if s.deliver(q, features, &f.segs).is_none() {
+                            turn.take(s.port.id, s.now);
+                            if idle {
+                                s.stats.fwd_waits += 1;
+                                pair.wait(&s.waker);
+                                more |= q.arm_dry();
+                            }
+                            break;
                         }
-                        break;
+                        bytes += segs_len(&f.segs);
+                        done.push(f.head.into());
+                        batch.pop_front();
+                        if bytes >= FORWARD_BATCH {
+                            // Both guests can go on while the rest is copied.
+                            bytes = 0;
+                            q.signal();
+                            s.held -= done.len();
+                            txq.publish(&done);
+                            done.clear();
+                        }
                     }
-                    bytes += segs_len(&f.segs);
-                    done.push(f.head.into());
-                    batch.pop_front();
-                    if bytes >= FORWARD_BATCH {
-                        // Both guests can go on while the rest is copied.
-                        bytes = 0;
-                        q.signal();
-                        s.held -= done.len();
-                        txq.publish(&done);
-                        done.clear();
+                    q.signal();
+                    if batch.is_empty() && turn.end(s.port.id) {
+                        pair.inbox.rouse();
                     }
-                }
-                q.signal();
-                if batch.is_empty() && turn.end(s.port.id) {
-                    pair.inbox.rouse();
-                }
-            }));
+                })
+            });
             if ready.is_none() {
                 self.stats.fwd_dropped += batch.len() as u64;
                 done.extend(batch.drain(..).map(|f| Used::from(f.head)));
@@ -267,7 +281,15 @@ impl Dev {
     /// Finds the flow of a packet, passing the packet on if another worker is
     /// in charge (Err: whether `head` stays in use). With `claim`, a flow that
     /// nobody has is now ours. `known` finds it among ours.
-    pub fn lookup<T>(&mut self, proto: Proto, flow: Flow, segs: &[Seg], claim: bool, head: Option<Head>, known: impl Fn(&Self) -> Option<T>) -> Result<Option<T>, bool> {
+    pub fn lookup<T>(
+        &mut self,
+        proto: Proto,
+        flow: Flow,
+        segs: &[Seg],
+        claim: bool,
+        head: Option<Head>,
+        known: impl Fn(&Self) -> Option<T>,
+    ) -> Result<Option<T>, bool> {
         if let Some(tok) = known(self) {
             return Ok(Some(tok));
         }
@@ -289,7 +311,14 @@ impl Dev {
                 } else if let Some((head, mem)) = lent {
                     let term = self.me().inbox.term();
                     self.stats.lent += 1;
-                    Data::Loan(Box::new(Loan { segs: segs.to_vec(), head, port: self.port.clone(), pair: self.pair, term, _mem: mem }))
+                    Data::Loan(Box::new(Loan {
+                        segs: segs.to_vec(),
+                        head,
+                        port: self.port.clone(),
+                        pair: self.pair,
+                        term,
+                        _mem: mem,
+                    }))
                 } else {
                     let mut d = vec![0u8; segs_len(segs)].into_boxed_slice();
                     segs_read(segs, 0, &mut d);
@@ -308,7 +337,8 @@ impl Dev {
         // Flows first: one that has left and come back follows packets for it.
         let (msgs, returned) = self.me().inbox.take();
         self.orphans.extend(returned.into_iter().map(Used::from));
-        let (packets, flows): (VecDeque<_>, VecDeque<_>) = msgs.into_iter().partition(|m| matches!(m, Msg::Packet { .. }));
+        let (packets, flows): (VecDeque<_>, VecDeque<_>) =
+            msgs.into_iter().partition(|m| matches!(m, Msg::Packet { .. }));
         flows.into_iter().for_each(|m| self.adopt(m));
         for m in packets {
             let Msg::Packet { from, data } = m else { unreachable!("only packets are left") };

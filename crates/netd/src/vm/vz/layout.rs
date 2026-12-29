@@ -29,6 +29,8 @@ pub const NET: Features = Features::OFFLOADS.and(Features::VERSION_1);
 /// Whether the other end of a socket is this program.
 pub fn is_ours(s: impl AsFd) -> bool {
     let (mut pid, mut len) = (0, size_of::<libc::pid_t>() as libc::socklen_t);
-    let e = unsafe { libc::getsockopt(s.as_fd().as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    let e = unsafe {
+        libc::getsockopt(s.as_fd().as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len)
+    };
     e == 0 && pid as u32 == std::process::id()
 }

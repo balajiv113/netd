@@ -94,7 +94,15 @@ mod tests {
         let l4 = 32 + data.len();
         let mut b = vec![0; ETH + ip::len(&src) + l4];
         let at = ip::write(&mut b, Macs { to: Mac([2; 6]), from: Mac([4; 6]) }, src, dst, Protocol::TCP, l4);
-        let h = tcp::Header { sport: 1, dport: 2, seq: Seq(u32::MAX - 1000), ack: Seq(7), hlen: 32, wnd: 9, ..Default::default() };
+        let h = tcp::Header {
+            sport: 1,
+            dport: 2,
+            seq: Seq(u32::MAX - 1000),
+            ack: Seq(7),
+            hlen: 32,
+            wnd: 9,
+            ..Default::default()
+        };
         h.write(&mut b[at..]);
         b[at + 13] = CWR | FIN | PSH | 16;
         b[at + 20..at + 32].copy_from_slice(&[1, 1, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -107,7 +115,8 @@ mod tests {
         let v4 = (Ipv4Addr::new(10, 0, 0, 1).into(), Ipv4Addr::new(10, 0, 0, 2).into());
         let v6 = (Ipv6Addr::LOCALHOST.into(), Ipv6Addr::UNSPECIFIED.into());
         for (src, dst) in [v4, v6] {
-            for (len, size, count) in [(0, 100, 1), (100, 100, 1), (101, 100, 2), (5001, 1447, 4), (60_000, 32_768, 2)] {
+            for (len, size, count) in [(0, 100, 1), (100, 100, 1), (101, 100, 2), (5001, 1447, 4), (60_000, 32_768, 2)]
+            {
                 let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
                 let whole = packet(src, dst, &data);
                 let c = Cut::new(&whole[..whole.len() - len], whole.len(), size).unwrap();

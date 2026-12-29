@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::OUR_MAC;
+use crate::control::{Client, Request};
 use crate::protocol::ethernet::{self, EtherType, Macs};
 use crate::protocol::ip::{self, Endpoint, Protocol};
 use crate::protocol::tcp::{self, ACK, PSH, RST, SYN, Seq};
 use crate::protocol::{ETH, IP4, TCP, UDP, udp};
-use crate::control::{Client, Request};
 use crate::{Link, Mac, Network, NewVm, Options, Proto};
 
 const SOON: Duration = Duration::from_secs(10);
@@ -65,7 +65,12 @@ impl Tiny {
         q[28..34].copy_from_slice(&self.mac.0);
         q[236..240].copy_from_slice(&[99, 130, 83, 99]);
         q.extend([53, 1, 1, 255]);
-        self.send(&udp::frame(Macs { to: Mac::BROADCAST, from: self.mac }, Endpoint::new(Ipv4Addr::UNSPECIFIED, 68), Endpoint::new(Ipv4Addr::BROADCAST, 67), &q));
+        self.send(&udp::frame(
+            Macs { to: Mac::BROADCAST, from: self.mac },
+            Endpoint::new(Ipv4Addr::UNSPECIFIED, 68),
+            Endpoint::new(Ipv4Addr::BROADCAST, 67),
+            &q,
+        ));
         loop {
             let f = self.recv().unwrap();
             if Protocol(f[ETH + 9]) == Protocol::UDP {
@@ -84,15 +89,25 @@ impl Tiny {
                     }
                     continue;
                 }
-                let Some(h) = ip::parse4(&f[ETH..]).filter(|h| h.proto == Protocol::TCP && h.dst == ip) else { continue };
+                let Some(h) = ip::parse4(&f[ETH..]).filter(|h| h.proto == Protocol::TCP && h.dst == ip) else {
+                    continue;
+                };
                 let t = &f[ETH + h.hlen..ETH + h.total];
                 let s = tcp::Header::parse(t).unwrap();
                 let data = &t[s.hlen..];
                 let answer = |seq, ack, flags, data: &[u8]| {
                     let l4 = TCP + data.len();
                     let mut b = vec![0u8; ETH + IP4 + l4];
-                    let at = ip::write(&mut b, Macs { to: OUR_MAC, from: self.mac }, ip.into(), h.src.into(), Protocol::TCP, l4);
-                    tcp::Header { sport: s.dport, dport: s.sport, seq, ack, flags, wnd: 60_000, ..Default::default() }.write(&mut b[at..]);
+                    let at = ip::write(
+                        &mut b,
+                        Macs { to: OUR_MAC, from: self.mac },
+                        ip.into(),
+                        h.src.into(),
+                        Protocol::TCP,
+                        l4,
+                    );
+                    tcp::Header { sport: s.dport, dport: s.sport, seq, ack, flags, wnd: 60_000, ..Default::default() }
+                        .write(&mut b[at..]);
                     b[ETH + IP4 + TCP..].copy_from_slice(data);
                     self.send(&b);
                 };
@@ -109,7 +124,12 @@ impl Tiny {
 
 fn plugged(net: &Network, name: &str, last: u8) -> (crate::Vm, Tiny) {
     let (a, b) = UnixStream::pair().unwrap();
-    let vm = NewVm { link: Link::Stream, socket: Some(a.into()), mac: Some(Mac([2, 0, 0, 0, 0, last])), ..NewVm::named(name) };
+    let vm = NewVm {
+        link: Link::Stream,
+        socket: Some(a.into()),
+        mac: Some(Mac([2, 0, 0, 0, 0, last])),
+        ..NewVm::named(name)
+    };
     (net.add_vm(vm).unwrap(), Tiny::new(b, last))
 }
 
@@ -130,7 +150,14 @@ fn temp(name: &str) -> PathBuf {
 #[test]
 fn vms_come_and_go_and_keep_their_addresses() {
     let leases = temp("leases");
-    let start = || Network::start(Options { subnet: "192.168.104.0/24".parse().unwrap(), leases: Some(leases.clone()), ..Options::default() }).unwrap();
+    let start = || {
+        Network::start(Options {
+            subnet: "192.168.104.0/24".parse().unwrap(),
+            leases: Some(leases.clone()),
+            ..Options::default()
+        })
+        .unwrap()
+    };
     let net = start();
     let ip = |n: u8| Ipv4Addr::new(192, 168, 104, n);
     let (a, tiny_a) = plugged(&net, "a", 1);
@@ -198,7 +225,12 @@ fn datagram_sockets_end_with_either_side() {
         let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
         b.set_read_timeout(Some(SOON)).unwrap();
         net.add_vm(NewVm { link: Link::Dgram, socket: Some(a.into()), ..NewVm::named("d") }).unwrap();
-        b.send(&ethernet::arp_request(Mac([2, 0, 0, 0, 0, 5]), Ipv4Addr::new(192, 168, 5, 15), Ipv4Addr::new(192, 168, 5, 2))).unwrap();
+        b.send(&ethernet::arp_request(
+            Mac([2, 0, 0, 0, 0, 5]),
+            Ipv4Addr::new(192, 168, 5, 15),
+            Ipv4Addr::new(192, 168, 5, 2),
+        ))
+        .unwrap();
         b.recv(&mut [0; 100]).unwrap();
         if ours_first {
             let t = Instant::now();
@@ -289,8 +321,16 @@ fn rules_keep_guests_from_what_is_outside() {
     let mut opens = |to: [u8; 4]| {
         sport += 1;
         let mut b = vec![0u8; ETH + IP4 + TCP];
-        let at = ip::write(&mut b, Macs { to: OUR_MAC, from: t.mac }, vm.ip.into(), Ipv4Addr::from(to).into(), Protocol::TCP, TCP);
-        tcp::Header { sport, dport: port, seq: Seq(1), flags: SYN, wnd: 1000, ..Default::default() }.write(&mut b[at..]);
+        let at = ip::write(
+            &mut b,
+            Macs { to: OUR_MAC, from: t.mac },
+            vm.ip.into(),
+            Ipv4Addr::from(to).into(),
+            Protocol::TCP,
+            TCP,
+        );
+        tcp::Header { sport, dport: port, seq: Seq(1), flags: SYN, wnd: 1000, ..Default::default() }
+            .write(&mut b[at..]);
         t.send(&b);
         tcp::Header::parse(&t.recv().unwrap()[ETH + IP4..]).unwrap().flags == SYN | ACK
     };
@@ -310,7 +350,12 @@ fn rules_keep_guests_from_what_is_outside() {
     assert!(opens(host));
     for (name, code) in [(&b"\x01a\x08internal\0"[..], 0), (b"\x01a\x03com\0", 5)] {
         let q = [b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0", name, b"\0\x01\0\x01"].concat();
-        t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), &q));
+        t.send(&udp::frame(
+            Macs { to: OUR_MAC, from: t.mac },
+            Endpoint::new(vm.ip, 999),
+            Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53),
+            &q,
+        ));
         assert_eq!(t.recv().unwrap()[ETH + IP4 + UDP + 3] & 15, code);
     }
 }
@@ -330,19 +375,31 @@ fn answers_names_and_guards_the_host() {
         }
     });
     for access in [true, false] {
-        let net = Network::start(Options { host_access: access, resolver: dead.local_addr().ok(), ..Options::default() }).unwrap();
+        let net =
+            Network::start(Options { host_access: access, resolver: dead.local_addr().ok(), ..Options::default() })
+                .unwrap();
         net.add_name("Host.Lima.Internal.", Ipv4Addr::new(192, 168, 5, 2).into()).unwrap();
         assert!(net.add_name("a..b", Ipv4Addr::LOCALHOST.into()).is_err() && net.remove_name("other").is_err());
         let (vm, t) = plugged(&net, "a", 1);
         let q = b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0\x04host\x04lima\x08internal\0\0\x01\0\x01";
-        t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), q));
+        t.send(&udp::frame(
+            Macs { to: OUR_MAC, from: t.mac },
+            Endpoint::new(vm.ip, 999),
+            Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53),
+            q,
+        ));
         assert!(t.recv().unwrap().ends_with(&[192, 168, 5, 2]));
 
         // Guests have names as long as they are there, unless one was added.
         let ask = |name: &str| {
             let labels: Vec<u8> = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat()).collect();
             let q = [b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0", &labels[..], b"\0\0\x01\0\x01"].concat();
-            t.send(&udp::frame(Macs { to: OUR_MAC, from: t.mac }, Endpoint::new(vm.ip, 999), Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53), &q));
+            t.send(&udp::frame(
+                Macs { to: OUR_MAC, from: t.mac },
+                Endpoint::new(vm.ip, 999),
+                Endpoint::new(Ipv4Addr::new(192, 168, 5, 3), 53),
+                &q,
+            ));
             let f = t.recv().unwrap();
             (f[ETH + IP4 + UDP + 7] > 0).then(|| f[f.len() - 1])
         };
@@ -354,7 +411,10 @@ fn answers_names_and_guards_the_host() {
         // All below a name, but for those that somebody has.
         net.add_name("*.internal", Ipv4Addr::new(9, 9, 9, 8).into()).unwrap();
         net.add_name("*.b.internal", Ipv4Addr::new(9, 9, 9, 7).into()).unwrap();
-        assert_eq!((ask("x.internal"), ask("a.b.internal"), ask("b.internal"), ask("internal")), (Some(8), Some(7), Some(8), None));
+        assert_eq!(
+            (ask("x.internal"), ask("a.b.internal"), ask("b.internal"), ask("internal")),
+            (Some(8), Some(7), Some(8), None)
+        );
         assert_eq!((ask("db.internal"), ask("host.internal"), ask("host")), (Some(16), Some(2), None));
         for name in ["*.internal", "*.b.internal"] {
             net.remove_name(name).unwrap();
@@ -364,8 +424,16 @@ fn answers_names_and_guards_the_host() {
         assert!(net.names().len() == 1 && ask("db.internal") != Some(16));
 
         let mut b = vec![0u8; ETH + IP4 + TCP];
-        let at = ip::write(&mut b, Macs { to: OUR_MAC, from: t.mac }, vm.ip.into(), Ipv4Addr::new(192, 168, 5, 2).into(), Protocol::TCP, TCP);
-        tcp::Header { sport: 1234, dport: port, seq: Seq(1), flags: SYN, wnd: 1000, ..Default::default() }.write(&mut b[at..]);
+        let at = ip::write(
+            &mut b,
+            Macs { to: OUR_MAC, from: t.mac },
+            vm.ip.into(),
+            Ipv4Addr::new(192, 168, 5, 2).into(),
+            Protocol::TCP,
+            TCP,
+        );
+        tcp::Header { sport: 1234, dport: port, seq: Seq(1), flags: SYN, wnd: 1000, ..Default::default() }
+            .write(&mut b[at..]);
         t.send(&b);
         let f = t.recv().unwrap();
         let s = tcp::Header::parse(&f[ETH + IP4..]).unwrap();
@@ -381,7 +449,8 @@ fn takes_commands_on_a_socket() {
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     let mut c = Client::connect(path.to_str().unwrap()).unwrap();
-    let mut ask = |r: Value, fd: Option<&OwnedFd>| c.call(&serde_json::from_value::<Request>(r).unwrap(), fd.map(|f| f.as_fd()));
+    let mut ask =
+        |r: Value, fd: Option<&OwnedFd>| c.call(&serde_json::from_value::<Request>(r).unwrap(), fd.map(|f| f.as_fd()));
 
     let (info, _) = ask(json!({"cmd": "info"}), None).unwrap();
     assert_eq!((&info["gateway"], &info["protocol"]), (&json!("192.168.5.2"), &json!(1)));
@@ -409,12 +478,19 @@ fn takes_commands_on_a_socket() {
     assert_eq!(ask(json!({"cmd": "dns_list"}), None).unwrap().0, json!({"x.internal": "1.2.3.4"}));
     ask(json!({"cmd": "dns_remove", "name": "X.internal"}), None).unwrap();
     // Without what it needs.
-    assert!(ask(json!({"cmd": "vm_add", "name": "b", "link": "stream"}), None).unwrap_err().contains("path or a socket"));
+    assert!(
+        ask(json!({"cmd": "vm_add", "name": "b", "link": "stream"}), None).unwrap_err().contains("path or a socket")
+    );
     ask(json!({"cmd": "vm_remove", "vm": "a"}), None).unwrap();
     assert_eq!(ask(json!({"cmd": "vm_list"}), None).unwrap().0, json!([]));
     guest.join().unwrap();
 
-    for (bad, why) in [("{", "bad request"), (r#"{"cmd":"boil"}"#, "boil"), (r#"{"cmd":"vm_remove","vm":"a","now":1}"#, "now"), (r#"{"cmd":"vm_add","mac":"x"}"#, "bad MAC")] {
+    for (bad, why) in [
+        ("{", "bad request"),
+        (r#"{"cmd":"boil"}"#, "boil"),
+        (r#"{"cmd":"vm_remove","vm":"a","now":1}"#, "now"),
+        (r#"{"cmd":"vm_add","mac":"x"}"#, "bad MAC"),
+    ] {
         let e = c.call_text(bad, None).unwrap();
         assert!(e.starts_with("{\"error\"") && e.contains(why), "{bad}: {e}");
     }
@@ -426,7 +502,8 @@ fn removes_a_vm_whose_hypervisor_comes_only_once() {
     let net = Network::start(Options::default()).unwrap();
     let paths = [temp("once.sock"), temp("again.sock")];
     for (p, once) in paths.iter().zip([true, false]) {
-        net.add_vm(NewVm { link: Link::Stream, path: Some(p.to_str().unwrap().into()), once, ..NewVm::default() }).unwrap();
+        net.add_vm(NewVm { link: Link::Stream, path: Some(p.to_str().unwrap().into()), once, ..NewVm::default() })
+            .unwrap();
     }
     for p in &paths {
         drop(UnixStream::connect(p).unwrap());

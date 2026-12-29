@@ -21,7 +21,13 @@ fn any_size(s: &UdpSocket) {
     let size: libc::c_int = 256 << 10;
     #[cfg(target_vendor = "apple")]
     unsafe {
-        libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(s), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const size).cast(), 4)
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(s),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            4,
+        )
     };
     let _ = (s, size);
 }
@@ -287,12 +293,16 @@ fn main() {
         Some("server") => serve(&arg(2, "0.0.0.0:7000")),
         Some("rr") if a.len() > 2 => rr(&a[2], arg(3, "20000").parse().unwrap(), arg(4, "64").parse().unwrap()),
         Some("crr") if a.len() > 2 => crr(&a[2], arg(3, "5").parse().unwrap()),
-        Some(d @ ("up" | "down")) if a.len() > 2 => throughput(&a[2], d == "up", arg(3, "5").parse().unwrap(), arg(4, "1").parse().unwrap()),
+        Some(d @ ("up" | "down")) if a.len() > 2 => {
+            throughput(&a[2], d == "up", arg(3, "5").parse().unwrap(), arg(4, "1").parse().unwrap())
+        }
         Some("verify") if a.len() > 2 => verify(&a[2], arg(3, "32").parse().unwrap(), arg(4, "1").parse().unwrap()),
         Some("udp") if a.len() > 3 => udp(&a[2], &a[3..].iter().map(|n| n.parse().unwrap()).collect::<Vec<_>>()),
         Some("many") if a.len() > 3 => many(&a[2], a[3].parse().unwrap()),
         _ => {
-            eprintln!("usage: nbench server ADDR | rr ADDR [COUNT] [SIZE] | crr ADDR [SECS] | up|down|verify ADDR [SECS|MB] [N] | udp ADDR SIZE... | many ADDR N");
+            eprintln!(
+                "usage: nbench server ADDR | rr ADDR [COUNT] [SIZE] | crr ADDR [SECS] | up|down|verify ADDR [SECS|MB] [N] | udp ADDR SIZE... | many ADDR N"
+            );
             exit(2)
         }
     }

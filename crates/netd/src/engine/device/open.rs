@@ -101,7 +101,10 @@ impl Dev {
     /// Connects a socket of the host to a port of the guest.
     fn open_to_guest(&mut self, fd: OwnedFd, gport: To, opened: Option<SyncSender<()>>) {
         // Spread over the queue pairs that the guest uses.
-        let to = (1..=MAX_PAIRS).map(|i| (self.last_pair + i) % MAX_PAIRS).find(|&p| self.port.pairs[p].active()).unwrap_or(self.pair);
+        let to = (1..=MAX_PAIRS)
+            .map(|i| (self.last_pair + i) % MAX_PAIRS)
+            .find(|&p| self.port.pairs[p].active())
+            .unwrap_or(self.pair);
         self.last_pair = to;
         let mac = self.port.guest.lock().unwrap().0;
         // Closed if it has no such address yet.
@@ -154,7 +157,10 @@ impl Dev {
         };
         loop {
             self.next_port = self.next_port.wrapping_add(1);
-            let flow = Flow { guest: Endpoint { ip, port: gport.port }, remote: Endpoint { ip: us, port: 0x8000 | self.next_port } };
+            let flow = Flow {
+                guest: Endpoint { ip, port: gport.port },
+                remote: Endpoint { ip: us, port: 0x8000 | self.next_port },
+            };
             if self.port.owner(&(proto, flow), to, true).is_none() {
                 return Some(flow);
             }
@@ -167,7 +173,13 @@ impl Dev {
     pub fn target(&self, Endpoint { ip, port }: Endpoint, proto: Option<Proto>) -> Option<SocketAddr> {
         let is_dns = self.is_dns(ip) && port == dns::PORT;
         let host = ip == self.lease.gateway || self.aliases.contains(&ip);
-        let kind = if is_dns { Kind::Dns } else if host { Kind::Host } else { Kind::Other };
+        let kind = if is_dns {
+            Kind::Dns
+        } else if host {
+            Kind::Host
+        } else {
+            Kind::Other
+        };
         if !self.allowed(&Dest { ip, port: proto.map(|p| (p, port)), kind }) {
             return None;
         }
@@ -178,21 +190,36 @@ impl Dev {
             return self.loopback.then(|| SocketAddr::new(loopback(&ip), port));
         }
         let bad = match ip {
-            IpAddr::V4(ip) => ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.octets()[0] == 0 || self.net.owns_ip(ip),
+            IpAddr::V4(ip) => {
+                ip.is_loopback()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                    || ip.octets()[0] == 0
+                    || self.net.owns_ip(ip)
+            }
             // The unspecified one, loopback, and IPv4 in disguise begin with
             // 80 zeros.
-            IpAddr::V6(ip) => ip.is_multicast() || ip.is_unicast_link_local() || ip.octets()[..10] == [0; 10] || self.net6.is_none_or(|n| n.contains(&ip)),
+            IpAddr::V6(ip) => {
+                ip.is_multicast()
+                    || ip.is_unicast_link_local()
+                    || ip.octets()[..10] == [0; 10]
+                    || self.net6.is_none_or(|n| n.contains(&ip))
+            }
         };
         (!bad).then(|| SocketAddr::new(ip, port))
     }
 
     fn allowed(&self, d: &Dest) -> bool {
-        rules::decide(&self.port.rules.read().unwrap(), d).or_else(|| rules::decide(&self.net.rules.read().unwrap(), d)).unwrap_or(true)
+        rules::decide(&self.port.rules.read().unwrap(), d)
+            .or_else(|| rules::decide(&self.net.rules.read().unwrap(), d))
+            .unwrap_or(true)
     }
 
     pub fn open(&mut self, flow: Flow, s: &tcp::Header) {
         let conn = match self.target(flow.remote, Some(Proto::Tcp)) {
-            Some(dst) if self.tcp.len() < MAX_TCP => connect_nb(dst).inspect(|(fd, _)| set_buffers(fd.as_raw_fd(), dst.ip())),
+            Some(dst) if self.tcp.len() < MAX_TCP => {
+                connect_nb(dst).inspect(|(fd, _)| set_buffers(fd.as_raw_fd(), dst.ip()))
+            }
             _ => Err(io::ErrorKind::ConnectionRefused.into()),
         };
         let Ok((fd, in_progress)) = conn else {
@@ -226,13 +253,21 @@ impl Dev {
         if s.flags.has(RST) {
             return;
         }
-        let (seq, ack, flags) = if s.flags.has(ACK) { (s.ack, Seq(0), RST) } else { (Seq(0), (s.seq + len), RST | ACK) };
+        let (seq, ack, flags) =
+            if s.flags.has(ACK) { (s.ack, Seq(0), RST) } else { (Seq(0), (s.seq + len), RST | ACK) };
         self.queue_reset(flow, seq, ack, flags);
     }
 
     fn queue_reset(&mut self, flow: Flow, seq: Seq, ack: Seq, flags: Flags) {
         let mut b = vec![0u8; ETH + ip::len(&flow.guest.ip) + TCP];
-        let at = ip::write(&mut b, Macs { to: self.guest_mac, from: OUR_MAC }, flow.remote.ip, flow.guest.ip, Protocol::TCP, TCP);
+        let at = ip::write(
+            &mut b,
+            Macs { to: self.guest_mac, from: OUR_MAC },
+            flow.remote.ip,
+            flow.guest.ip,
+            Protocol::TCP,
+            TCP,
+        );
         let t = &mut b[at..];
         tcp::Header { sport: flow.remote.port, dport: flow.guest.port, seq, ack, flags, ..Default::default() }.write(t);
         let c = Sum::pseudo(flow.remote.ip, flow.guest.ip, Protocol::TCP, TCP).with(t).checksum();

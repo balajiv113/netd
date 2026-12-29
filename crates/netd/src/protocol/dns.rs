@@ -90,7 +90,12 @@ impl<'a> Query<'a> {
         let end = at + 4;
         // Queries have no other records before it.
         let more = &message[end..];
-        let edns = (be16(message, 6) == 0 && be16(message, 8) == 0 && more.len() >= 11 && more[0] == 0 && be16(more, 1) == OPT).then(|| be16(more, 3).into());
+        let edns = (be16(message, 6) == 0
+            && be16(message, 8) == 0
+            && more.len() >= 11
+            && more[0] == 0
+            && be16(more, 1) == OPT)
+            .then(|| be16(more, 3).into());
         Some(Query { message, end, kind: be16(message, at), edns })
     }
 
@@ -115,7 +120,20 @@ impl<'a> Query<'a> {
     pub fn answer(&self, authoritative: bool, outcome: Outcome, records: &[Record], room: usize) -> Vec<u8> {
         let q = self.message;
         // With the client's wish for recursion, which there is.
-        let mut r = vec![q[0], q[1], 0x80 | u8::from(authoritative) << 2 | q[2] & 1, 0x80 | outcome as u8, 0, 1, 0, 0, 0, 0, 0, self.edns.is_some().into()];
+        let mut r = vec![
+            q[0],
+            q[1],
+            0x80 | u8::from(authoritative) << 2 | q[2] & 1,
+            0x80 | outcome as u8,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            self.edns.is_some().into(),
+        ];
         r.extend_from_slice(&q[12..self.end]);
         let start = r.len();
         for (n, record) in records.iter().enumerate() {
@@ -249,7 +267,10 @@ mod tests {
         assert!(reply(&query("other.internal", 1), find).is_none());
         let q = query("six", 28);
         let r = reply(&q, |_| Some(vec![Ipv6Addr::LOCALHOST.into()])).unwrap();
-        assert_eq!((r[7], &r[q.len()..q.len() + 12], &r[q.len() + 12..]), (1, &[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 5, 0, 16][..], &Ipv6Addr::LOCALHOST.octets()[..]));
+        assert_eq!(
+            (r[7], &r[q.len()..q.len() + 12], &r[q.len() + 12..]),
+            (1, &[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 5, 0, 16][..], &Ipv6Addr::LOCALHOST.octets()[..])
+        );
         for n in 0..q.len() {
             assert!(reply(&q[..n], |_| Some(vec![Ipv4Addr::LOCALHOST.into()])).is_none(), "{n}");
         }
@@ -266,7 +287,10 @@ mod tests {
         assert_eq!((small.host().unwrap().as_str(), small.kind, small.room()), ("www.x", A, 512));
         let r = small.answer(false, Outcome::Fine, &[alias, at(1)], 512);
         assert_eq!((&r[2..12], &r[12..q.len()]), (&[0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0][..], &q[12..]));
-        assert_eq!(r[q.len()..], *b"\xc0\x0c\0\x05\0\x01\0\0\x01\x2c\0\x03\x01y\0\x01y\0\0\x01\0\x01\0\0\0\x01\0\x04\x0a\0\0\x01");
+        assert_eq!(
+            r[q.len()..],
+            *b"\xc0\x0c\0\x05\0\x01\0\0\x01\x2c\0\x03\x01y\0\x01y\0\0\x01\0\x01\0\0\0\x01\0\x04\x0a\0\0\x01"
+        );
         // Too much: nothing but the wish for TCP.
         let many: Vec<_> = (0..100).map(at).collect();
         let r = small.answer(false, Outcome::Fine, &many, small.room());
@@ -285,7 +309,11 @@ mod tests {
 
     #[test]
     fn names_as_text() {
-        for (name, text) in [(&b"\0"[..], "."), (b"\x03www\x01x\0", "www.x."), (b"\x04a.\\ \x02\xc3\xa4\0", "a\\.\\\\\\032.\\195\\164.")] {
+        for (name, text) in [
+            (&b"\0"[..], "."),
+            (b"\x03www\x01x\0", "www.x."),
+            (b"\x04a.\\ \x02\xc3\xa4\0", "a\\.\\\\\\032.\\195\\164."),
+        ] {
             assert_eq!(to_text(name), text);
             assert_eq!(from_text(text.as_bytes()).as_deref(), Some(name));
         }

@@ -30,9 +30,9 @@ mod system;
 
 use std::ffi::{CStr, c_char, c_void};
 
+use crate::vm::virtio::Features;
 use device::Device;
 use framework::{Framework, Ops};
-use crate::vm::virtio::Features;
 
 /// What the device has to offer; `Features::PACKED` is the framework's.
 const OFFERED: Features = Features::OFFLOADS.and(Features::MTU).and(Features::MAC).and(Features::STATUS);
@@ -79,7 +79,12 @@ pub unsafe extern "C" fn netd_vz_device_attach(device: *mut c_void, path: *const
 /// # Safety
 /// `path` must be a C string, and `ops` valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn netd_vz_card_new(path: *const c_char, ops: *const Ops, ctx: *mut c_void, queue: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn netd_vz_card_new(
+    path: *const c_char,
+    ops: *const Ops,
+    ctx: *mut c_void,
+    queue: *mut c_void,
+) -> *mut c_void {
     unsafe { Device::new(CStr::from_ptr(path), Framework::new(*ops, ctx), queue) }.as_ptr()
 }
 

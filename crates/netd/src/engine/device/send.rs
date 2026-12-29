@@ -58,7 +58,8 @@ impl Dev {
     /// Services all marked connections. With `idle`, asks for kicks if RX
     /// buffers are missing and returns true if some have appeared since.
     pub fn service_all(&mut self, rx: &Mutex<Vring>, txq: &mut Virtqueue, idle: bool) -> bool {
-        let nothing = self.work.is_empty() && self.starved.is_empty() && self.frames.is_empty() && self.orphans.is_empty();
+        let nothing =
+            self.work.is_empty() && self.starved.is_empty() && self.frames.is_empty() && self.orphans.is_empty();
         if nothing {
             self.signal_tx(txq, idle);
             return false;
@@ -127,7 +128,8 @@ impl Dev {
                 continue;
             }
             // From the back: the front is next in line here.
-            let ready = |c: &Tcp| c.writable && !c.writing && c.txq_bytes >= self.offload && c.state != State::Connecting;
+            let ready =
+                |c: &Tcp| c.writable && !c.writing && c.txq_bytes >= self.offload && c.state != State::Connecting;
             let Some(&tok) = waiting.iter().rev().find(|t| self.tcp.get(t).is_some_and(ready)) else { return };
             if i == self.writers.len() {
                 match Writer::new(self.lent) {
@@ -187,7 +189,9 @@ impl Dev {
             return;
         }
         if c.state != State::SynSent
-            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats).and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk, &mut self.spare)).is_err()
+            && c.flush(self.tx_batch, &mut self.iov, done, &mut self.stats)
+                .and_then(|()| c.sync_socket(idle, self.peek_off, self.discard, &mut self.junk, &mut self.spare))
+                .is_err()
         {
             self.abort(tok, true);
             return;
@@ -328,7 +332,17 @@ impl Dev {
         // Rounded up: rounding down would take back part of the offered window.
         let wnd = (c.window().div_ceil(1 << scale)).min(65535);
         let ack = if o.flags.has(ACK) { c.rcv_nxt } else { Seq(0) };
-        tcp::Header { sport: c.flow.remote.port, dport: c.flow.guest.port, seq: o.seq, ack, hlen: TCP + opts.len(), flags: o.flags, wnd: wnd as u16, ..Default::default() }.write(t);
+        tcp::Header {
+            sport: c.flow.remote.port,
+            dport: c.flow.guest.port,
+            seq: o.seq,
+            ack,
+            hlen: TCP + opts.len(),
+            flags: o.flags,
+            wnd: wnd as u16,
+            ..Default::default()
+        }
+        .write(t);
         t[TCP..TCP + opts.len()].copy_from_slice(opts);
         if o.flags.has(ACK) {
             c.acked = c.rcv_nxt;

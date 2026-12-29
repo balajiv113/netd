@@ -3,8 +3,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use crate::network::{self, Link, Network, NewVm, Options, Proto, Rule, Subnet, Subnet6};
 use crate::control;
+use crate::network::{self, Link, Network, NewVm, Options, Proto, Rule, Subnet, Subnet6};
 use crate::system::cpu;
 
 pub const USAGE: &str = "usage: netd [run] [options]
@@ -93,7 +93,9 @@ pub fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Resu
             "--vhost-user-net" => c.guests.push((Link::VhostUser, v)),
             "--net-stream" => c.guests.push((Link::Stream, v)),
             // Elsewhere the end of such a peer goes unnoticed.
-            "--net-dgram" | "--net-vz" if !cfg!(target_os = "macos") => return Err(format!("{a} is only supported on macOS")),
+            "--net-dgram" | "--net-vz" if !cfg!(target_os = "macos") => {
+                return Err(format!("{a} is only supported on macOS"));
+            }
             "--net-dgram" => c.guests.push((Link::Dgram, v)),
             "--net-vz" => c.guests.push((Link::Vz, v)),
             "--dns" => c.dns = Some(parse(&v, "DNS server")?),
@@ -191,7 +193,10 @@ mod tests {
     fn forwards_name_a_port_and_maybe_a_guest() {
         let p = |s| parse_forward(s).unwrap();
         assert_eq!(p("127.0.0.1:1=80"), ((Proto::Tcp, "127.0.0.1:1".parse().unwrap()), None, 80));
-        assert_eq!(p("[::1]:1/udp=[fd00::5]:80"), ((Proto::Udp, "[::1]:1".parse().unwrap()), Some("fd00::5".parse().unwrap()), 80));
+        assert_eq!(
+            p("[::1]:1/udp=[fd00::5]:80"),
+            ((Proto::Udp, "[::1]:1".parse().unwrap()), Some("fd00::5".parse().unwrap()), 80)
+        );
         for bad in ["127.0.0.1:1", "127.0.0.1:1=x", "127.0.0.1:1=vm:80", "=80"] {
             assert!(parse_forward(bad).is_err(), "{bad}");
         }

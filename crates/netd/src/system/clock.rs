@@ -47,7 +47,8 @@ unsafe fn find(base: usize) -> Option<usize> {
     // SAFETY: laid out as the ELF format says.
     unsafe {
         let h = &*(base as *const libc::Elf64_Ehdr);
-        let headers = std::slice::from_raw_parts((base + h.e_phoff as usize) as *const libc::Elf64_Phdr, h.e_phnum.into());
+        let headers =
+            std::slice::from_raw_parts((base + h.e_phoff as usize) as *const libc::Elf64_Phdr, h.e_phnum.into());
         let load = headers.iter().find(|p| p.p_type == libc::PT_LOAD)?;
         let shift = base.wrapping_add(load.p_offset as usize).wrapping_sub(load.p_vaddr as usize);
         let at = |v: u64| shift.wrapping_add(v as usize);

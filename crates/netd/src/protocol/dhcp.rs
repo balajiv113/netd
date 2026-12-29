@@ -101,7 +101,12 @@ pub fn reply(q: &[u8], us: Mac, l: &Lease) -> Option<Vec<u8>> {
     r.push(255);
     r.resize(r.len().max(300), 0);
     let to = Mac(q[28..34].try_into().unwrap());
-    Some(udp::frame(Macs { to, from: us }, Endpoint::new(l.gateway, SERVER), Endpoint::new(Ipv4Addr::BROADCAST, CLIENT), &r))
+    Some(udp::frame(
+        Macs { to, from: us },
+        Endpoint::new(l.gateway, SERVER),
+        Endpoint::new(Ipv4Addr::BROADCAST, CLIENT),
+        &r,
+    ))
 }
 
 /// Answers a DHCPv6 client `to` with the address `ip`, and tells whether it has
@@ -186,7 +191,10 @@ pub fn reply6(q: &[u8], to: (Mac, Ipv6Addr), us: Mac, ip: Ipv6Addr, dns: Ipv6Add
         _ => return None,
     }
     opt(23, &dns.octets());
-    Some((udp::frame(Macs { to: to.0, from: us }, Endpoint::new(Net6::ROUTER, SERVER6), Endpoint::new(to.1, CLIENT6), &r), bound))
+    Some((
+        udp::frame(Macs { to: to.0, from: us }, Endpoint::new(Net6::ROUTER, SERVER6), Endpoint::new(to.1, CLIENT6), &r),
+        bound,
+    ))
 }
 
 #[cfg(test)]
