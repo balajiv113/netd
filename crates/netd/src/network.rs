@@ -27,6 +27,7 @@ use crate::engine::{self, Attached, Listener, Names, Source, Switch, To};
 pub use crate::engine::{Proto, Rule};
 pub use crate::protocol::ethernet::Mac;
 use crate::protocol::ip::Net6;
+use crate::saved::{self, SavedRules};
 use crate::system::cpu;
 pub use crate::vm::Link;
 
@@ -298,6 +299,8 @@ struct Inner {
     names: Arc<Names>,
     _resolver: engine::Resolver,
     guests: Mutex<Guests>,
+    /// To be locked after `guests`.
+    saved: Mutex<Option<SavedRules>>,
 }
 
 #[derive(Default)]
@@ -398,12 +401,7 @@ impl Network {
         aliases.extend(o.subnet6.map(|s| IpAddr::from(s.gateway())));
         let mut guests = Guests::default();
         if let Some(path) = &o.leases {
-            let read = match std::fs::read(path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            };
-            guests.reserved = serde_json::from_slice(&read).map_err(|e| format!("{}: {e}", path.display()))?;
+            guests.reserved = saved::read(path)?;
         }
         let names = Arc::new(Names::new(
             [Some(gateway.into()), o.subnet6.map(|s| s.gateway().into())].into_iter().flatten().collect(),
@@ -432,6 +430,7 @@ impl Network {
             names,
             _resolver: resolver,
             guests: Mutex::new(guests),
+            saved: Mutex::default(),
         })))
     }
 
@@ -493,10 +492,16 @@ impl Network {
         let gone = move || {
             if let Some(i) = inner.upgrade() {
                 let mut guests = i.guests.lock().unwrap();
-                guests.list.retain(|g| g.id != id);
-                guests.tell(&i.names);
+                // Unless it was removed, and may have a successor.
+                if let Some(at) = guests.list.iter().position(|g| g.id == id) {
+                    i.forget_rules(&guests.list.remove(at).name);
+                    guests.tell(&i.names);
+                }
             }
         };
+        if let Some(s) = &mut *self.0.saved.lock().unwrap() {
+            new.rules = s.start(&new.name, new.rules);
+        }
         // Its end waits for the lock on the guests.
         let served = self.0.switch.attach(new.link, source, ip, new.rules, gone).map_err(|e| match &new.path {
             Some(p) => format!("{p}: {e}"),
@@ -523,19 +528,20 @@ impl Network {
         {
             guests.reserved.retain(|_, r| *r != m);
             guests.reserved.insert(ip, m);
-            self.save(&guests);
+            if let Some(path) = &self.0.leases {
+                saved::write(path, &guests.reserved);
+            }
         }
         Ok(vm)
     }
 
-    fn save(&self, guests: &Guests) {
-        let Some(path) = &self.0.leases else { return };
-        let mut new = path.clone().into_os_string();
-        new.push(".new");
-        let text = serde_json::to_string_pretty(&guests.reserved).expect("addresses");
-        if let Err(e) = std::fs::write(&new, text + "\n").and_then(|()| std::fs::rename(&new, path)) {
-            eprintln!("netd: {}: {e}", path.display());
-        }
+    /// Has rules that change while the network runs saved in a file, and uses those
+    /// that are there. To be called before there are guests.
+    pub(crate) fn keep_rules(&self, path: PathBuf) -> Result<(), String> {
+        let mut saved = SavedRules::open(path)?;
+        self.0.switch.set_rules(saved.start(saved::ALL, self.0.switch.rules()));
+        *self.0.saved.lock().unwrap() = Some(saved);
+        Ok(())
     }
 
     /// Removes a guest, by name or address: its connections and port forwards
@@ -551,6 +557,7 @@ impl Network {
             let id = guests.find(vm)?.id;
             let i = guests.list.iter().position(|g| g.id == id).unwrap();
             let entry = guests.list.remove(i);
+            self.0.forget_rules(&entry.name);
             guests.tell(&self.0.names);
             entry
         };
@@ -620,8 +627,13 @@ impl Network {
     /// Decides what guests may open from now on, all or one of them, whose rules
     /// go before those for all. Connections that were made stay.
     pub fn set_rules(&self, vm: Option<&str>, rules: Vec<Rule>) -> Result<(), String> {
-        match vm {
-            Some(vm) => self.served(vm)?.1.set_rules(rules),
+        let guest = vm.map(|vm| self.served(vm)).transpose()?;
+        let mut saved = self.0.saved.lock().unwrap();
+        if let Some(s) = &mut *saved {
+            s.change(guest.as_ref().map_or(saved::ALL, |(name, _)| name), rules.clone());
+        }
+        match guest {
+            Some((_, served)) => served.set_rules(rules),
             None => self.0.switch.set_rules(rules),
         }
         Ok(())
@@ -698,6 +710,14 @@ impl Network {
 
 fn plain(name: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+impl Inner {
+    fn forget_rules(&self, vm: &str) {
+        if let Some(s) = &mut *self.saved.lock().unwrap() {
+            s.forget(vm);
+        }
+    }
 }
 
 impl Drop for Inner {

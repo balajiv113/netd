@@ -30,7 +30,7 @@ silicon, with Linux guests from kernel 5.0 on. netd shares the VM's memory. macO
 **Step 1.** Add the library. netd comes with it; vz needs Xcode's command line tools.
 
 ```sh
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.4
+go get github.com/balajiv113/netd/go@v0.1.0-beta.1
 ```
 
 **Step 2.** Start a network, once for all VMs.
@@ -183,7 +183,7 @@ netd vm add web --path /tmp/web.sock --link dgram
 | krunkit, macOS | `dgram` | `--device virtio-net,type=unixgram,path=/tmp/web.sock,mac=...,offloading=on,vfkitMagic=on` |
 | QEMU without shared memory | `stream` | `-netdev stream,id=n0,addr.type=unix,addr.path=/tmp/web.sock` |
 
-krunkit without `offloading=on` needs `netd --mtu 1500` (newer than 0.1.0-alpha.4): its network stops at the first larger packet.
+krunkit without `offloading=on` needs `netd --mtu 1500`: its network stops at the first larger packet.
 
 vfkit always uses an MTU of 1500, which limits its speed. Your own program can use 65535:
 
@@ -200,7 +200,7 @@ In Go: `n.AddVM(netd.VM{Name: "web", Link: netd.Dgram})`, whose result has the s
 
 ### If netd is to be restarted under running VMs
 
-Start netd with fixed sockets, and give QEMU 9.2 or later `reconnect-ms`. VMs are back about
+Start netd with fixed sockets and `--leases FILE`, which also [keeps rules](network.md#rules-what-vms-may-reach), and give QEMU 9.2 or later `reconnect-ms`. VMs are back about
 a second after netd is; connections from before are reset or time out.
 
 ```sh
@@ -236,7 +236,7 @@ take 0.3 ms, and 6.8 ms with `user-v2`.
 git clone https://github.com/lima-vm/lima && cd lima
 git checkout ce60afa      # what the patch was made for
 curl -L https://raw.githubusercontent.com/balajiv113/netd/main/docs/lima-user-v2.patch | git apply
-go get github.com/balajiv113/netd/go@v0.1.0-alpha.4
+go get github.com/balajiv113/netd/go@v0.1.0-beta.1
 make
 ```
 

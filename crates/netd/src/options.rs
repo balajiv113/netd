@@ -37,7 +37,8 @@ pub const USAGE: &str = "usage: netd [run] [options]
                            and guests begin at 15
   --subnet6 CIDR|none      their IPv6 network, of 64 bits (default fd6e:6574:6400::/64); guests get addresses
                            from router advertisements
-  --leases FILE            keep the IP addresses of guests that are added with a MAC address in FILE
+  --leases FILE            keep the IP addresses of guests that are added with a MAC address in FILE,
+                           and rules that change while netd runs in FILE.rules, for when it starts again
   --mtu BYTES              largest packet that guests are told to use, 1280 to 65520 (default 65520).
                            Some network cards need 1500, like that of krunkit without offloading
   --dns-name NAME=IP       answer DNS queries for NAME (repeatable)
@@ -56,6 +57,8 @@ pub struct Config {
     subnet: Option<Subnet>,
     subnet6: Option<Option<Subnet6>>,
     leases: Option<String>,
+    /// Not for a program that starts netd for itself: it sets its rules again.
+    keep_rules: bool,
     mtu: Option<u16>,
     names: Vec<(String, IpAddr)>,
     no_host_access: bool,
@@ -127,6 +130,7 @@ pub fn parse_args(mut args: impl Iterator<Item = String>, library: bool) -> Resu
     if !library && c.guests.is_empty() && c.control.is_none() && c.control_fd.is_none() {
         return Err("there is no guest, and without --control none can come".into());
     }
+    c.keep_rules = !library && c.control.is_some() && c.control_fd.is_none();
     Ok(c)
 }
 
@@ -155,6 +159,9 @@ impl Config {
             mtu: self.mtu.unwrap_or(default.mtu),
             busy_poll: self.busy_poll.unwrap_or(default.busy_poll),
         })?;
+        if let (true, Some(leases)) = (self.keep_rules, &self.leases) {
+            net.keep_rules(format!("{leases}.rules").into())?;
+        }
         if let (false, Some(flags)) = (self.guests.is_empty(), cpu::qemu_flags()) {
             eprintln!("netd: this processor needs QEMU with -cpu host{flags} for fast uploads");
         }

@@ -1,6 +1,10 @@
 # Changes
 
-## Unreleased
+## 0.1.0-beta.1
+
+```sh
+go get github.com/balajiv113/netd/go@v0.1.0-beta.1
+```
 
 * Fixed: uploads to the host from a macOS VM, or any other behind a socket (`dgram`), could
   slow to a crawl after a burst of lost packets. netd keeps what arrives after the gap now, and
@@ -11,6 +15,17 @@
   krunkit's without offloading. The default stays 65520.
 * Fixed: the name of a VM did not lead to its IPv6 address if that was set by hand without duplicate
   address detection, as in Apple's `container`, or after a restart of netd. netd asks the VM for it now.
+* Fixed: rules changed with `netd rule set` were lost if netd crashed. With `--leases FILE`, a netd that starts again
+  uses them again.
+
+**Known limits**
+
+* vfkit's MTU of 1500 limits it to about 10 Gbit/s. netd's fast device for vz is for Linux guests only.
+* A name that does not exist looks like one without an address on macOS hosts.
+* Windows hosts are not supported. For Lima there is a patch to try, not an integration.
+* The programs for macOS are not notarized. A browser marks its downloads, and macOS then refuses to
+  start them until `xattr -d com.apple.quarantine netd`.
+* Rules take addresses, not names of websites, and do not end connections that are open.
 
 ## 0.1.0-alpha.4
 

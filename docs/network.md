@@ -17,8 +17,7 @@ forwards from the host, reach it at both.
   that works just as well. `netd vm list`, or `IP6` in what `n.VMs()` returns, has the one
   that a VM really uses, as soon as its network is up.
 * `--subnet` and `--subnet6` pick other networks; `--subnet6 none` does without IPv6.
-* VMs are told to use packets of up to 65520 bytes, which is faster. `--mtu 1500`, newer
-  than 0.1.0-alpha.4, is for network cards that cannot take that; see [other hypervisors](setup.md).
+* VMs are told to use packets of up to 65520 bytes, which is faster. `--mtu 1500` is for network cards that cannot take that; see [other hypervisors](setup.md).
 * A VM may also set its addresses itself, without DHCP: add it with `--ip`, and give it that IPv4
   address, 192.168.5.2 as the gateway and 192.168.5.3 as the DNS server.
 * In Go: `Subnet`, `Subnet6`, `Leases` and `MTU` of `netd.Options`.
@@ -79,6 +78,10 @@ In Go: `Rules` of `netd.Options` and `netd.VM`, `n.SetRules(...)` and `n.SetVMRu
 * A denied TCP connection is refused at once, a DNS query too; other UDP packets and pings get no answer.
 * Rules are for what a VM opens. Forwards into it still work, and so do connections that were open before a
   change.
+* After a crash, netd starts with the rules on its command line, and VMs with those they are added with. With
+  `--leases FILE`, a netd with `--control` also saves what `netd rule set` changed, in `FILE.rules`, and uses it
+  again. If the command line has other rules by then, those count. Removing a VM removes its saved rules. A Go program
+  whose netd it has started itself has to set them again.
 * VMs of one network always reach each other, and could pass something on. Put a VM that must not into a network
   of its own, with another netd.
 * Names are not possible in rules, only addresses.

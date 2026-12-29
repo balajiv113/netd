@@ -516,3 +516,41 @@ fn removes_a_vm_whose_hypervisor_comes_only_once() {
     assert_eq!(net.vms().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["vm2"]);
     assert!(!paths[0].exists() && paths[1].exists());
 }
+
+#[test]
+fn changed_rules_outlive_a_crash() {
+    let file = temp("rules");
+    let r = |l: &[&str]| l.iter().map(|r| r.parse().unwrap()).collect::<Vec<crate::Rule>>();
+    // A netd with one rule and a guest with another.
+    let start = |all: &[&str], web: &[&str]| {
+        let net = Network::start(Options { rules: r(all), ..Options::default() }).unwrap();
+        net.keep_rules(file.clone()).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let socket = Some(OwnedFd::from(ours));
+        net.add_vm(NewVm { link: Link::Stream, socket, rules: r(web), ..NewVm::named("web") }).unwrap();
+        (net, theirs)
+    };
+    let (net, _hypervisor) = start(&["deny host"], &[]);
+    net.set_rules(None, r(&["deny all"])).unwrap();
+    net.set_rules(Some("web"), r(&["allow dns", "deny all"])).unwrap();
+    // The end of a network is like its crash: nobody has removed the guest.
+    drop(net);
+    let (net, _hypervisor) = start(&["deny host"], &[]);
+    assert_eq!(net.rules(None).unwrap(), r(&["deny all"]));
+    assert_eq!(net.rules(Some("web")).unwrap(), r(&["allow dns", "deny all"]));
+    drop(net);
+    // Who starts it with other rules means those.
+    let (net, _hypervisor) = start(&["allow host"], &["deny dns"]);
+    assert_eq!(net.rules(None).unwrap(), r(&["allow host"]));
+    assert_eq!(net.rules(Some("web")).unwrap(), r(&["deny dns"]));
+    // A guest that was removed leaves nothing for the next one of that name.
+    net.set_rules(Some("web"), r(&["deny all"])).unwrap();
+    net.remove_vm("web").unwrap();
+    drop(net);
+    let (net, _hypervisor) = start(&["allow host"], &["deny dns"]);
+    assert_eq!(net.rules(Some("web")).unwrap(), r(&["deny dns"]));
+    drop(net);
+    std::fs::write(&file, "{").unwrap();
+    assert!(Network::start(Options::default()).unwrap().keep_rules(file.clone()).is_err());
+    std::fs::remove_file(&file).unwrap();
+}
