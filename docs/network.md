@@ -32,7 +32,9 @@ forwards from the host, reach it at both.
 
 `--leases FILE` (`Leases` in Go) is a JSON file with the IPv4 and MAC address of each VM. IPv6
 needs no entry of its own, as that address follows from the IPv4 one. Without the file,
-netd remembers them only while it runs. To pick an address yourself, use `--ip` of
+netd remembers them only while it runs. One file is for
+one network with all its VMs: a second netd needs another. A program can also do without it, and give each VM its
+address and rules itself. To pick an address yourself, use `--ip` of
 `netd vm add` and `netd vm exec`, or `IP` in Go.
 
 ## Who reaches whom
