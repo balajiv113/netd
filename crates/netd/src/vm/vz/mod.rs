@@ -37,6 +37,13 @@ use framework::{Framework, Ops};
 /// What the device has to offer; `Features::PACKED` is the framework's.
 const OFFERED: Features = Features::OFFLOADS.and(Features::MTU).and(Features::MAC).and(Features::STATUS);
 
+/// If a packet may take several buffers, the guest has many small ones: best for
+/// `guest`, which fills them itself. Otherwise each is as large as a packet, of
+/// which the framework's functions need far fewer calls.
+fn offered(search: bool) -> Features {
+    if search { OFFERED } else { Features(OFFERED.0 & !Features::MERGE.0) }
+}
+
 /// Changes when a function here does.
 const ABI: u32 = 4;
 
@@ -47,7 +54,7 @@ pub extern "C" fn netd_vz_abi() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn netd_vz_device_features() -> u32 {
-    OFFERED.0 as u32
+    offered(guest::is_on()).0 as u32
 }
 
 /// See include/netd.h.
@@ -124,4 +131,16 @@ pub unsafe extern "C" fn netd_vz_card_notified(device: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn netd_vz_card_resumed(device: *mut c_void) {
     unsafe { Device::from_ptr(device) }.turn_soon();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_search_needs_small_buffers() {
+        assert_eq!(offered(true), OFFERED);
+        assert!(offered(true).has(Features::MERGE) && !offered(false).has(Features::MERGE));
+        assert_eq!(offered(false).and(Features::MERGE), OFFERED);
+    }
 }

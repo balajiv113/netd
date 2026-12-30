@@ -275,9 +275,10 @@ impl Device {
         let res = if c.expect == Expect::Ready { c.work(sleep) } else { Ok(false) };
         let look = res.is_ok() && sleep && c.wants_look();
         if let Err(Broken(what)) = &res {
-            warn(&format!("{what}; the guest's network stops"));
-            c.up = None;
+            warn(&format!("{what}; the guest's network goes on, slower, without the connections it had"));
             c.disconnect();
+            (c.rx, c.tx) = (Rx::NotFound, Tx::NotFound);
+            self.retry();
         }
         let notified = unsafe {
             (*self.0).turning.set(false);

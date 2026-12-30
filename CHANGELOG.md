@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+* New for vz: if netd's fast way through the guest's queues fails, the network goes on through Apple's public functions.
+  It used to stop until the VM was restarted. Open connections are lost.
+* `NETD_VZ_SEARCH=0`, which avoids that way from the start, is much faster: downloads at 49 Gbit/s on an M1 instead of 3.
+  See [private.md](docs/private.md).
+
 ## 0.1.0-beta.2
 
 ```sh

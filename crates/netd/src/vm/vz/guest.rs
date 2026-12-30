@@ -22,9 +22,9 @@
 //!    behind them.
 //!
 //! If a queue is not found (1), `packets` does the work, slower. If the framework
-//! does not follow (2, 3), the guest is `Broken`, says so, and gets no network
-//! until it restarts. `NETD_VZ_SEARCH=0` turns all of this off. See
-//! docs/private.md.
+//! does not follow (2, 3), the queue is `Broken`, and the same happens from then
+//! on. `NETD_VZ_SEARCH=0` turns all of this off, and `break` breaks it after a
+//! while, for tests. See docs/private.md.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -38,19 +38,41 @@ use super::ring::{AVAIL, Name, Packed, PackedRing, Place, SIZE, USED};
 use super::system;
 use crate::vm::virtio::{Desc, Features, INDIRECT, NEXT, Queue, VNET, WRITE};
 
-/// Something unexpected; the guest gets no network until it restarts.
+/// Something unexpected: what is here cannot be used any more.
 #[derive(Debug)]
 pub(super) struct Broken(pub &'static str);
 
 /// Packets behind one that takes longer until they are given back one by one.
 const STUCK: usize = 64;
 const CANDIDATES: usize = 8;
+/// Runs of buffers until it breaks, if that is wanted.
+const BREAK: u32 = 2000;
+
+/// What NETD_VZ_SEARCH says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Yes,
+    No,
+    Break,
+}
+
+fn wanted() -> Wanted {
+    static WANTED: OnceLock<Wanted> = OnceLock::new();
+    *WANTED.get_or_init(|| match std::env::var("NETD_VZ_SEARCH").as_deref() {
+        Ok("0") => Wanted::No,
+        Ok("break") => Wanted::Break,
+        _ => Wanted::Yes,
+    })
+}
+
+/// Whether queues are looked for at all.
+pub(super) fn is_on() -> bool {
+    wanted() != Wanted::No
+}
 
 /// Whether a queue of this size can be looked for.
 pub(super) fn can_search(features: Features, size: u16) -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new(); // for tests
-    let off = *OFF.get_or_init(|| std::env::var("NETD_VZ_SEARCH").is_ok_and(|v| v == "0"));
-    !off && features.has(Features::PACKED) && usize::from(size) <= SIZE
+    is_on() && features.has(Features::PACKED) && usize::from(size) <= SIZE
 }
 
 // Search
@@ -90,7 +112,10 @@ impl Candidates {
     fn marked(self, what: &str) -> Option<PackedRing> {
         let found = self.list.iter().find(|r| r.flags(0) & (AVAIL | USED) == AVAIL | USED).copied();
         if found.is_none() {
-            warn(&format!("{what} queue not found ({} candidates); it will be slower", self.list.len()));
+            warn(&format!(
+                "{what} queue not found ({} candidates); it will be slower, and less so with NETD_VZ_SEARCH=0",
+                self.list.len()
+            ));
         }
         found
     }
@@ -438,6 +463,8 @@ pub(super) struct Receive {
     lent: u16,
     /// It has got some since this was looked at.
     pub fed: bool,
+    /// For tests: runs of buffers until this breaks.
+    left: Option<u32>,
     /// As they were, by their slots.
     was: [Packed; SIZE],
 }
@@ -466,6 +493,7 @@ impl Rx {
                 peek: second,
                 lent: 0,
                 fed: false,
+                left: (wanted() == Wanted::Break).then_some(BREAK),
                 was: [Packed { addr: 0, len: 0, id: 0, flags: 0 }; SIZE],
             }))
         }))
@@ -539,8 +567,10 @@ impl Receive {
         let e = fw.next(Queue::Rx).ok_or(Broken("buffers vanished"))?;
         // Copies the data onto itself, which costs nothing and records the length.
         let from = ram.host(first.addr, first.len).ok_or(Broken("a buffer moved"))?;
-        if lens[0] > 0 && !fw.write(&e, from, lens[0] as usize) {
-            return Err(Broken("cannot fill a buffer"));
+        let mut good = lens[0] == 0 || fw.write(&e, from, lens[0] as usize);
+        if let Some(left) = &mut self.left {
+            *left = left.saturating_sub(1);
+            good &= *left > 0;
         }
         for (i, len) in lens[..usize::from(n)].iter().enumerate() {
             if i > 0 {
@@ -551,6 +581,10 @@ impl Receive {
         fence(Ordering::SeqCst);
         fw.give_back(e);
         self.lent -= n;
+        if !good {
+            // A packet is lost, but the guest's queue is as it should be.
+            return Err(Broken("cannot fill a buffer"));
+        }
         self.lend(s, ram)?;
         Ok(true)
     }
